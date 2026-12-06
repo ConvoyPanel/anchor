@@ -9,6 +9,15 @@ use crate::{
     pve::token::ApiToken,
 };
 
+/// The cluster CA PVE generates on install and shares across the cluster.
+const PVE_ROOT_CA: &str = "/etc/pve/pve-root-ca.pem";
+
+/// PVE's CA is about 2 KiB. Anything far past that is not the file we mean,
+/// and is not worth putting in an enrollment request.
+const MAX_CA_BYTES: usize = 64 * 1024;
+
+const PEM_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
+
 /// What this machine says about itself when it asks to join a panel.
 ///
 /// Every field is optional and every probe is best-effort. A host that cannot
@@ -20,12 +29,15 @@ use crate::{
 /// making a decision, and takes the one reachability claim that matters -- the
 /// address the request actually came from -- from the connection instead.
 ///
-/// Two facts the plan lists are deliberately absent, because the panel can
-/// source them better itself once credentials exist: the PVE version and the
-/// cluster CA fingerprint both come back from the Proxmox API, over an
-/// authenticated channel, through code the panel already has and tests
-/// (`ClusterIdentityService`). Parsing them out of `/etc/pve` here would be a
+/// The PVE version is deliberately absent, because the panel can source it
+/// better itself once credentials exist: it comes back from the Proxmox API,
+/// over an authenticated channel, through code the panel already has and tests
+/// (`ClusterIdentityService`). Parsing it out of `/etc/pve` here would be a
 /// second implementation of an answer we can simply ask for.
+///
+/// The cluster CA certificate is the exception to that rule. The panel needs
+/// it before it can verify TLS to the Proxmox API at all, so it cannot ask
+/// that API for it.
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +59,12 @@ pub struct Report {
     /// which never creates one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxmox_token: Option<ApiToken>,
+    /// The cluster's CA certificate, PEM, exactly as `/etc/pve` holds it. PVE
+    /// signs each node's API certificate with this self-generated CA, which no
+    /// system trust store knows, so the panel needs it to verify the node.
+    /// Public, not a secret. Agent only: a relay is not on a Proxmox node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxmox_ca: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +121,10 @@ impl Report {
             capabilities: capabilities(mode),
             // Enrollment creates it, not the probe.
             proxmox_token: None,
+            proxmox_ca: match mode {
+                Mode::Agent => proxmox_ca(Path::new(PVE_ROOT_CA)).await,
+                Mode::Relay => None,
+            },
         }
     }
 }
@@ -149,6 +171,27 @@ fn short_hostname(hostname: &str) -> Option<String> {
         .next()
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
+}
+
+/// The cluster CA, read straight from the file. Missing, unreadable, empty,
+/// oversized or not a PEM certificate all mean the panel gets nothing, rather
+/// than enrollment failing over it.
+async fn proxmox_ca(path: &Path) -> Option<String> {
+    // Checked before reading, so an unexpectedly large file is never read in.
+    let size = tokio::fs::metadata(path).await.ok()?.len();
+    if size > MAX_CA_BYTES as u64 {
+        return None;
+    }
+
+    tokio::fs::read_to_string(path)
+        .await
+        .ok()
+        .and_then(certificate)
+}
+
+/// Passes the file through untouched when it looks like a PEM certificate.
+fn certificate(contents: String) -> Option<String> {
+    (contents.len() <= MAX_CA_BYTES && contents.contains(PEM_CERTIFICATE)).then_some(contents)
 }
 
 /// Pulled from `corosync.conf` rather than guessed: a node with no such file is
@@ -277,6 +320,57 @@ cpu cores\t: 32
         );
         assert_eq!(short_hostname("pve-07").as_deref(), Some("pve-07"));
         assert!(short_hostname("").is_none());
+    }
+
+    /// The shape of `/etc/pve/pve-root-ca.pem` on PVE 9.2.25: one certificate,
+    /// 64-column base64, a trailing newline. The body is not a real certificate.
+    const CA: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIFzTCCA7WgAwIBAgIUQ29udm95IEFuY2hvciB0ZXN0IGZpeHR1cmUwDQYJKoZI
+hvcNAQELBQAwdjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50
+-----END CERTIFICATE-----
+";
+
+    #[tokio::test]
+    async fn sends_the_cluster_ca_exactly_as_the_file_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pve-root-ca.pem");
+        std::fs::write(&path, CA).unwrap();
+
+        assert_eq!(proxmox_ca(&path).await.as_deref(), Some(CA));
+    }
+
+    #[tokio::test]
+    async fn sends_no_cluster_ca_rather_than_a_wrong_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pve-root-ca.pem");
+
+        assert!(proxmox_ca(&path).await.is_none(), "missing");
+
+        std::fs::write(&path, "").unwrap();
+        assert!(proxmox_ca(&path).await.is_none(), "empty");
+
+        std::fs::write(&path, "-----BEGIN PRIVATE KEY-----\nAAAA\n").unwrap();
+        assert!(proxmox_ca(&path).await.is_none(), "not a certificate");
+
+        let oversized = format!("{CA}{}", "A".repeat(MAX_CA_BYTES));
+        std::fs::write(&path, oversized).unwrap();
+        assert!(proxmox_ca(&path).await.is_none(), "oversized");
+
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(proxmox_ca(&path).await.is_none(), "not text");
+    }
+
+    #[test]
+    fn accepts_a_certificate_right_up_to_the_limit() {
+        let padded = format!("{CA}{}", "A".repeat(MAX_CA_BYTES - CA.len()));
+
+        assert!(certificate(padded).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_relay_reports_no_cluster_ca() {
+        assert!(Report::gather(Mode::Relay).await.proxmox_ca.is_none());
     }
 
     #[tokio::test]
