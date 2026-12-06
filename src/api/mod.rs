@@ -14,7 +14,7 @@ use serde::Serialize;
 use tower_http::{request_id::MakeRequestUuid, trace::TraceLayer};
 
 use crate::{
-    config::{Config, Mode},
+    config::{Config, Mode, Tls},
     console,
     error::{Error, Result},
     protocol::{
@@ -73,6 +73,21 @@ pub const MIGRATION_INSTALL_CAPABILITY: &str = "migration.install";
 /// them from.
 pub const SNIPPETS_CAPABILITY: &str = "provisioning.snippets";
 pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
+/// This build applies the settings the panel sends in its heartbeat reply, so
+/// the panel is free to send them. Reported by agents and relays alike, and in
+/// the enrollment report too: the panel decides there whether to give a new
+/// agent the HTTPS listener or the old loopback one.
+pub const CONFIG_REMOTE_CAPABILITY: &str = "config.remote";
+/// This agent is serving HTTPS itself, with the node's Proxmox certificate.
+/// Reported for the setting in effect, not the one in the file, which can be
+/// a restart ahead.
+pub const API_TLS_CAPABILITY: &str = "api.tls";
+/// This relay can verify an agent against the cluster CA a session names.
+pub const RELAY_CA_CAPABILITY: &str = "console.relay.ca";
+/// This agent can verify the source of a migration against the cluster CA the
+/// install names. Without it, a destination cannot download from a source
+/// that serves its Proxmox certificate.
+pub const MIGRATION_INSTALL_CA_CAPABILITY: &str = "migration.install.ca";
 
 /// What this installation can actually do.
 ///
@@ -85,7 +100,12 @@ pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// records whichever it heard from last.
 pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
     match config.mode {
-        Mode::Relay => RELAY_CAPABILITIES.to_vec(),
+        Mode::Relay => {
+            let mut capabilities = RELAY_CAPABILITIES.to_vec();
+            capabilities.push(RELAY_CA_CAPABILITY);
+            capabilities.push(CONFIG_REMOTE_CAPABILITY);
+            capabilities
+        }
         Mode::Agent => {
             let mut capabilities = AGENT_CAPABILITIES.to_vec();
             capabilities.push(SCHEMA_CAPABILITY);
@@ -94,12 +114,17 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
                 // Same pipeline, but only an agent that honours
                 // `finalize_as_template` may receive a migration.
                 capabilities.push(MIGRATION_INSTALL_CAPABILITY);
+                capabilities.push(MIGRATION_INSTALL_CA_CAPABILITY);
                 if config.agent.exports_enabled {
                     capabilities.push(EXPORT_CAPABILITY);
                 }
             }
             if config.agent.snippets_enabled {
                 capabilities.push(SNIPPETS_CAPABILITY);
+            }
+            capabilities.push(CONFIG_REMOTE_CAPABILITY);
+            if config.tls == Tls::Proxmox {
+                capabilities.push(API_TLS_CAPABILITY);
             }
             capabilities
         }
@@ -378,6 +403,8 @@ mod tests {
             secret: SECRET.into(),
             panel_url: Url::parse("https://panel.example.com").unwrap(),
             public_url: None,
+            tls: Default::default(),
+            revision: None,
             agent: AgentConfig::default(),
         }
     }
@@ -1439,6 +1466,48 @@ esac
             .as_array()
             .unwrap()
             .clone()
+    }
+
+    #[tokio::test]
+    async fn both_modes_take_their_settings_from_the_panel() {
+        for mode in [Mode::Agent, Mode::Relay] {
+            let capabilities = capabilities_of(config(mode)).await;
+
+            assert!(capabilities.contains(&json!(CONFIG_REMOTE_CAPABILITY)));
+        }
+    }
+
+    #[tokio::test]
+    async fn advertises_tls_only_while_serving_it() {
+        let capabilities = capabilities_of(config(Mode::Agent)).await;
+        assert!(!capabilities.contains(&json!(API_TLS_CAPABILITY)));
+
+        let mut config = config(Mode::Agent);
+        config.tls = Tls::Proxmox;
+        let capabilities = capabilities_of(config).await;
+        assert!(capabilities.contains(&json!(API_TLS_CAPABILITY)));
+    }
+
+    #[tokio::test]
+    async fn a_relay_verifies_agents_with_their_cluster_ca() {
+        let capabilities = capabilities_of(config(Mode::Relay)).await;
+
+        assert!(capabilities.contains(&json!("console.relay")));
+        assert!(capabilities.contains(&json!(RELAY_CA_CAPABILITY)));
+        assert!(!capabilities.contains(&json!(MIGRATION_INSTALL_CA_CAPABILITY)));
+        assert!(!capabilities.contains(&json!(API_TLS_CAPABILITY)));
+    }
+
+    #[tokio::test]
+    async fn a_migration_destination_can_verify_its_source() {
+        let capabilities = capabilities_of(config(Mode::Agent)).await;
+        assert!(capabilities.contains(&json!(MIGRATION_INSTALL_CA_CAPABILITY)));
+        assert!(!capabilities.contains(&json!(RELAY_CA_CAPABILITY)));
+
+        let mut config = config(Mode::Agent);
+        config.agent.templates_enabled = false;
+        let capabilities = capabilities_of(config).await;
+        assert!(!capabilities.contains(&json!(MIGRATION_INSTALL_CA_CAPABILITY)));
     }
 
     #[tokio::test]

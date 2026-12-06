@@ -9,6 +9,8 @@ ConditionPathExists=/etc/anchor/anchor.toml
 Type=simple
 ExecStartPre=/usr/bin/anchor validate --config /etc/anchor/anchor.toml
 ExecStart=/usr/bin/anchor serve --config /etc/anchor/anchor.toml
+# Also how new settings from the panel take effect: Anchor writes them and
+# exits non-zero, and this starts it again with the new file.
 Restart=on-failure
 RestartSec=5s
 User=root
@@ -95,12 +97,18 @@ ProtectKernelTunables=no
 #   /var/log/vzdump       vzdump's own per-guest log, separate from the above
 #                         and fatal on its own
 #   /run/lock             the guest locks vzdump and qmrestore take
+#   /etc/anchor           Anchor's own configuration. The panel sends settings
+#                         with each heartbeat and the agent rewrites
+#                         anchor.toml to keep them, beside anchor.toml.previous
+#                         and anchor.rejected.json, the files it rolls back a
+#                         failed change with. Read-only, a new panel address or
+#                         listener fails as a refused write and never applies
 #
 # A directory storage at a path of its own (`/srv/vz`, say) is not covered, and
 # a snippet written to it fails as a read-only filesystem. Add that path with a
 # drop-in rather than loosening ProtectSystem.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/vz -/mnt/pve /var/run/qemu-server /etc/pve /var/log/pve /var/log/vzdump /run/lock
+ReadWritePaths=/var/lib/vz -/mnt/pve /var/run/qemu-server /etc/pve /var/log/pve /var/log/vzdump /run/lock /etc/anchor
 
 # Relaxed: AF_NETLINK is how a network interface is configured. Without it the
 # bridge script fails with a message naming neither the socket nor this line.

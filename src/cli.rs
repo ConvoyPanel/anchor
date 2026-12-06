@@ -1,12 +1,17 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, Subcommand};
+use tokio::{net::TcpListener, sync::watch};
 use tracing::info;
 
 use crate::{
     Error, Result, api,
-    config::{Config, Mode},
-    panel::{enrollment, heartbeat},
+    config::{Config, Mode, Tls},
+    panel::{
+        enrollment, heartbeat,
+        settings::{self, Settings},
+    },
+    tls::{self, Certificates, TlsListener},
 };
 
 #[derive(Debug, Parser)]
@@ -53,6 +58,8 @@ enum Command {
 }
 
 pub async fn run() -> Result<()> {
+    tls::install_default_provider();
+
     match Cli::parse().command.unwrap_or(Command::Serve {
         config: PathBuf::from("/etc/anchor/anchor.toml"),
     }) {
@@ -79,12 +86,21 @@ pub async fn run() -> Result<()> {
 }
 
 async fn serve(path: PathBuf) -> Result<()> {
-    let config = std::sync::Arc::new(Config::load(&path).await?);
-    let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
-    info!(mode = %config.mode, address = %config.listen_addr, "Anchor is ready");
-    let heartbeat = tokio::spawn(heartbeat::run((*config).clone()));
+    let config = Config::load(&path).await?;
+    let listener = match bind(&config).await {
+        Ok(listener) => listener,
+        Err(error) => return Err(settings::roll_back(&path, &config, error).await),
+    };
+    settings::confirm_start(&path).await;
+    info!(
+        mode = %config.mode,
+        address = %config.listen_addr,
+        tls = %config.tls,
+        "Anchor is ready"
+    );
 
-    let (router, jobs) = api::build(config);
+    let config = Arc::new(config);
+    let (router, jobs) = api::build(Arc::clone(&config));
     // Template jobs do not survive a restart, so anything still in the scratch
     // directory is an orphaned partial download sitting on the dump volume.
     jobs.sweep_temp_dir().await;
@@ -95,13 +111,99 @@ async fn serve(path: PathBuf) -> Result<()> {
     // got as far as `Discard`.
     let sweeper = tokio::spawn(jobs.artifacts().clone().run_sweeper());
 
-    axum::serve(listener, router.into_make_service())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // The heartbeat only returns when the panel's settings need a restart.
+    let settings = Settings::open(path, (*config).clone()).await;
+    let (restart, restarting) = watch::channel(false);
+    let heartbeat = tokio::spawn(async move {
+        heartbeat::run(settings, jobs).await;
+        let _ = restart.send(true);
+    });
+
+    let stop = {
+        let restarting = restarting.clone();
+        async move {
+            tokio::select! {
+                () = shutdown_signal() => {},
+                () = restart_requested(restarting) => {},
+            }
+        }
+    };
+    // Shutting down waits for requests in flight. A restart is not the admin
+    // asking, so it does not wait forever for one that will not finish.
+    let deadline = {
+        let restarting = restarting.clone();
+        async move {
+            restart_requested(restarting).await;
+            tokio::time::sleep(RESTART_GRACE).await;
+        }
+    };
+
+    let served = async {
+        match listener {
+            Bound::Plain(listener) => {
+                axum::serve(listener, router.into_make_service())
+                    .with_graceful_shutdown(stop)
+                    .await
+            }
+            Bound::Tls(listener, certificates) => {
+                let reload = tokio::spawn(certificates.keep_fresh());
+                let served = axum::serve(listener, router.into_make_service())
+                    .with_graceful_shutdown(stop)
+                    .await;
+                reload.abort();
+                served
+            }
+        }
+    };
+    tokio::select! {
+        served = served => served?,
+        () = deadline => tracing::warn!("requests were still in flight; restarting anyway"),
+    }
     heartbeat.abort();
     sweeper.abort();
 
+    if *restarting.borrow() {
+        // Exiting non-zero is the request: systemd's `Restart=on-failure` and
+        // Docker's `unless-stopped` both start Anchor again, with the new file.
+        return Err(Error::Restart(
+            "restarting to apply the panel's new settings".into(),
+        ));
+    }
+
     Ok(())
+}
+
+/// How long a restart for new settings waits for requests in flight.
+const RESTART_GRACE: Duration = Duration::from_secs(30);
+
+enum Bound {
+    Plain(TcpListener),
+    Tls(TlsListener, Arc<Certificates>),
+}
+
+/// Bind the listener `config` asks for. The certificate is loaded first: it
+/// has no side effects, and its error says more than a bind would.
+async fn bind(config: &Config) -> Result<Bound> {
+    match config.tls {
+        Tls::Off => Ok(Bound::Plain(TcpListener::bind(config.listen_addr).await?)),
+        Tls::Proxmox => {
+            let certificates = Certificates::load(&config.agent.pve_local_dir).await?;
+            let server_config = Arc::new(certificates.server_config()?);
+            let listener = TcpListener::bind(config.listen_addr).await?;
+            Ok(Bound::Tls(
+                TlsListener::new(listener, server_config)?,
+                certificates,
+            ))
+        }
+    }
+}
+
+/// Resolves once the heartbeat has asked for a restart. Never resolves if the
+/// heartbeat task ends without asking: that must not read as a request to stop.
+async fn restart_requested(mut restarting: watch::Receiver<bool>) {
+    if restarting.wait_for(|restart| *restart).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn shutdown_signal() {
@@ -125,5 +227,88 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panel::settings::{previous_path, rejected_path, testing::config};
+
+    /// The settings a restart was meant to apply, written the way the
+    /// heartbeat writes them: the old file kept beside the new one.
+    async fn switched(new: Config) -> (tempfile::TempDir, PathBuf, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let mut old = config(Mode::Agent);
+        old.listen_addr = "127.0.0.1:0".parse().unwrap();
+        old.save(&previous_path(&path)).await.unwrap();
+        new.save(&path).await.unwrap();
+        let previous = std::fs::read(previous_path(&path)).unwrap();
+
+        (dir, path, previous)
+    }
+
+    #[tokio::test]
+    async fn an_address_in_use_puts_the_previous_settings_back() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut new = config(Mode::Agent);
+        new.listen_addr = taken.local_addr().unwrap();
+        new.revision = Some("r2".into());
+        let (_dir, path, previous) = switched(new).await;
+
+        let error = serve(path.clone()).await.unwrap_err();
+
+        assert!(matches!(error, Error::Restart(_)), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert!(!previous_path(&path).exists());
+        let rejected: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(rejected_path(&path)).unwrap()).unwrap();
+        assert_eq!(rejected["revision"], "r2");
+        assert!(rejected["message"].as_str().unwrap().contains("in use"));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_will_not_load_puts_the_previous_settings_back() {
+        let pve = tempfile::tempdir().unwrap();
+        let mut new = config(Mode::Agent);
+        new.listen_addr = "127.0.0.1:0".parse().unwrap();
+        new.tls = Tls::Proxmox;
+        new.agent.pve_local_dir = pve.path().display().to_string();
+        new.revision = Some("r2".into());
+        let (_dir, path, previous) = switched(new).await;
+
+        let error = serve(path.clone()).await.unwrap_err();
+
+        assert!(matches!(error, Error::Restart(_)), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        let rejected: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(rejected_path(&path)).unwrap()).unwrap();
+        assert_eq!(rejected["revision"], "r2");
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("pve-ssl.pem")
+        );
+    }
+
+    /// Without a previous file this is not a change going wrong, and nothing
+    /// is touched.
+    #[tokio::test]
+    async fn an_ordinary_bind_failure_is_reported_as_it_was() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let mut config = config(Mode::Agent);
+        config.listen_addr = taken.local_addr().unwrap();
+        config.save(&path).await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let error = serve(path.clone()).await.unwrap_err();
+
+        assert!(matches!(error, Error::Io(_)), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!rejected_path(&path).exists());
     }
 }

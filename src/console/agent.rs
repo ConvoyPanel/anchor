@@ -314,11 +314,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{AgentConfig, Config, Mode},
+        config::{AgentConfig, Config, Mode, Tls},
         protocol::{
-            Audience, ConsoleTarget, PROTOCOL_MAX, SESSION_PROTOCOL_PREFIX, SessionClaims,
-            WEBSOCKET_PROTOCOL, now,
+            Audience, ConsoleTarget, PROTOCOL_MAX, RelayTarget, SESSION_PROTOCOL_PREFIX,
+            SessionClaims, UrlString, WEBSOCKET_PROTOCOL, now,
         },
+        tls::{Certificates, TlsListener, testing::Ca},
     };
 
     const SECRET: &str = "12345678901234567890123456789012";
@@ -435,6 +436,8 @@ mod tests {
             secret: SECRET.into(),
             panel_url: Url::parse("https://panel.example.com").unwrap(),
             public_url: None,
+            tls: Default::default(),
+            revision: None,
             agent: AgentConfig {
                 qm_path,
                 qemu_config_dir: qemu_config_dir.to_str().unwrap().to_owned(),
@@ -780,5 +783,130 @@ mod tests {
         let result = connect_async(request(addr, WEBSOCKET_PROTOCOL)).await;
 
         assert!(result.is_err());
+    }
+
+    // --- Through a relay, to an agent serving its Proxmox certificate -------
+
+    /// An agent on TLS with a certificate the cluster CA issued for its node
+    /// name, which is not the address anyone reaches it at.
+    async fn spawn_tls_agent(config: Config, ca: &Ca) -> (SocketAddr, TempDir) {
+        let pve = tempfile::tempdir().unwrap();
+        ca.issue(&["pve1.cluster.invalid"])
+            .install(pve.path(), "pve-ssl");
+        let certificates = Certificates::load(pve.path()).await.unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = TlsListener::new(
+            tcp,
+            std::sync::Arc::new(certificates.server_config().unwrap()),
+        )
+        .unwrap();
+        let router = crate::api::router(config);
+        tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service())
+                .await
+                .unwrap();
+        });
+
+        (addr, pve)
+    }
+
+    /// A relay, and a session for it that nests `agent_token` for the agent at
+    /// `agent` with `ca`.
+    async fn spawn_relay(
+        agent_config: &Config,
+        agent: SocketAddr,
+        ca: Option<String>,
+    ) -> (SocketAddr, String) {
+        let agent_token = token(agent_config, vnc(100));
+        let config = Config {
+            mode: Mode::Relay,
+            installation_id: "relay_test".into(),
+            tls: Tls::Off,
+            ..agent_config.clone()
+        };
+        let claims = SessionClaims {
+            iss: "https://panel.example.com".into(),
+            sub: "user_1".into(),
+            aud: Audience::One(config.installation_id.clone()),
+            exp: (now() + 60) as f64,
+            iat: now() as f64,
+            jti: "session_2".into(),
+            protocol: PROTOCOL_MAX,
+            console: vnc(100),
+            relay: Some(RelayTarget {
+                url: UrlString(format!("wss://{agent}/api/v1/console")),
+                token: agent_token,
+                ca,
+            }),
+        };
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(config.secret.as_bytes()),
+        )
+        .unwrap();
+
+        (spawn(config).await, token)
+    }
+
+    /// The first binary frame the console sends back, or `None` if the socket
+    /// ends first.
+    async fn first_binary(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Option<Vec<u8>> {
+        timeout(Duration::from_secs(5), async {
+            while let Some(Ok(message)) = ws.next().await {
+                if let tungstenite::Message::Binary(data) = message {
+                    return Some(data.to_vec());
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for the console")
+    }
+
+    #[tokio::test]
+    async fn a_relay_reaches_a_tls_agent_with_its_cluster_ca() {
+        let (_dir, qm_path) = stub("#!/bin/sh\nexec cat\n");
+        let agent_config = Config {
+            tls: Tls::Proxmox,
+            ..config(qm_path)
+        };
+        let ca = Ca::new("PVE Cluster Manager CA");
+        let (agent, _pve) = spawn_tls_agent(agent_config.clone(), &ca).await;
+        let (relay, relay_token) = spawn_relay(&agent_config, agent, Some(ca.pem.clone())).await;
+
+        let (mut ws, _) = connect_async(request(relay, &session_protocols(&relay_token)))
+            .await
+            .unwrap();
+        ws.send(tungstenite::Message::Binary(b"ping".to_vec().into()))
+            .await
+            .unwrap();
+
+        assert_eq!(first_binary(&mut ws).await.as_deref(), Some(&b"ping"[..]));
+    }
+
+    /// The CA is the whole of the trust: a session naming another cluster's
+    /// gets nowhere.
+    #[tokio::test]
+    async fn a_relay_refuses_an_agent_its_ca_did_not_sign() {
+        let (_dir, qm_path) = stub("#!/bin/sh\nexec cat\n");
+        let agent_config = config(qm_path);
+        let (agent, _pve) = spawn_tls_agent(agent_config.clone(), &Ca::new("ours")).await;
+        let (relay, relay_token) =
+            spawn_relay(&agent_config, agent, Some(Ca::new("theirs").pem)).await;
+
+        let (mut ws, _) = connect_async(request(relay, &session_protocols(&relay_token)))
+            .await
+            .unwrap();
+        let _ = ws
+            .send(tungstenite::Message::Binary(b"ping".to_vec().into()))
+            .await;
+
+        assert_eq!(first_binary(&mut ws).await, None);
     }
 }

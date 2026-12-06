@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, process::Command, sync::Notify};
 
 use super::{JobStatus, Jobs, command::run as run_command, vmid};
-use crate::{Error, Result, protocol::InstallSpec};
+use crate::{Error, Result, protocol::InstallSpec, tls};
 
 /// How many times a download is re-attempted before the job fails. Artifacts
 /// are gigabytes over a CDN; a single dropped connection should not cost the
@@ -133,10 +133,11 @@ async fn download(
     cancel: &Notify,
     archive: &PathBuf,
 ) -> Result<String> {
+    let client = client(spec)?;
     let mut last_error = None;
 
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        match attempt_download(jobs, id, spec, cancel, archive).await {
+        match attempt_download(&client, jobs, id, spec, cancel, archive).await {
             Ok(digest) => return Ok(digest),
             // A cancelled job must not be retried into life again.
             Err(Error::TemplateCancelled) => return Err(Error::TemplateCancelled),
@@ -158,14 +159,34 @@ async fn download(
     Err(last_error.unwrap_or_else(|| Error::Template("download failed".into())))
 }
 
+/// The client to download `spec.url` with.
+///
+/// A migration names the source node's cluster CA, because the source agent
+/// serves its Proxmox certificate and only that CA vouches for it -- under a
+/// name that is not the address the panel handed out. A template import names
+/// none and gets the system's roots, as a CDN needs.
+fn client(spec: &InstallSpec) -> Result<reqwest::Client> {
+    let Some(ca) = &spec.ca else {
+        return Ok(reqwest::Client::new());
+    };
+
+    let tls = tls::cluster_client_config(ca)
+        .map_err(|error| Error::Template(format!("cannot verify the download: {error}")))?;
+
+    Ok(reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .build()?)
+}
+
 async fn attempt_download(
+    client: &reqwest::Client,
     jobs: &Jobs,
     id: &str,
     spec: &InstallSpec,
     cancel: &Notify,
     archive: &PathBuf,
 ) -> Result<String> {
-    let response = reqwest::get(&spec.url).await?;
+    let response = client.get(&spec.url).send().await?;
     if !response.status().is_success() {
         return Err(Error::Template(format!(
             "HTTP {} fetching {}",
@@ -300,6 +321,7 @@ mod tests {
             storage: "local".into(),
             overwrite: false,
             finalize_as_template: true,
+            ca: None,
         }
     }
 
@@ -338,5 +360,56 @@ mod tests {
     #[test]
     fn accepts_a_well_formed_spec() {
         assert!(validate(&spec()).is_ok());
+    }
+
+    /// The download half of a migration: the source agent serves a
+    /// certificate the cluster CA signed for the node's own name, and the
+    /// destination reaches it at an address that name does not cover.
+    #[tokio::test]
+    async fn downloads_from_an_agent_with_the_cluster_ca() {
+        use crate::tls::{Certificates, TlsListener, testing::Ca};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::new("PVE Cluster Manager CA");
+        ca.issue(&["pve1.cluster.invalid"])
+            .install(dir.path(), "pve-ssl");
+        let certificates = Certificates::load(dir.path()).await.unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = TlsListener::new(
+            tcp,
+            std::sync::Arc::new(certificates.server_config().unwrap()),
+        )
+        .unwrap();
+        let router =
+            axum::Router::new().route("/artifacts/a", axum::routing::get(|| async { "artifact" }));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut spec = spec();
+        spec.url = format!("https://{address}/artifacts/a");
+        spec.ca = Some(ca.pem.clone());
+        let body = client(&spec)
+            .unwrap()
+            .get(&spec.url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "artifact");
+
+        // The system roots do not know the cluster CA, so without it the same
+        // download is refused.
+        spec.ca = None;
+        assert!(client(&spec).unwrap().get(&spec.url).send().await.is_err());
+    }
+
+    #[test]
+    fn a_ca_that_is_not_a_certificate_fails_the_job() {
+        let mut spec = spec();
+        spec.ca = Some("not a certificate".into());
+
+        assert!(matches!(client(&spec), Err(Error::Template(_))));
     }
 }
