@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, path::Path};
 use serde::Serialize;
 
 use crate::{
-    api::{AGENT_CAPABILITIES, RELAY_CAPABILITIES, TEMPLATE_CAPABILITY},
+    api::{AGENT_CAPABILITIES, CONFIG_REMOTE_CAPABILITY, RELAY_CAPABILITIES, TEMPLATE_CAPABILITY},
     config::Mode,
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
     pve::token::ApiToken,
@@ -130,7 +130,7 @@ impl Report {
 }
 
 fn capabilities(mode: Mode) -> Vec<&'static str> {
-    match mode {
+    let mut capabilities = match mode {
         Mode::Relay => RELAY_CAPABILITIES.to_vec(),
         Mode::Agent => {
             // Templates default to enabled and there is no configuration yet to
@@ -140,7 +140,13 @@ fn capabilities(mode: Mode) -> Vec<&'static str> {
             capabilities.push(TEMPLATE_CAPABILITY);
             capabilities
         }
-    }
+    };
+    // Unlike the rest, the panel acts on this one at enrollment: it says this
+    // build takes its settings from the heartbeat and, as an agent, can serve
+    // HTTPS itself, so the panel can hand it that configuration instead of
+    // the loopback, plain-HTTP one an older build needs.
+    capabilities.push(CONFIG_REMOTE_CAPABILITY);
+    capabilities
 }
 
 async fn read_trimmed(path: &str) -> Option<String> {
@@ -260,6 +266,19 @@ fn memory_bytes(meminfo: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panel reads this at enrollment to choose between the HTTPS
+    /// configuration and the old loopback one, so it cannot wait for the
+    /// first heartbeat.
+    #[test]
+    fn says_at_enrollment_that_settings_come_from_the_panel() {
+        for mode in [Mode::Agent, Mode::Relay] {
+            assert!(capabilities(mode).contains(&CONFIG_REMOTE_CAPABILITY));
+        }
+        // The rest of the opening claim is unchanged.
+        assert!(capabilities(Mode::Agent).contains(&TEMPLATE_CAPABILITY));
+        assert!(capabilities(Mode::Relay).contains(&"console.relay"));
+    }
 
     const TWO_SOCKET: &str = "\
 processor\t: 0

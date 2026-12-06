@@ -16,7 +16,8 @@ Coterm data will not be migrated. Convoy will remove the temporary Proxmox conso
 
 - The panel owns the browser UI. Anchor serves no frontend assets.
 - The agent is a native Debian package and systemd service. The relay supports both Debian and Docker deployment.
-- TLS termination is external by default. Anchor binds to `127.0.0.1:2115` unless configured otherwise.
+- An agent enrolled by a current panel serves HTTPS on `0.0.0.0:2115` with the node's Proxmox certificate (`tls = "proxmox"`), and the panel, relays and migration destinations verify it against the cluster CA without checking the name. Without `tls`, Anchor binds to `127.0.0.1:2115` and serves plain HTTP for an external proxy, as before. A relay is always plain HTTP behind its proxy.
+- `panel_url`, `listen_addr` and `tls` are set in the panel and delivered in the heartbeat reply (`{"config": {"revision", "panel_url", "listen_addr", "tls"}}`); the heartbeat reports `{"config": {"revision", "error"}}`. See `docs/DEPLOYMENT.md` for how a change is applied and rolled back.
 - Bind address and panel-advertised public URL are separate settings.
 - Installation uses a one-time enrollment token, similar to a Tailscale auth key. The resulting installation secret is stored with mode `0600`.
 - Agent enrollment creates the panel's Proxmox API token itself, with `pveum user token add root@pam convoy-anchor-<8 hex> --privsep 0`, and sends it in the enrollment report as `"proxmox_token": { "id": "root@pam!convoy-anchor-…", "secret": "…" }`. The field is left out for relays and when `pveum` fails, which is a warning, not an error. A refused enrollment, or one that never reached the panel, removes the token. An accepted one removes the host's other `convoy-anchor-` tokens after the configuration is written. Nothing without that prefix is ever removed, and the secret is never logged. The `pveum` JSON output was checked on PVE 9.2.25.

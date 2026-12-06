@@ -21,7 +21,9 @@ Enrollment creates `/etc/anchor/anchor.toml` with mode `0600`. Package upgrades 
 
 Agent enrollment also creates the Proxmox VE API token Convoy uses to manage the node, so there is no token to create in Proxmox and paste into the panel. Anchor runs `pveum` to add `root@pam!convoy-anchor-<8 hex digits>` without privilege separation and sends the token with the enrollment request. If the panel refuses the enrollment, the token is removed again. Once the panel accepts it, any other `root@pam` token whose name starts with `convoy-anchor-` is removed, because those came from earlier enrollments of this host. No other token is touched. If `pveum` cannot create the token, enrollment continues without one and prints a warning, and the panel says whether it can proceed without it. Relay enrollment never creates a token.
 
-Anchor listens on `127.0.0.1:2115` by default. To expose an agent directly, place a native Caddy installation or another WebSocket-capable proxy in front:
+An agent enrolled by a current panel serves HTTPS itself on `0.0.0.0:2115` (`tls = "proxmox"`), using the certificate Proxmox serves on port 8006. No Caddy or other proxy is needed on the node. Anchor uses `/etc/pve/local/pveproxy-ssl.pem` and `.key` when both exist, as pveproxy does for an uploaded or ACME certificate, and otherwise `/etc/pve/local/pve-ssl.pem` and `.key`. It reads the certificate again every hour, so a renewal needs no restart. The panel verifies the agent with the cluster CA it received at enrollment, and does not require the certificate to name the address it connects to, so a node can be reached at a tailnet address or name. Port 2115 has to be reachable from the panel, and from any relay or migration destination that connects to this node.
+
+An agent configured before this, or set to `tls = "off"`, serves plain HTTP on `127.0.0.1:2115` and needs a WebSocket-capable proxy in front:
 
 ```caddyfile
 anchor-node.example.com {
@@ -30,6 +32,17 @@ anchor-node.example.com {
 ```
 
 The URL configured in Convoy is independent of Anchor's local bind address.
+
+## Settings from the panel
+
+`panel_url`, `listen_addr` and `tls` are edited in the panel, not in `anchor.toml`. The panel returns them in its reply to each heartbeat, with a revision, and Anchor writes them to `anchor.toml` when the revision changes. A hand edit to those three keys lasts until the next revision. Other keys are kept.
+
+- A new `panel_url` applies from the next heartbeat, without a restart.
+- A new `listen_addr` or `tls` needs a restart. Anchor first checks that the address parses and, for `tls = "proxmox"`, that the certificate and key load. If not, it refuses the revision. Otherwise it copies `anchor.toml` to `anchor.toml.previous`, writes the new file and exits non-zero, and systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) starts it again. It waits until no template or migration job is running and no export is waiting to be fetched, because those do not survive a restart. Open consoles disconnect and can be reopened.
+- If the restarted Anchor cannot listen with the new settings and `anchor.toml.previous` exists, it moves that file back over `anchor.toml`, records the revision and the error in `anchor.rejected.json`, and exits non-zero. The next start uses the previous settings. A clean start deletes `anchor.toml.previous`.
+- A refused revision is reported in each heartbeat until a later revision applies, and is never applied again. Changing the settings in the panel produces a new revision, which is tried.
+
+The systemd unit allows writes to `/etc/anchor` for this. A unit override that makes `/etc/anchor` read-only causes every change to be refused with the write error.
 
 ## Relay with Docker Compose
 
@@ -43,7 +56,7 @@ docker compose -f compose.example.yaml run --rm anchor enroll \
 docker compose -f compose.example.yaml up -d
 ```
 
-Caddy owns public TLS. Anchor serves HTTP within the private Compose network. Cloudflare may proxy the public hostname as long as WebSockets are enabled; Anchor emits WebSocket ping/pong traffic and Caddy forwards upgrades automatically.
+Caddy owns public TLS. Anchor serves HTTP within the private Compose network; `tls = "proxmox"` is refused for a relay. When a session's agent serves its Proxmox certificate, the panel includes that cluster's CA in the session and the relay trusts only that CA for the connection. Cloudflare may proxy the public hostname as long as WebSockets are enabled; Anchor emits WebSocket ping/pong traffic and Caddy forwards upgrades automatically.
 
 ## Updates and Rollback
 

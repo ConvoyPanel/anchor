@@ -1,14 +1,25 @@
+use std::sync::Arc;
+
 use axum::extract::ws::{Message as AxumMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::{connect_async, tungstenite};
+use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite};
 
 use super::heartbeat;
 use crate::{
     error::{Error, Result},
     protocol::{RelayTarget, SESSION_PROTOCOL_PREFIX, WEBSOCKET_PROTOCOL},
+    tls,
 };
 
 pub async fn serve(mut client: WebSocket, target: RelayTarget) -> Result<()> {
+    // With a CA, the agent serves its Proxmox certificate and only that CA
+    // vouches for it. Without one, it is behind a proxy with a certificate the
+    // system trusts, which is what tokio-tungstenite checks by default. A
+    // `ws://` target ignores the connector either way.
+    let connector = match &target.ca {
+        Some(ca) => Some(Connector::Rustls(Arc::new(tls::cluster_client_config(ca)?))),
+        None => None,
+    };
     let host = target_host(&target.url.0)?;
     let request = tungstenite::http::Request::builder()
         .uri(target.url.0)
@@ -28,7 +39,7 @@ pub async fn serve(mut client: WebSocket, target: RelayTarget) -> Result<()> {
             ),
         )
         .body(())?;
-    let (mut agent, _) = connect_async(request).await?;
+    let (mut agent, _) = connect_async_tls_with_config(request, None, false, connector).await?;
     let mut heartbeat = heartbeat();
     // Cleared when we send keepalive pings and set again on any inbound frame
     // from the respective peer. A full interval of silence from either side

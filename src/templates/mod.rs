@@ -279,6 +279,32 @@ impl Jobs {
         &self.config
     }
 
+    /// What a restart would throw away right now, in words for the log, or
+    /// `None` when nothing.
+    ///
+    /// Neither registry survives a restart: a running job dies with the
+    /// process, and an export nobody has fetched yet is deleted by the next
+    /// start. Either would fail a migration part-way through.
+    pub fn restart_blocker(&self) -> Option<String> {
+        let running = self
+            .entries
+            .lock()
+            .expect("jobs lock")
+            .values()
+            .filter(|entry| !entry.job.status.is_terminal())
+            .count();
+        let exports = self.artifacts.len();
+
+        match (running, exports) {
+            (0, 0) => None,
+            (running, 0) => Some(format!("{running} running job(s)")),
+            (0, exports) => Some(format!("{exports} export(s) not yet fetched or discarded")),
+            (running, exports) => Some(format!(
+                "{running} running job(s) and {exports} export(s) not yet fetched or discarded"
+            )),
+        }
+    }
+
     /// Move a job into a new phase, resetting the phase-relative progress.
     fn advance(&self, id: &str, status: JobStatus) {
         self.update(id, |job| {
@@ -375,6 +401,8 @@ mod tests {
             secret: "12345678901234567890123456789012".into(),
             panel_url: Url::parse("https://panel.example.com").unwrap(),
             public_url: None,
+            tls: Default::default(),
+            revision: None,
             agent: AgentConfig::default(),
         })
     }
@@ -389,6 +417,7 @@ mod tests {
             storage: "local".into(),
             overwrite: false,
             finalize_as_template: true,
+            ca: None,
         }
     }
 
@@ -400,6 +429,28 @@ mod tests {
         let error = Jobs::new(Arc::new(config)).start(spec()).unwrap_err();
 
         assert!(matches!(error, Error::TemplatesDisabled));
+    }
+
+    /// A restart would kill a running job and delete an export nobody has
+    /// fetched, so the panel's settings wait for both.
+    #[tokio::test]
+    async fn a_restart_waits_for_jobs_and_unfetched_exports() {
+        let jobs = Jobs::new(config());
+        assert_eq!(jobs.restart_blocker(), None);
+
+        let (job, _cancel) = jobs.register(Job::for_install(new_id(), &spec()));
+        assert_eq!(jobs.restart_blocker().as_deref(), Some("1 running job(s)"));
+
+        jobs.finish(&job.id, Ok(()));
+        assert_eq!(jobs.restart_blocker(), None);
+
+        let id = Artifacts::allocate_id();
+        jobs.artifacts()
+            .register("/nonexistent".into(), "0".repeat(64), 1, id.clone(), None);
+        assert!(jobs.restart_blocker().unwrap().contains("1 export(s)"));
+
+        jobs.artifacts().discard(&id).await.unwrap();
+        assert_eq!(jobs.restart_blocker(), None);
     }
 
     #[tokio::test]

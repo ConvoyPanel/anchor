@@ -509,6 +509,8 @@ mod tests {
                 secret: "12345678901234567890123456789012".into(),
                 panel_url: url::Url::parse("https://panel.example.com").unwrap(),
                 public_url: None,
+                tls: Default::default(),
+                revision: None,
                 agent: AgentConfig {
                     vzdump_path: vzdump.display().to_string(),
                     qemu_config_dir: guest_dir.display().to_string(),

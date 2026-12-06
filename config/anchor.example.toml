@@ -1,10 +1,29 @@
 # Agent installations normally receive this file through `anchor enroll`.
+#
+# `panel_url`, `listen_addr` and `tls` are set in the panel. The panel sends
+# them back with each heartbeat and Anchor rewrites this file when they change,
+# so an edit to those three here lasts only until the panel's next revision.
+# Anchor applies a new `panel_url` straight away and restarts itself for a new
+# `listen_addr` or `tls`; if the restart cannot listen, it puts the previous
+# file back and reports the failure to the panel.
 mode = "agent"
-listen_addr = "127.0.0.1:2115"
+# An agent enrolled by a current panel listens on every address. The default,
+# when the line is absent, is 127.0.0.1:2115 for a proxy on the same host.
+listen_addr = "0.0.0.0:2115"
 installation_id = "anchor_example"
 secret = "replace-with-at-least-32-random-characters"
 panel_url = "https://panel.example.com"
 public_url = "https://anchor.example.com"
+# "proxmox" serves HTTPS with this node's own Proxmox certificate, the one
+# pveproxy serves on port 8006: `pveproxy-ssl.pem` and `pveproxy-ssl.key` in
+# `agent.pve_local_dir` when both exist, otherwise `pve-ssl.pem` and
+# `pve-ssl.key`. It is read again every hour, so a renewed ACME certificate
+# needs no restart. The panel verifies it with the cluster CA it received at
+# enrollment. "off", the default, serves plain HTTP for a proxy in front.
+# Agents only: a relay always serves plain HTTP behind its proxy.
+tls = "proxmox"
+# Anchor also writes `revision = "..."` here: which revision of the panel's
+# settings this file holds. Leave it to Anchor.
 
 [agent]
 # Used for the display console, which needs Proxmox to install a one-time
@@ -60,3 +79,6 @@ snippets_enabled = true
 # Asked which storages are active with the `snippets` content type, and where
 # a snippet on one of them lives.
 pvesm_path = "/usr/sbin/pvesm"
+
+# Where `tls = "proxmox"` finds this node's certificate and key.
+pve_local_dir = "/etc/pve/local"

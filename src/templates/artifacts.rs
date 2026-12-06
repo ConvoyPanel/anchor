@@ -127,6 +127,11 @@ impl Artifacts {
         Ok(artifact)
     }
 
+    /// How many artifacts are waiting to be fetched or discarded.
+    pub fn len(&self) -> usize {
+        self.entries.lock().expect("artifacts lock").len()
+    }
+
     /// Delete every artifact whose TTL has run out. Returns how many went, for
     /// the log line and for the tests.
     pub async fn sweep(&self) -> usize {

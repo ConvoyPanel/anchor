@@ -39,6 +39,13 @@ pub enum ConsoleTarget {
 pub struct RelayTarget {
     pub url: UrlString,
     pub token: String,
+    /// The agent's cluster CA, PEM, possibly more than one certificate. When
+    /// present the relay trusts only these for a `wss://` agent and does not
+    /// check the name, because the agent serves its Proxmox certificate and is
+    /// reached at an address that certificate does not name. Absent for an
+    /// agent behind a proxy with a public certificate.
+    #[serde(default)]
+    pub ca: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -202,6 +209,13 @@ pub struct InstallSpec {
     /// existing import caller correct without changing what it sends.
     #[serde(default = "default_finalize_as_template")]
     pub finalize_as_template: bool,
+    /// The CA to verify `url` against instead of the system's, PEM. A
+    /// migration downloads straight from the source agent, which serves its
+    /// Proxmox certificate, so the panel sends the source's cluster CA. As on
+    /// the relay, the name in that certificate is not checked. Absent for a
+    /// download from a CDN with a public certificate.
+    #[serde(default)]
+    pub ca: Option<String>,
 }
 
 fn default_finalize_as_template() -> bool {
@@ -380,6 +394,43 @@ mod tests {
         assert!(!spec.finalize_as_template);
     }
 
+    #[test]
+    fn an_install_spec_without_a_ca_uses_the_system_roots() {
+        let spec: InstallSpec = serde_json::from_str(
+            r#"{"name":"debian-12","url":"https://example.invalid/a.vma.zst",
+                "sha256":"ab","vmid":900,"storage":"local"}"#,
+        )
+        .expect("spec parses");
+
+        assert!(spec.ca.is_none());
+    }
+
+    #[test]
+    fn a_migration_install_spec_carries_the_source_cluster_ca() {
+        let spec: InstallSpec = serde_json::from_str(
+            r#"{"name":"guest-101","url":"https://100.64.0.7:2115/artifacts/x",
+                "sha256":"ab","vmid":901,"storage":"local","finalize_as_template":false,
+                "ca":"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"}"#,
+        )
+        .expect("spec parses");
+
+        assert!(spec.ca.unwrap().starts_with("-----BEGIN CERTIFICATE-----"));
+    }
+
+    #[test]
+    fn a_relay_target_may_carry_a_ca() {
+        let without: RelayTarget =
+            serde_json::from_str(r#"{"url":"wss://100.64.0.7:2115/api/v1/console","token":"t"}"#)
+                .unwrap();
+        assert!(without.ca.is_none());
+
+        let with: RelayTarget = serde_json::from_str(
+            r#"{"url":"wss://100.64.0.7:2115/api/v1/console","token":"t","ca":"pem"}"#,
+        )
+        .unwrap();
+        assert_eq!(with.ca.as_deref(), Some("pem"));
+    }
+
     use std::net::SocketAddr;
 
     use jsonwebtoken::{EncodingKey, Header, encode};
@@ -396,6 +447,8 @@ mod tests {
             secret: "12345678901234567890123456789012".into(),
             panel_url: Url::parse("https://panel.example.com").unwrap(),
             public_url: None,
+            tls: Default::default(),
+            revision: None,
             agent: AgentConfig::default(),
         }
     }

@@ -57,6 +57,15 @@ pub enum Error {
     /// enrollment. Only ever printed as a warning: enrollment carries on.
     #[error("{0}")]
     Pveum(String),
+    /// A certificate, key or CA that could not be read or used. The message
+    /// names the file or the field, because it is what an admin sees when the
+    /// panel's settings are refused.
+    #[error("{0}")]
+    Tls(String),
+    /// Not a failure: the settings changed in a way only a fresh start can
+    /// apply, and exiting non-zero is how the supervisor is asked for one.
+    #[error("{0}")]
+    Restart(String),
     #[error("health check failed with HTTP {0}")]
     Health(reqwest::StatusCode),
     #[error(transparent)]

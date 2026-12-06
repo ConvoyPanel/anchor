@@ -8,5 +8,6 @@ mod protocol;
 mod pve;
 mod snippets;
 mod templates;
+mod tls;
 
 pub use error::{Error, Result};

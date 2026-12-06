@@ -1,14 +1,15 @@
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+use std::path::{Path, PathBuf};
 
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::{Config, Mode},
+    config::{Config, Mode, Tls},
     error::{Error, Result},
-    panel::report::Report,
+    panel::{report::Report, settings},
     pve::token::{self as pve_token, ApiToken, Pveum, SystemPveum},
+    tls,
 };
 
 #[derive(Debug, Serialize)]
@@ -108,16 +109,38 @@ async fn enroll_with(
 
     let response: EnrollmentResponse = response.json().await?;
     response.config.validate()?;
-    let contents = toml::to_string_pretty(&response.config)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::Configuration("configuration path has no parent".into()))?;
-    tokio::fs::create_dir_all(parent).await?;
+    if path.parent().is_none() {
+        return Err(Error::Configuration(
+            "configuration path has no parent".into(),
+        ));
+    }
+    response.config.save(&path).await?;
 
-    let temporary = path.with_extension("toml.tmp");
-    tokio::fs::write(&temporary, contents).await?;
-    tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).await?;
-    tokio::fs::rename(temporary, path).await?;
+    // Both belong to whatever was enrolled here before. A refusal it recorded
+    // names a revision of that installation's settings, and must not stop this
+    // one's being applied.
+    for stale in [
+        settings::previous_path(&path),
+        settings::rejected_path(&path),
+    ] {
+        if let Err(error) = tokio::fs::remove_file(&stale).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("warning: could not remove {}: {error}", stale.display());
+        }
+    }
+
+    // Not fatal: the panel has already registered this node. But the first
+    // start would fail, and this is the moment someone is watching.
+    if response.config.tls == Tls::Proxmox
+        && let Err(error) =
+            tls::load_proxmox_certificate(Path::new(&response.config.agent.pve_local_dir)).await
+    {
+        eprintln!(
+            "warning: the panel asked for HTTPS with this node's Proxmox certificate, \
+             which could not be loaded, so Anchor will not start: {error}"
+        );
+    }
 
     // Only once this host is configured: the panel now holds the new token,
     // so the ones it held for earlier enrollments of this host can go.
@@ -311,6 +334,94 @@ mod tests {
         // Without a new token in the panel's hands, the old ones are still
         // the ones it uses.
         assert_eq!(pveum.calls().len(), 1);
+    }
+
+    /// A current panel hands a new agent the HTTPS listener and the revision
+    /// of the settings it holds. Both have to survive the trip into the file
+    /// and back out of it.
+    #[tokio::test]
+    async fn writes_the_listener_and_revision_the_panel_chose() {
+        let (url, seen) = panel(
+            StatusCode::OK,
+            json!({
+                "config": {
+                    "mode": "agent",
+                    "listen_addr": "0.0.0.0:2115",
+                    "installation_id": "anchor_1",
+                    "secret": "12345678901234567890123456789012",
+                    "panel_url": "https://panel.example.com/",
+                    "tls": "proxmox",
+                    "revision": "7f3c2a",
+                }
+            }),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        // Left behind by an earlier installation on this host.
+        std::fs::write(settings::previous_path(&path), "stale").unwrap();
+        std::fs::write(
+            settings::rejected_path(&path),
+            r#"{"revision":"7f3c2a","message":"stale"}"#,
+        )
+        .unwrap();
+
+        enroll_with(
+            &FakePveum::new(node),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap();
+
+        let written = Config::load(&path).await.unwrap();
+        assert_eq!(written.tls, Tls::Proxmox);
+        assert_eq!(written.revision.as_deref(), Some("7f3c2a"));
+        assert_eq!(written.listen_addr, "0.0.0.0:2115".parse().unwrap());
+        assert!(!settings::previous_path(&path).exists());
+        assert!(!settings::rejected_path(&path).exists());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let request = seen.lock().unwrap().take().unwrap();
+        assert!(
+            request["report"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("config.remote"))
+        );
+    }
+
+    /// A file from a panel that knows nothing of either still loads, as the
+    /// plain listener it always was.
+    #[tokio::test]
+    async fn an_older_panels_configuration_is_plain_http() {
+        let (url, _) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+
+        enroll_with(
+            &FakePveum::new(node),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains("revision"), "{contents}");
+        let written = Config::load(&path).await.unwrap();
+        assert_eq!(written.tls, Tls::Off);
+        assert_eq!(written.revision, None);
     }
 
     #[tokio::test]

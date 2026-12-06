@@ -1,0 +1,707 @@
+//! Settings the panel sends back in its heartbeat reply, and the two files
+//! beside `anchor.toml` that let a bad revision undo itself.
+//!
+//! The panel is the one place an admin edits where an Anchor listens and how,
+//! so a revision that cannot work must not be able to strand the node: Anchor
+//! checks what it can before applying one, and keeps the previous file to fall
+//! back to for what it can only find out by starting.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::{
+    config::{Config, Tls, with_suffix, write_private},
+    error::Error,
+    tls,
+};
+
+/// The panel's answer to a heartbeat. Older panels send no body at all, which
+/// is the same as sending no settings.
+#[derive(Debug, Default, Deserialize)]
+pub struct Reply {
+    #[serde(default)]
+    pub config: Option<Offer>,
+}
+
+/// One revision of the settings the panel wants this installation to run
+/// with. A field that is absent is left as it is.
+///
+/// The values are strings rather than their parsed types so that one this
+/// build cannot use is a revision it refuses and reports, not a reply it
+/// cannot read and the panel never hears about.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Offer {
+    pub revision: String,
+    #[serde(default)]
+    pub panel_url: Option<String>,
+    #[serde(default)]
+    pub listen_addr: Option<String>,
+    #[serde(default)]
+    pub tls: Option<String>,
+}
+
+/// A revision this installation refused, and why, in words the panel can show
+/// an admin.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Rejection {
+    pub revision: String,
+    pub message: String,
+}
+
+/// What the heartbeat tells the panel about its settings.
+#[derive(Debug, Serialize)]
+pub struct Status<'a> {
+    pub revision: Option<&'a str>,
+    pub error: Option<&'a Rejection>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing to do: this revision is already in effect, or already refused.
+    Unchanged,
+    /// Written to disk and in effect from the next heartbeat.
+    Applied,
+    Rejected,
+    /// Valid, but it needs a restart that would interrupt work in progress.
+    /// The next heartbeat tries again.
+    Deferred,
+    /// Written to disk. The process has to exit so its supervisor starts it
+    /// again with the new file.
+    Restart,
+}
+
+/// The settings the heartbeat runs with, and the file they came from.
+pub struct Settings {
+    path: PathBuf,
+    /// What this process is running with. Only `panel_url` and `revision`
+    /// change without a restart.
+    config: Config,
+    rejected: Option<Rejection>,
+    /// The revision last deferred, so the log says so once rather than every
+    /// minute until the work it waits for is done.
+    deferred: Option<String>,
+}
+
+impl Settings {
+    pub async fn open(path: PathBuf, config: Config) -> Self {
+        let rejected = read_rejection(&rejected_path(&path)).await;
+
+        Self {
+            path,
+            config,
+            rejected,
+            deferred: None,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn status(&self) -> Status<'_> {
+        Status {
+            revision: self.config.revision.as_deref(),
+            error: self.rejected.as_ref(),
+        }
+    }
+
+    /// Apply `offer` if it is new, valid, and can be applied now.
+    ///
+    /// `busy` says what a restart would interrupt right now, if anything.
+    pub async fn offer(&mut self, offer: Offer, busy: Option<String>) -> Outcome {
+        if self.config.revision.as_deref() == Some(offer.revision.as_str()) {
+            return Outcome::Unchanged;
+        }
+        // Refused once, refused for good. Trying again would mean restarting
+        // into the same failure every minute; the panel sends a new revision
+        // when an admin changes something.
+        if self
+            .rejected
+            .as_ref()
+            .is_some_and(|rejected| rejected.revision == offer.revision)
+        {
+            return Outcome::Unchanged;
+        }
+
+        let candidate = match self.candidate(&offer).await {
+            Ok(candidate) => candidate,
+            Err(message) => return self.reject(offer.revision, message).await,
+        };
+
+        if candidate.listen_addr == self.config.listen_addr && candidate.tls == self.config.tls {
+            if let Err(error) = candidate.save(&self.path).await {
+                let message = format!("could not write {}: {error}", self.path.display());
+                return self.reject(offer.revision, message).await;
+            }
+
+            tracing::info!(
+                revision = offer.revision,
+                panel_url = %candidate.panel_url,
+                "applied settings from the panel"
+            );
+            self.config.panel_url = candidate.panel_url;
+            self.config.revision = candidate.revision;
+            self.clear_rejection().await;
+            return Outcome::Applied;
+        }
+
+        // Of everything a restart could fail on, the certificate is the one
+        // that can be checked from here. A port already in use cannot be, and
+        // that is what `anchor.toml.previous` is for.
+        if candidate.tls == Tls::Proxmox
+            && let Err(error) =
+                tls::load_proxmox_certificate(Path::new(&candidate.agent.pve_local_dir)).await
+        {
+            return self.reject(offer.revision, error.to_string()).await;
+        }
+
+        // Jobs and exports live in memory only, so a restart now would fail a
+        // migration part-way through. Settings can wait for it to finish.
+        if let Some(busy) = busy {
+            if self.deferred.as_deref() != Some(offer.revision.as_str()) {
+                tracing::info!(
+                    revision = offer.revision,
+                    waiting_for = busy,
+                    "the panel's new settings need a restart; waiting until nothing would be lost"
+                );
+                self.deferred = Some(offer.revision);
+            }
+            return Outcome::Deferred;
+        }
+
+        if let Err(message) = self.stage(&candidate).await {
+            return self.reject(offer.revision, message).await;
+        }
+
+        tracing::warn!(
+            revision = offer.revision,
+            listen_addr = %candidate.listen_addr,
+            tls = %candidate.tls,
+            "restarting to apply the panel's new settings"
+        );
+        Outcome::Restart
+    }
+
+    /// The file as it would be with `offer` applied, or why it cannot be.
+    ///
+    /// Built on the file rather than on what this process is running with, so
+    /// an admin's edit that is waiting for a restart is kept rather than
+    /// overwritten.
+    async fn candidate(&self, offer: &Offer) -> Result<Config, String> {
+        let mut candidate = match Config::load(&self.path).await {
+            Ok(on_disk) => on_disk,
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "could not read the configuration file back; applying the panel's settings to the running one"
+                );
+                self.config.clone()
+            }
+        };
+
+        candidate.revision = Some(offer.revision.clone());
+        if let Some(panel_url) = &offer.panel_url {
+            candidate.panel_url = Url::parse(panel_url)
+                .map_err(|error| format!("panel_url \"{panel_url}\" is not a URL: {error}"))?;
+        }
+        if let Some(listen_addr) = &offer.listen_addr {
+            candidate.listen_addr = listen_addr.parse().map_err(|error| {
+                format!("listen_addr \"{listen_addr}\" is not an address and port: {error}")
+            })?;
+        }
+        if let Some(tls) = &offer.tls {
+            candidate.tls = tls.parse()?;
+        }
+        candidate.validate().map_err(|error| error.to_string())?;
+
+        Ok(candidate)
+    }
+
+    /// Keep the current file as `anchor.toml.previous`, then write the new one.
+    async fn stage(&self, candidate: &Config) -> Result<(), String> {
+        let previous = previous_path(&self.path);
+        let current = tokio::fs::read(&self.path)
+            .await
+            .map_err(|error| format!("could not read {}: {error}", self.path.display()))?;
+        write_private(&previous, &current)
+            .await
+            .map_err(|error| format!("could not write {}: {error}", previous.display()))?;
+
+        if let Err(error) = candidate.save(&self.path).await {
+            // The old file is still in place, so there is nothing to roll back
+            // to and a stale copy would only confuse the next start.
+            let _ = tokio::fs::remove_file(&previous).await;
+            return Err(format!("could not write {}: {error}", self.path.display()));
+        }
+
+        Ok(())
+    }
+
+    async fn reject(&mut self, revision: String, message: String) -> Outcome {
+        tracing::warn!(revision, message, "refused settings from the panel");
+        let rejection = Rejection { revision, message };
+        write_rejection(&self.path, &rejection).await;
+        self.rejected = Some(rejection);
+        self.deferred = None;
+
+        Outcome::Rejected
+    }
+
+    async fn clear_rejection(&mut self) {
+        if self.rejected.take().is_some() {
+            remove_rejection(&self.path).await;
+        }
+    }
+}
+
+/// Called once the listener is up.
+///
+/// If `anchor.toml.previous` exists, this start is the restart that applied new
+/// settings, and they work: the copy kept to fall back to is finished with,
+/// and so is any refusal of an older revision.
+pub async fn confirm_start(path: &Path) {
+    let previous = previous_path(path);
+    match tokio::fs::remove_file(&previous).await {
+        Ok(()) => {
+            remove_rejection(path).await;
+            tracing::info!("started with the settings the panel sent");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %previous.display(), %error, "could not remove the previous configuration");
+        }
+    }
+}
+
+/// Called when the listener could not start with `config`.
+///
+/// Without `anchor.toml.previous` this is an ordinary startup failure. With
+/// it, the settings that failed are the panel's newest, so the previous file is
+/// put back and the failure recorded for the heartbeat to report. Either way
+/// the process exits non-zero, and the supervisor's next start uses whatever
+/// `anchor.toml` now says.
+pub async fn roll_back(path: &Path, config: &Config, error: Error) -> Error {
+    let previous = previous_path(path);
+    if !tokio::fs::try_exists(&previous).await.unwrap_or(false) {
+        return error;
+    }
+
+    let rejection = Rejection {
+        revision: config.revision.clone().unwrap_or_default(),
+        message: format!(
+            "could not start with listen_addr {} and tls = \"{}\": {error}",
+            config.listen_addr, config.tls
+        ),
+    };
+
+    if let Err(restore) = tokio::fs::rename(&previous, path).await {
+        return Error::Configuration(format!(
+            "{}; and could not restore {}: {restore}",
+            rejection.message,
+            previous.display()
+        ));
+    }
+    write_rejection(path, &rejection).await;
+
+    tracing::error!(
+        revision = rejection.revision,
+        message = rejection.message,
+        "restored the previous configuration; the next start uses it"
+    );
+    Error::Restart(rejection.message)
+}
+
+/// `anchor.toml.previous`: the file as it was before a revision that needs a
+/// restart was written. Present only between that write and a start that
+/// either works or restores it.
+pub fn previous_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".previous")
+}
+
+/// `anchor.rejected.json`: the last revision refused, kept across restarts so
+/// the one that failed to start is not tried again, and so the panel hears why.
+pub fn rejected_path(path: &Path) -> PathBuf {
+    path.with_extension("rejected.json")
+}
+
+async fn read_rejection(path: &Path) -> Option<Rejection> {
+    let contents = match tokio::fs::read(path).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not read the refused settings");
+            return None;
+        }
+    };
+
+    match serde_json::from_slice(&contents) {
+        Ok(rejection) => Some(rejection),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "ignoring an unreadable record of refused settings");
+            None
+        }
+    }
+}
+
+/// Best effort: a refusal that cannot be written is still remembered for as
+/// long as this process runs, and still reported.
+async fn write_rejection(config_path: &Path, rejection: &Rejection) {
+    let path = rejected_path(config_path);
+    let contents = serde_json::to_vec(rejection).expect("a rejection serialises");
+    if let Err(error) = write_private(&path, &contents).await {
+        tracing::warn!(path = %path.display(), %error, "could not record the refused settings");
+    }
+}
+
+async fn remove_rejection(config_path: &Path) {
+    let path = rejected_path(config_path);
+    if let Err(error) = tokio::fs::remove_file(&path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %error, "could not remove the record of refused settings");
+    }
+}
+
+/// Shared with the tests in `heartbeat`, which drive these files through a
+/// fake panel.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::config::{AgentConfig, Mode};
+
+    pub fn config(mode: Mode) -> Config {
+        Config {
+            mode,
+            listen_addr: "127.0.0.1:2115".parse().unwrap(),
+            installation_id: "anchor_1".into(),
+            secret: "12345678901234567890123456789012".into(),
+            panel_url: Url::parse("https://panel.example.com").unwrap(),
+            public_url: None,
+            tls: Tls::Off,
+            revision: Some("r1".into()),
+            agent: AgentConfig::default(),
+        }
+    }
+
+    /// A configuration written to a scratch directory, the way enrollment
+    /// leaves one, and the settings opened on it.
+    pub async fn on_disk(config: Config) -> (tempfile::TempDir, PathBuf, Settings) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        config.save(&path).await.unwrap();
+        let settings = Settings::open(path.clone(), config).await;
+
+        (dir, path, settings)
+    }
+
+    pub fn offer(revision: &str) -> Offer {
+        Offer {
+            revision: revision.into(),
+            panel_url: None,
+            listen_addr: None,
+            tls: None,
+        }
+    }
+
+    pub async fn written(path: &Path) -> Config {
+        Config::load(path).await.unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{testing::*, *};
+    use crate::{config::Mode, tls::testing::Ca};
+
+    #[tokio::test]
+    async fn the_same_revision_changes_nothing() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let before = tokio::fs::read(&path).await.unwrap();
+
+        let mut same = offer("r1");
+        same.panel_url = Some("https://elsewhere.example.com/".into());
+
+        assert_eq!(settings.offer(same, None).await, Outcome::Unchanged);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_new_panel_url_is_applied_without_a_restart() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+
+        let mut moved = offer("r2");
+        moved.panel_url = Some("https://new-panel.example.com/".into());
+        moved.listen_addr = Some("127.0.0.1:2115".into());
+        moved.tls = Some("off".into());
+
+        assert_eq!(settings.offer(moved, None).await, Outcome::Applied);
+        assert_eq!(
+            settings.config().panel_url.as_str(),
+            "https://new-panel.example.com/"
+        );
+        assert_eq!(settings.status().revision, Some("r2"));
+
+        let written = written(&path).await;
+        assert_eq!(written.panel_url.as_str(), "https://new-panel.example.com/");
+        assert_eq!(written.revision.as_deref(), Some("r2"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!previous_path(&path).exists());
+    }
+
+    /// An admin's edit made since the last start survives the panel's change.
+    #[tokio::test]
+    async fn keeps_an_edit_waiting_for_a_restart() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let mut edited = config(Mode::Agent);
+        edited.agent.templates_enabled = false;
+        edited.save(&path).await.unwrap();
+
+        let mut moved = offer("r2");
+        moved.panel_url = Some("https://new-panel.example.com/".into());
+        assert_eq!(settings.offer(moved, None).await, Outcome::Applied);
+
+        assert!(!written(&path).await.agent.templates_enabled);
+    }
+
+    #[tokio::test]
+    async fn a_new_listener_is_staged_for_a_restart() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let before = tokio::fs::read(&path).await.unwrap();
+
+        let mut opened = offer("r2");
+        opened.listen_addr = Some("0.0.0.0:2115".into());
+
+        assert_eq!(settings.offer(opened, None).await, Outcome::Restart);
+        assert_eq!(tokio::fs::read(previous_path(&path)).await.unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(previous_path(&path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let written = written(&path).await;
+        assert_eq!(written.listen_addr, "0.0.0.0:2115".parse().unwrap());
+        assert_eq!(written.revision.as_deref(), Some("r2"));
+    }
+
+    #[tokio::test]
+    async fn switching_on_tls_checks_the_certificate_first() {
+        let mut config = config(Mode::Agent);
+        let pve = tempfile::tempdir().unwrap();
+        config.agent.pve_local_dir = pve.path().display().to_string();
+        let (_dir, path, mut settings) = on_disk(config).await;
+
+        let mut secured = offer("r2");
+        secured.listen_addr = Some("0.0.0.0:2115".into());
+        secured.tls = Some("proxmox".into());
+
+        assert_eq!(
+            settings.offer(secured.clone(), None).await,
+            Outcome::Rejected
+        );
+        let error = settings.status().error.unwrap().clone();
+        assert_eq!(error.revision, "r2");
+        assert!(error.message.contains("pve-ssl.pem"), "{}", error.message);
+        assert_eq!(written(&path).await.tls, Tls::Off);
+        assert!(!previous_path(&path).exists());
+
+        // Fixing the node does not bring the same revision back.
+        Ca::new("PVE Cluster Manager CA")
+            .issue(&["pve1"])
+            .install(pve.path(), "pve-ssl");
+        assert_eq!(
+            settings.offer(secured.clone(), None).await,
+            Outcome::Unchanged
+        );
+
+        // Nor does a restart, which reads the refusal back from disk.
+        let mut restarted = Settings::open(path.clone(), written(&path).await).await;
+        assert_eq!(restarted.status().error, Some(&error));
+        assert_eq!(restarted.offer(secured, None).await, Outcome::Unchanged);
+
+        // A new revision is a new attempt.
+        let mut again = offer("r3");
+        again.listen_addr = Some("0.0.0.0:2115".into());
+        again.tls = Some("proxmox".into());
+        assert_eq!(restarted.offer(again, None).await, Outcome::Restart);
+        assert_eq!(written(&path).await.tls, Tls::Proxmox);
+    }
+
+    #[tokio::test]
+    async fn refuses_what_it_cannot_parse_and_says_why() {
+        for (field, value, expected) in [
+            ("listen_addr", "everywhere", "listen_addr"),
+            ("tls", "acme", "tls must be"),
+            ("panel_url", "not a url", "panel_url"),
+            ("panel_url", "ftp://panel.example.com/", "http or https"),
+        ] {
+            let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+            let before = tokio::fs::read(&path).await.unwrap();
+            let mut bad = offer("r2");
+            match field {
+                "listen_addr" => bad.listen_addr = Some(value.into()),
+                "tls" => bad.tls = Some(value.into()),
+                _ => bad.panel_url = Some(value.into()),
+            }
+
+            assert_eq!(settings.offer(bad, None).await, Outcome::Rejected);
+            let message = &settings.status().error.unwrap().message;
+            assert!(message.contains(expected), "{field}={value}: {message}");
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+            assert_eq!(settings.status().revision, Some("r1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_refuses_tls() {
+        let (_dir, _path, mut settings) = on_disk(config(Mode::Relay)).await;
+        let mut secured = offer("r2");
+        secured.tls = Some("proxmox".into());
+
+        assert_eq!(settings.offer(secured, None).await, Outcome::Rejected);
+        assert!(
+            settings
+                .status()
+                .error
+                .unwrap()
+                .message
+                .contains("only valid for an agent")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_revision_clears_the_refusal() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let mut bad = offer("r2");
+        bad.tls = Some("acme".into());
+        assert_eq!(settings.offer(bad, None).await, Outcome::Rejected);
+        assert!(rejected_path(&path).exists());
+
+        let mut good = offer("r3");
+        good.panel_url = Some("https://new-panel.example.com/".into());
+        assert_eq!(settings.offer(good, None).await, Outcome::Applied);
+
+        assert!(settings.status().error.is_none());
+        assert!(!rejected_path(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn a_restart_waits_for_work_in_progress() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let before = tokio::fs::read(&path).await.unwrap();
+        let mut opened = offer("r2");
+        opened.listen_addr = Some("0.0.0.0:2115".into());
+
+        assert_eq!(
+            settings
+                .offer(opened.clone(), Some("1 running job".into()))
+                .await,
+            Outcome::Deferred
+        );
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+        assert!(!previous_path(&path).exists());
+
+        assert_eq!(settings.offer(opened, None).await, Outcome::Restart);
+    }
+
+    /// The new settings could not be served: the previous file goes back, the
+    /// failure is recorded, and the next start reports it.
+    #[tokio::test]
+    async fn a_failed_start_restores_the_previous_file() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let before = tokio::fs::read(&path).await.unwrap();
+        let mut opened = offer("r2");
+        opened.listen_addr = Some("192.0.2.1:2115".into());
+        assert_eq!(settings.offer(opened.clone(), None).await, Outcome::Restart);
+
+        let failed = written(&path).await;
+        let error = roll_back(
+            &path,
+            &failed,
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "Cannot assign requested address",
+            )),
+        )
+        .await;
+
+        assert!(matches!(error, Error::Restart(_)));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+        assert!(!previous_path(&path).exists());
+
+        let restarted = Settings::open(path.clone(), written(&path).await).await;
+        let status = restarted.status();
+        assert_eq!(status.revision, Some("r1"));
+        let rejected = status.error.unwrap();
+        assert_eq!(rejected.revision, "r2");
+        assert!(
+            rejected.message.contains("Cannot assign requested address"),
+            "{}",
+            rejected.message
+        );
+
+        // And the revision that failed is not tried a second time.
+        let mut restarted = restarted;
+        assert_eq!(restarted.offer(opened, None).await, Outcome::Unchanged);
+    }
+
+    /// Without a previous file there is nothing to go back to, and the start
+    /// fails the way it always has.
+    #[tokio::test]
+    async fn a_failed_start_without_a_previous_file_is_an_ordinary_failure() {
+        let (_dir, path, _settings) = on_disk(config(Mode::Agent)).await;
+        let before = tokio::fs::read(&path).await.unwrap();
+
+        let error = roll_back(
+            &path,
+            &written(&path).await,
+            Error::Configuration("in use".into()),
+        )
+        .await;
+
+        assert!(matches!(error, Error::Configuration(_)));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+        assert!(!rejected_path(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn a_clean_start_after_a_switch_discards_the_fallback() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let mut bad = offer("r2");
+        bad.tls = Some("acme".into());
+        settings.offer(bad, None).await;
+        let mut opened = offer("r3");
+        opened.listen_addr = Some("0.0.0.0:2115".into());
+        assert_eq!(settings.offer(opened, None).await, Outcome::Restart);
+
+        confirm_start(&path).await;
+
+        assert!(!previous_path(&path).exists());
+        assert!(!rejected_path(&path).exists());
+        assert_eq!(written(&path).await.revision.as_deref(), Some("r3"));
+    }
+
+    /// An ordinary restart, with no switch behind it, keeps the refusal: the
+    /// revision it names is still the one the panel would send.
+    #[tokio::test]
+    async fn an_ordinary_start_keeps_the_refusal() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let mut bad = offer("r2");
+        bad.tls = Some("acme".into());
+        settings.offer(bad, None).await;
+
+        confirm_start(&path).await;
+
+        assert!(rejected_path(&path).exists());
+    }
+}
