@@ -19,6 +19,8 @@ systemctl status anchor
 
 Enrollment creates `/etc/anchor/anchor.toml` with mode `0600`. Package upgrades preserve that file.
 
+Agent enrollment also creates the Proxmox VE API token Convoy uses to manage the node, so there is no token to create in Proxmox and paste into the panel. Anchor runs `pveum` to add `root@pam!convoy-anchor-<8 hex digits>` without privilege separation and sends the token with the enrollment request. If the panel refuses the enrollment, the token is removed again. Once the panel accepts it, any other `root@pam` token whose name starts with `convoy-anchor-` is removed, because those came from earlier enrollments of this host. No other token is touched. If `pveum` cannot create the token, enrollment continues without one and prints a warning, and the panel says whether it can proceed without it. Relay enrollment never creates a token.
+
 Anchor listens on `127.0.0.1:2115` by default. To expose an agent directly, place a native Caddy installation or another WebSocket-capable proxy in front:
 
 ```caddyfile

@@ -19,6 +19,7 @@ Coterm data will not be migrated. Convoy will remove the temporary Proxmox conso
 - TLS termination is external by default. Anchor binds to `127.0.0.1:2115` unless configured otherwise.
 - Bind address and panel-advertised public URL are separate settings.
 - Installation uses a one-time enrollment token, similar to a Tailscale auth key. The resulting installation secret is stored with mode `0600`.
+- Agent enrollment creates the panel's Proxmox API token itself, with `pveum user token add root@pam convoy-anchor-<8 hex> --privsep 0`, and sends it in the enrollment report as `"proxmox_token": { "id": "root@pam!convoy-anchor-…", "secret": "…" }`. The field is left out for relays and when `pveum` fails, which is a warning, not an error. A refused enrollment, or one that never reached the panel, removes the token. An accepted one removes the host's other `convoy-anchor-` tokens after the configuration is written. Nothing without that prefix is ever removed, and the secret is never logged. The `pveum` JSON output was checked on PVE 9.2.25.
 - Product versions and protocol versions are independent. Protocol v1 is explicitly negotiated in the session JWT and WebSocket subprotocol.
 - Updates are initiated by the administrator. The panel reports installed version, compatibility, and update state.
 - The same full-screen panel console route can be opened in the current tab or a new window.

@@ -53,6 +53,10 @@ pub enum Error {
     /// the node's, so it is a 500 and its detail goes to the log.
     #[error("{0}")]
     Pvesm(String),
+    /// `pveum` could not create, list or remove an API token during
+    /// enrollment. Only ever printed as a warning: enrollment carries on.
+    #[error("{0}")]
+    Pveum(String),
     #[error("health check failed with HTTP {0}")]
     Health(reqwest::StatusCode),
     #[error(transparent)]

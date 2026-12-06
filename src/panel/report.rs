@@ -6,6 +6,7 @@ use crate::{
     api::{AGENT_CAPABILITIES, RELAY_CAPABILITIES, TEMPLATE_CAPABILITY},
     config::Mode,
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
+    pve::token::ApiToken,
 };
 
 /// What this machine says about itself when it asks to join a panel.
@@ -40,6 +41,12 @@ pub struct Report {
     pub version: &'static str,
     pub protocol: ProtocolRange,
     pub capabilities: Vec<&'static str>,
+    /// The Proxmox API token enrollment created for the panel to manage this
+    /// node with. Unlike the rest of the report this is a credential, not
+    /// evidence. Absent when it could not be created, and always on a relay,
+    /// which never creates one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxmox_token: Option<ApiToken>,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +101,8 @@ impl Report {
             version: env!("CARGO_PKG_VERSION"),
             protocol: ProtocolRange::default(),
             capabilities: capabilities(mode),
+            // Enrollment creates it, not the probe.
+            proxmox_token: None,
         }
     }
 }
