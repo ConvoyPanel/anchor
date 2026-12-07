@@ -7,6 +7,8 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+## v0.1.0-alpha.1
+
 The first release of Anchor, the node agent and console relay that replace Coterm in Convoy.
 
 ### Added
