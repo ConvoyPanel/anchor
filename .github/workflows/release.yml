@@ -103,8 +103,17 @@ jobs:
         with:
           name: release-notes
 
+      # GitHub turns the `~` in a Debian prerelease version into `.` when it
+      # stores an asset, so the files are given those names first. Otherwise
+      # SHA256SUMS would name files the release does not have. The apt
+      # repository names each package from its control fields, not the file.
       - name: Checksums
+        shell: bash
         run: |
+          shopt -s nullglob
+          for deb in dist/*~*.deb; do
+            mv -- "$deb" "${deb//\~/.}"
+          done
           (cd dist && sha256sum -- *.deb > SHA256SUMS)
           # shellcheck disable=SC2016 # the backticks are a Markdown fence
           printf '\n#### SHA256 checksums\n\n```\n%s\n```\n' "$(cat dist/SHA256SUMS)" >> RELEASE_NOTES.md

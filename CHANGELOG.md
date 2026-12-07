@@ -7,6 +7,12 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+### Fixed
+
+- **Release checksums.** `SHA256SUMS` names the packages the way the release serves them, so
+  `sha256sum -c SHA256SUMS` works on downloaded packages. It used to list prerelease packages with a `~` in the
+  version, where the download has a `.`.
+
 ## v0.1.0-alpha.1
 
 The first release of Anchor, the node agent and console relay that replace Coterm in Convoy.
