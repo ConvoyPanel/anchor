@@ -128,8 +128,8 @@ mod tests {
     use super::*;
     use crate::{
         api::{
-            CONFIG_REMOTE_CAPABILITY, EXPORT_CAPABILITY, RELAY_CAPABILITIES, SNIPPETS_CAPABILITY,
-            TEMPLATE_CAPABILITY,
+            CONFIG_REMOTE_CAPABILITY, EXPORT_CAPABILITY, PORT_FORWARDS_CAPABILITY,
+            RELAY_CAPABILITIES, SNIPPETS_CAPABILITY, TEMPLATE_CAPABILITY,
         },
         config::{Config, Tls},
         panel::settings::{
@@ -149,6 +149,7 @@ mod tests {
         assert!(capabilities.contains(&TEMPLATE_CAPABILITY));
         assert!(capabilities.contains(&EXPORT_CAPABILITY));
         assert!(capabilities.contains(&SNIPPETS_CAPABILITY));
+        assert!(capabilities.contains(&PORT_FORWARDS_CAPABILITY));
         assert!(capabilities.contains(&CONFIG_REMOTE_CAPABILITY));
     }
 
@@ -157,11 +158,13 @@ mod tests {
         let mut config = config(Mode::Agent);
         config.agent.exports_enabled = false;
         config.agent.snippets_enabled = false;
+        config.agent.port_forwards_enabled = false;
 
         let capabilities = heartbeat(&settings_for(config).await).capabilities;
 
         assert!(!capabilities.contains(&EXPORT_CAPABILITY));
         assert!(!capabilities.contains(&SNIPPETS_CAPABILITY));
+        assert!(!capabilities.contains(&PORT_FORWARDS_CAPABILITY));
         assert!(capabilities.contains(&TEMPLATE_CAPABILITY));
     }
 
@@ -173,6 +176,7 @@ mod tests {
             assert!(capabilities.contains(relay));
         }
         assert!(!capabilities.contains(&TEMPLATE_CAPABILITY));
+        assert!(!capabilities.contains(&PORT_FORWARDS_CAPABILITY));
     }
 
     /// A panel that answers every heartbeat with `status` and `body` (`None`

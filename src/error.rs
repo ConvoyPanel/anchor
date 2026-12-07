@@ -69,6 +69,18 @@ pub enum Error {
     /// the node's, so it is a 500 and its detail goes to the log.
     #[error("{0}")]
     Pvesm(String),
+    #[error("port forwards are disabled on this Anchor")]
+    PortForwardsDisabled,
+    /// A port forward request refused for what it asked for: a body that is
+    /// not the one the token was minted for, or a forward that is not valid.
+    #[error("{0}")]
+    InvalidPortForwards(String),
+    #[error("the port forward list is larger than the {0}-byte limit")]
+    PortForwardsTooLarge(usize),
+    /// `nft` could not be run or refused the ruleset. The node's fault rather
+    /// than the request's, so it is a 500 and its stderr goes to the log.
+    #[error("{0}")]
+    Nft(String),
     /// `pveum` could not create, list or remove an API token during
     /// enrollment. Only ever printed as a warning: enrollment carries on.
     #[error("{0}")]
@@ -112,7 +124,8 @@ impl IntoResponse for Error {
             | Self::InvalidMode(_)
             | Self::Template(_)
             | Self::InvalidSnippet(_)
-            | Self::InvalidProxmoxRequest(_) => StatusCode::BAD_REQUEST,
+            | Self::InvalidProxmoxRequest(_)
+            | Self::InvalidPortForwards(_) => StatusCode::BAD_REQUEST,
             // The panel can act on this one: it names a file this node does not
             // have, which is a packaging problem an admin can fix.
             Self::Schema(_) => StatusCode::NOT_IMPLEMENTED,
@@ -121,10 +134,11 @@ impl IntoResponse for Error {
             | Self::ExportsDisabled
             | Self::SnippetsDisabled
             | Self::SnippetStorage(_)
-            | Self::ProxmoxTokenMissing => StatusCode::CONFLICT,
-            Self::SnippetTooLarge(_) | Self::ProxmoxBodyTooLarge(_) => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
+            | Self::ProxmoxTokenMissing
+            | Self::PortForwardsDisabled => StatusCode::CONFLICT,
+            Self::SnippetTooLarge(_)
+            | Self::ProxmoxBodyTooLarge(_)
+            | Self::PortForwardsTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ProxmoxUnreachable(_) => StatusCode::BAD_GATEWAY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };

@@ -11,6 +11,7 @@ use crate::{
         enrollment, heartbeat,
         settings::{self, Settings},
     },
+    port_forwards,
     tls::{self, Certificates, TlsListener},
 };
 
@@ -110,6 +111,9 @@ async fn serve(path: PathBuf) -> Result<()> {
     // Nothing else deletes an artifact whose migration failed before the panel
     // got as far as `Discard`.
     let sweeper = tokio::spawn(jobs.artifacts().clone().run_sweeper());
+    // Forwards are kernel state and do not survive a reboot. Put back in the
+    // background, so a failing `nft` never holds up the listener.
+    tokio::spawn(port_forwards::restore(Arc::clone(&config)));
 
     // The heartbeat only returns when the panel's settings need a restart.
     let settings = Settings::open(path, (*config).clone()).await;
@@ -233,7 +237,10 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panel::settings::{previous_path, rejected_path, testing::config};
+    use crate::{
+        panel::settings::{previous_path, rejected_path, testing::config},
+        port_forwards::{PortForwards, testing::FakeNft},
+    };
 
     /// The settings a restart was meant to apply, written the way the
     /// heartbeat writes them: the old file kept beside the new one.
@@ -310,5 +317,82 @@ mod tests {
         assert!(matches!(error, Error::Io(_)), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!rejected_path(&path).exists());
+    }
+
+    /// nftables rules are gone after a reboot, so a start puts back the last
+    /// set the panel sent.
+    #[tokio::test]
+    async fn startup_puts_the_saved_port_forwards_back() {
+        let nft = FakeNft::recording();
+        let body = br#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#;
+        std::fs::create_dir_all(nft.state_path().parent().unwrap()).unwrap();
+        std::fs::write(nft.state_path(), body).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let mut config = config(Mode::Agent);
+        config.listen_addr = "127.0.0.1:0".parse().unwrap();
+        // Nothing listens here, so the heartbeat fails straight away.
+        config.panel_url = url::Url::parse("http://127.0.0.1:9/").unwrap();
+        config.agent.template_temp_dir = dir.path().join("tmp").display().to_string();
+        config.agent.export_dir = dir.path().join("exports").display().to_string();
+        nft.configure(&mut config.agent);
+        config.save(&path).await.unwrap();
+
+        let serving = tokio::spawn(serve(path));
+        let scripts = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let scripts = nft.scripts();
+                if !scripts.is_empty() {
+                    break scripts;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the saved forwards are applied at startup");
+        serving.abort();
+
+        assert_eq!(scripts, [PortForwards::parse(body).unwrap().render()]);
+    }
+
+    /// A saved set nft refuses is logged, and Anchor serves regardless.
+    #[tokio::test]
+    async fn a_failed_restore_does_not_stop_startup() {
+        let nft = FakeNft::failing();
+        std::fs::create_dir_all(nft.state_path().parent().unwrap()).unwrap();
+        std::fs::write(nft.state_path(), br#"{"forwards":[]}"#).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = taken.local_addr().unwrap();
+        drop(taken);
+        let mut config = config(Mode::Agent);
+        config.listen_addr = address;
+        config.panel_url = url::Url::parse("http://127.0.0.1:9/").unwrap();
+        config.agent.template_temp_dir = dir.path().join("tmp").display().to_string();
+        config.agent.export_dir = dir.path().join("exports").display().to_string();
+        nft.configure(&mut config.agent);
+        config.save(&path).await.unwrap();
+
+        let serving = tokio::spawn(serve(path));
+        let healthy = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(response) = reqwest::get(format!("http://{address}/health")).await
+                    && response.status().is_success()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        serving.abort();
+
+        assert!(
+            healthy.is_ok(),
+            "Anchor did not serve after a failed restore"
+        );
     }
 }

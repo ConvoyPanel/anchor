@@ -39,4 +39,8 @@ The first release of Anchor, the node agent and console relay that replace Coter
   restores it there.
 - **Provisioner snippets.** Writes and removes the cloud-init snippets for the panel's provisioner scripts, on any
   storage with the snippets content type.
+- **Port forwards.** Applies the node's port forwards from the panel as DNAT rules in the nftables table
+  `ip convoy_port_forwards`, replacing the whole set each time, and applies the last set again when Anchor starts.
+  The systemd unit loads the nftables NAT modules before Anchor starts. Set `agent.port_forwards_enabled = false` to
+  turn this off.
 - **Debian package** for amd64 and arm64, with a hardened systemd unit, for Proxmox VE 8 and 9.

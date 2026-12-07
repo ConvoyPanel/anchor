@@ -2,12 +2,11 @@ use axum::{
     Json,
     body::Body,
     extract::{Path as UrlPath, State},
-    http::{HeaderMap, header},
+    http::HeaderMap,
 };
-use futures_util::StreamExt;
 use serde::Serialize;
 
-use super::{AppState, bearer, ensure_agent};
+use super::{AppState, bearer, ensure_agent, read_body};
 use crate::{
     error::{Error, Result},
     protocol::{SnippetAction, decode_snippet},
@@ -37,7 +36,10 @@ pub async fn write(
     };
 
     let snippet = Snippet::new(&storage, &name)?;
-    let contents = read_body(&headers, body).await?;
+    let contents = read_body(&headers, body, MAX_SNIPPET_BYTES, || {
+        Error::SnippetTooLarge(MAX_SNIPPET_BYTES)
+    })
+    .await?;
     let written = snippet
         .write(&state.config.agent, &sha256, contents)
         .await?;
@@ -108,32 +110,4 @@ fn authorise(
     }
 
     Ok(claims.snippet)
-}
-
-/// Read the body into memory, refusing it the moment it passes the limit.
-///
-/// A declared `Content-Length` over the limit is refused without reading a
-/// byte; a body that declares nothing, or lies, is cut off as soon as it
-/// crosses the line rather than after it has all arrived.
-async fn read_body(headers: &HeaderMap, body: Body) -> Result<Vec<u8>> {
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-
-    if declared.is_some_and(|length| length > MAX_SNIPPET_BYTES as u64) {
-        return Err(Error::SnippetTooLarge(MAX_SNIPPET_BYTES));
-    }
-
-    let mut contents = Vec::with_capacity(declared.unwrap_or_default() as usize);
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if contents.len() + chunk.len() > MAX_SNIPPET_BYTES {
-            return Err(Error::SnippetTooLarge(MAX_SNIPPET_BYTES));
-        }
-        contents.extend_from_slice(&chunk);
-    }
-
-    Ok(contents)
 }

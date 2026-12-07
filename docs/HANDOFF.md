@@ -73,6 +73,37 @@ Status codes: `401` for the token, `400` for a bad name or a body that does not 
 
 The hardened unit can write `/var/lib/vz` and `/mnt/pve`. A directory storage mounted anywhere else needs a drop-in adding its path to `ReadWritePaths`. A storage with `content-dirs` pointing snippets at a directory not called `snippets` is refused. Not yet exercised against a live node.
 
+## Port Forwards
+
+The panel forwards ports on a node's own addresses to guests on its NAT network. Anchor applies them as DNAT rules.
+
+Endpoint:
+
+- `PUT /api/v1/port-forwards` — the body is the node's complete list, `{"forwards": [{"protocol": "tcp", "port": 20022, "destination": "10.98.0.5", "destination_port": 22}, ...]}`. Answers `{ "applied": <number of entries> }`.
+
+The bearer token is its own claim set, keyed `port_forwards`, with `{"sha256": "<lowercase hex SHA-256 of the exact body>"}`. The body is read only after the token checks out, and must hash to the claim's `sha256`.
+
+`protocol` is `tcp` or `udp`, `port` and `destination_port` are 1 to 65535, and `destination` is an IPv4 address. A `(protocol, port)` pair may appear once, the list holds at most 8192 entries, and unknown fields are refused. Each request replaces the whole set, so sending the same list again changes nothing and an empty list removes every forward.
+
+Anchor pipes a script to `nft -f -` (`agent.nft_path`) that replaces the table `ip convoy_port_forwards` in one transaction and names no other table:
+
+```
+add table ip convoy_port_forwards
+delete table ip convoy_port_forwards
+table ip convoy_port_forwards {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        fib daddr type local tcp dport 20022 dnat to 10.98.0.5:22
+    }
+}
+```
+
+Rules are sorted by protocol, then port. An empty list produces only the first two lines. After `nft` succeeds, the body is written to `agent.port_forwards_state_path` (default `/etc/anchor/port-forwards.json`, mode `0600`, through a temporary file and a rename). `anchor serve` applies that file again at startup in the background; a failure is logged and the agent starts anyway. Anchor adds no filter or source NAT rules.
+
+Status codes: `401` for the token, `400` for a body that does not match its digest or is not a valid list, `409` when `agent.port_forwards_enabled` is off, `413` over 4 MiB, `500` when `nft` cannot be run, times out after 30 seconds or refuses the script (its stderr is in Anchor's log). The capability is `networking.port_forwards`, reported in `/api/v1/info` and the heartbeat.
+
+The rules need the `nft_chain_nat`, `nft_nat` and `nft_fib_ipv4` modules. The unit loads them in an `ExecStartPre` that runs outside the sandbox, because `ProtectKernelModules=yes` stops Anchor from loading them. Not yet exercised against a live node.
+
 ## Current Implementation
 
 - Rust CLI with `serve`, `enroll`, and `validate` commands.

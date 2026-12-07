@@ -318,6 +318,30 @@ pub struct PveRequest {
     pub sha256: String,
 }
 
+/// Claims on a port-forward token.
+///
+/// Its own claim set, like [`SnippetClaims`]: the panel mints these for itself
+/// whenever a node's forwards change. The request body is the complete set of
+/// forwards for the node, and the token pins it by digest, so a captured token
+/// can only ever apply the set it was minted for.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PortForwardClaims {
+    pub iss: String,
+    pub sub: String,
+    pub aud: Audience,
+    pub exp: f64,
+    pub iat: f64,
+    pub jti: String,
+    pub protocol: u16,
+    pub port_forwards: PortForwardGrant,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PortForwardGrant {
+    /// Lowercase hex SHA-256 of the exact request body.
+    pub sha256: String,
+}
+
 /// Claim sets that carry the protocol version Anchor negotiates on.
 pub trait Protocolled {
     fn protocol(&self) -> u16;
@@ -353,6 +377,12 @@ impl Protocolled for PveClaims {
     }
 }
 
+impl Protocolled for PortForwardClaims {
+    fn protocol(&self) -> u16 {
+        self.protocol
+    }
+}
+
 pub fn decode_session(token: &str, config: &Config) -> Result<SessionClaims> {
     decode_claims(token, config)
 }
@@ -370,6 +400,10 @@ pub fn decode_snippet(token: &str, config: &Config) -> Result<SnippetClaims> {
 }
 
 pub fn decode_pve(token: &str, config: &Config) -> Result<PveClaims> {
+    decode_claims(token, config)
+}
+
+pub fn decode_port_forwards(token: &str, config: &Config) -> Result<PortForwardClaims> {
     decode_claims(token, config)
 }
 
@@ -700,6 +734,60 @@ mod tests {
 
         assert!(matches!(
             decode_snippet(&token, &config()),
+            Err(Error::InvalidSession)
+        ));
+    }
+
+    fn port_forward_token(grant: serde_json::Value) -> String {
+        let claims = serde_json::json!({
+            "iss": "https://panel.example.com",
+            "sub": "panel",
+            "aud": "agent_1",
+            "exp": now() as i64 + 60,
+            "iat": now() as i64 - 1,
+            "jti": "token_1",
+            "protocol": PROTOCOL_MAX,
+            "port_forwards": grant,
+        });
+
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(config().secret.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_port_forward_token_carries_the_digest_of_its_body() {
+        let token = port_forward_token(serde_json::json!({ "sha256": "ab".repeat(32) }));
+
+        let claims = decode_port_forwards(&token, &config()).unwrap();
+        assert_eq!(claims.port_forwards.sha256, "ab".repeat(32));
+    }
+
+    #[test]
+    fn a_port_forward_token_without_a_digest_is_rejected() {
+        let token = port_forward_token(serde_json::json!({}));
+
+        assert!(matches!(
+            decode_port_forwards(&token, &config()),
+            Err(Error::InvalidSession)
+        ));
+    }
+
+    /// Same secret, same audience, different claim set.
+    #[test]
+    fn a_snippet_token_is_not_a_port_forward_token() {
+        let token = snippet_token(serde_json::json!({
+            "action": "write",
+            "storage": "local",
+            "name": "convoy-provisioner-1.yaml",
+            "sha256": "ab".repeat(32),
+        }));
+
+        assert!(matches!(
+            decode_port_forwards(&token, &config()),
             Err(Error::InvalidSession)
         ));
     }

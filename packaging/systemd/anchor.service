@@ -8,6 +8,11 @@ ConditionPathExists=/etc/anchor/anchor.toml
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/anchor validate --config /etc/anchor/anchor.toml
+# Port forwards need the nftables NAT and FIB modules, which a stock node does
+# not have loaded, and ProtectKernelModules=yes below stops Anchor from loading
+# them. `+` runs modprobe outside the sandbox, and `-` lets Anchor start even if
+# it fails; only port forwards depend on it.
+ExecStartPre=-+/usr/sbin/modprobe -a nft_chain_nat nft_nat nft_fib_ipv4
 ExecStart=/usr/bin/anchor serve --config /etc/anchor/anchor.toml
 # Also how new settings from the panel take effect: Anchor writes them and
 # exits non-zero, and this starts it again with the new file.
@@ -102,7 +107,9 @@ ProtectKernelTunables=no
 #                         anchor.toml to keep them, beside anchor.toml.previous
 #                         and anchor.rejected.json, the files it rolls back a
 #                         failed change with. Read-only, a new panel address or
-#                         listener fails as a refused write and never applies
+#                         listener fails as a refused write and never applies.
+#                         Also port-forwards.json, the last set of port
+#                         forwards, applied again at startup
 #
 # A directory storage at a path of its own (`/srv/vz`, say) is not covered, and
 # a snippet written to it fails as a read-only filesystem. Add that path with a

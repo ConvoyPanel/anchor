@@ -80,6 +80,17 @@ snippets_enabled = true
 # a snippet on one of them lives.
 pvesm_path = "/usr/sbin/pvesm"
 
+# Port forwards: DNAT rules that send a port on this node's own addresses to a
+# guest address and port. The panel sends the node's complete list, and Anchor
+# replaces the nftables table `ip convoy_port_forwards` with it through
+# `nft -f -`. No other table is touched. Set `port_forwards_enabled = false`
+# and the `networking.port_forwards` capability disappears.
+port_forwards_enabled = true
+nft_path = "/usr/sbin/nft"
+# The last list applied, kept so Anchor can apply it again when it starts after
+# a reboot.
+port_forwards_state_path = "/etc/anchor/port-forwards.json"
+
 # Where `tls = "proxmox"` finds this node's certificate and key. Also where the
 # agent finds the certificate pveproxy serves, the only one it accepts from
 # `pve_api_url`.

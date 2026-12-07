@@ -1,4 +1,5 @@
 mod artifacts;
+mod port_forwards;
 mod pve;
 mod snippets;
 
@@ -6,11 +7,13 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, State, WebSocketUpgrade, ws::WebSocket},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get, post, put},
 };
+use futures_util::StreamExt;
 use serde::Serialize;
 use tower_http::{request_id::MakeRequestUuid, trace::TraceLayer};
 
@@ -82,6 +85,10 @@ pub const SNIPPETS_CAPABILITY: &str = "provisioning.snippets";
 /// the only way the panel reaches that API. Reported only when the agent holds
 /// a token to make those calls with.
 pub const PVE_PROXY_CAPABILITY: &str = "pve.proxy";
+
+/// This node applies the port forwards the panel sends, as DNAT rules in an
+/// nftables table of Anchor's own.
+pub const PORT_FORWARDS_CAPABILITY: &str = "networking.port_forwards";
 pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// This build applies the settings the panel sends in its heartbeat reply, so
 /// the panel is free to send them. Reported by agents and relays alike, and in
@@ -134,6 +141,9 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             }
             if config.agent.proxmox_token.is_some() {
                 capabilities.push(PVE_PROXY_CAPABILITY);
+            }
+            if config.agent.port_forwards_enabled {
+                capabilities.push(PORT_FORWARDS_CAPABILITY);
             }
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
             if config.tls == Tls::Proxmox {
@@ -203,6 +213,7 @@ pub fn build(config: Arc<Config>) -> (Router, Jobs) {
             put(snippets::write).delete(snippets::delete),
         )
         .route(&format!("{}/{{*path}}", pve::PREFIX), any(pve::forward))
+        .route("/api/v1/port-forwards", put(port_forwards::replace))
         .with_state(AppState {
             config,
             jobs: jobs.clone(),
@@ -346,6 +357,40 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Result<&str> {
         .ok_or(Error::InvalidSession)
 }
 
+/// Read a request body into memory, refusing it the moment it passes `limit`
+/// bytes with the error `too_large` makes.
+///
+/// A declared `Content-Length` over the limit is refused without reading a
+/// byte; a body that declares nothing, or lies, is cut off as soon as it
+/// crosses the line rather than after it has all arrived.
+pub(crate) async fn read_body(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+    too_large: impl Fn() -> Error,
+) -> Result<Vec<u8>> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+
+    if declared.is_some_and(|length| length > limit as u64) {
+        return Err(too_large());
+    }
+
+    let mut contents = Vec::with_capacity(declared.unwrap_or_default() as usize);
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if contents.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        contents.extend_from_slice(&chunk);
+    }
+
+    Ok(contents)
+}
+
 async fn console_session(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -414,7 +459,9 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
 
-    use crate::{config::AgentConfig, protocol::now, templates::Artifacts};
+    use crate::{
+        config::AgentConfig, port_forwards::testing::FakeNft, protocol::now, templates::Artifacts,
+    };
 
     const SECRET: &str = "12345678901234567890123456789012";
 
@@ -2292,5 +2339,316 @@ esac
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A node with a stand-in `nft` that keeps every script it is given, and
+    /// its state file in the same scratch directory.
+    struct ForwardNode {
+        nft: FakeNft,
+        router: Router,
+    }
+
+    impl ForwardNode {
+        fn new() -> Self {
+            Self::with(FakeNft::recording(), |_| {})
+        }
+
+        fn with(nft: FakeNft, adjust: impl FnOnce(&mut Config)) -> Self {
+            let mut config = config(Mode::Agent);
+            nft.configure(&mut config.agent);
+            adjust(&mut config);
+
+            Self {
+                router: router(config),
+                nft,
+            }
+        }
+
+        async fn send(&self, request: Request<Body>) -> Response {
+            self.router.clone().oneshot(request).await.unwrap()
+        }
+
+        /// Neither nft nor the state file was touched.
+        fn untouched(&self) -> bool {
+            self.nft.scripts().is_empty() && !self.nft.state_path().exists()
+        }
+    }
+
+    const FORWARDS: &[u8] = br#"{"forwards":[{"protocol":"udp","port":20053,"destination":"10.98.0.6","destination_port":53},{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#;
+
+    /// Mint a port-forward token the way the panel does.
+    fn port_forward_token(grant: serde_json::Value, audience: &str) -> String {
+        let claims = json!({
+            "iss": "https://panel.example.com",
+            "sub": "panel",
+            "aud": audience,
+            "exp": now() + 60,
+            "iat": now(),
+            "jti": "port_forwards_1",
+            "protocol": PROTOCOL_MAX,
+            "port_forwards": grant,
+        });
+
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    fn digest_of(body: &[u8]) -> serde_json::Value {
+        json!({ "sha256": hex::encode(Sha256::digest(body)) })
+    }
+
+    fn put_forwards(token: Option<String>, body: &[u8]) -> Request<Body> {
+        let mut request = Request::put("/api/v1/port-forwards");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+
+        request.body(Body::from(body.to_vec())).unwrap()
+    }
+
+    /// The ordinary request: a token minted for exactly this body.
+    fn signed_forwards(body: &[u8]) -> Request<Body> {
+        put_forwards(Some(port_forward_token(digest_of(body), "anchor_1")), body)
+    }
+
+    #[tokio::test]
+    async fn advertises_the_port_forwards_capability() {
+        let capabilities = capabilities_of(config(Mode::Agent)).await;
+        assert!(capabilities.contains(&json!(PORT_FORWARDS_CAPABILITY)));
+
+        let mut disabled = config(Mode::Agent);
+        disabled.agent.port_forwards_enabled = false;
+        let capabilities = capabilities_of(disabled).await;
+        assert!(!capabilities.contains(&json!(PORT_FORWARDS_CAPABILITY)));
+        // Nothing else rides on it.
+        assert!(capabilities.contains(&json!(SNIPPETS_CAPABILITY)));
+
+        let capabilities = capabilities_of(config(Mode::Relay)).await;
+        assert!(!capabilities.contains(&json!(PORT_FORWARDS_CAPABILITY)));
+    }
+
+    #[tokio::test]
+    async fn port_forwards_require_a_bearer_token() {
+        let node = ForwardNode::new();
+
+        let status = node.send(put_forwards(None, FORWARDS)).await.status();
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(node.untouched());
+    }
+
+    #[tokio::test]
+    async fn a_port_forward_token_for_another_anchor_is_refused() {
+        let node = ForwardNode::new();
+
+        let status = node
+            .send(put_forwards(
+                Some(port_forward_token(digest_of(FORWARDS), "anchor_2")),
+                FORWARDS,
+            ))
+            .await
+            .status();
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(node.untouched());
+    }
+
+    /// Same secret, same audience, but not a `port_forwards` claim.
+    #[tokio::test]
+    async fn another_claim_set_cannot_replace_port_forwards() {
+        let node = ForwardNode::new();
+
+        for token in [
+            token(install_claim(), "anchor_1"),
+            snippet_token(write_claim("local", SNIPPET, FORWARDS), "anchor_1"),
+            port_forward_token(json!({}), "anchor_1"),
+            port_forward_token(json!(hex::encode(Sha256::digest(FORWARDS))), "anchor_1"),
+        ] {
+            let status = node
+                .send(put_forwards(Some(token), FORWARDS))
+                .await
+                .status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        assert!(node.untouched());
+    }
+
+    #[tokio::test]
+    async fn refuses_a_list_that_is_not_the_one_the_token_was_minted_for() {
+        let node = ForwardNode::new();
+        let other = br#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.9","destination_port":22}]}"#;
+
+        let response = node
+            .send(put_forwards(
+                Some(port_forward_token(digest_of(FORWARDS), "anchor_1")),
+                other,
+            ))
+            .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            json_of(response).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("sha256")
+        );
+        assert!(node.untouched());
+    }
+
+    #[tokio::test]
+    async fn refuses_a_list_that_is_not_valid() {
+        let node = ForwardNode::new();
+        let too_many = json!({
+            "forwards": (1..=8193)
+                .map(|port| json!({
+                    "protocol": "tcp",
+                    "port": port,
+                    "destination": "10.98.0.5",
+                    "destination_port": 22,
+                }))
+                .collect::<Vec<_>>(),
+        })
+        .to_string();
+
+        for body in [
+            r#"{"forwards":[{"protocol":"tcp","port":0,"destination":"10.98.0.5","destination_port":22}]}"#,
+            r#"{"forwards":[{"protocol":"tcp","port":65536,"destination":"10.98.0.5","destination_port":22}]}"#,
+            r#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":0}]}"#,
+            r#"{"forwards":[{"protocol":"icmp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#,
+            r#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"fd00::5","destination_port":22}]}"#,
+            r#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0","destination_port":22}]}"#,
+            r#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22},{"protocol":"tcp","port":20022,"destination":"10.98.0.6","destination_port":22}]}"#,
+            r#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5"}]}"#,
+            r#"{"forwards":[],"replace":true}"#,
+            r#"{"forwards":null}"#,
+            r#"{}"#,
+            "",
+            "not json",
+            &too_many,
+        ] {
+            let response = node.send(signed_forwards(body.as_bytes())).await;
+            let status = response.status();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{body:.200} returned {status}"
+            );
+            assert!(json_of(response).await["error"].is_string());
+        }
+
+        assert!(node.untouched());
+    }
+
+    #[tokio::test]
+    async fn refuses_a_body_over_the_port_forward_limit() {
+        let node = ForwardNode::new();
+        let body = vec![b' '; crate::port_forwards::MAX_BODY_BYTES + 1];
+
+        let status = node.send(signed_forwards(&body)).await.status();
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(node.untouched());
+    }
+
+    #[tokio::test]
+    async fn port_forwards_are_refused_when_they_are_disabled() {
+        let node = ForwardNode::with(FakeNft::recording(), |config| {
+            config.agent.port_forwards_enabled = false;
+        });
+
+        let status = node.send(signed_forwards(FORWARDS)).await.status();
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(node.untouched());
+    }
+
+    #[tokio::test]
+    async fn a_relay_refuses_port_forwards() {
+        let node = ForwardNode::with(FakeNft::recording(), |config| config.mode = Mode::Relay);
+
+        let status = node.send(signed_forwards(FORWARDS)).await.status();
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(node.untouched());
+    }
+
+    #[tokio::test]
+    async fn applies_the_list_and_saves_the_exact_body() {
+        let node = ForwardNode::new();
+
+        let response = node.send(signed_forwards(FORWARDS)).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_of(response).await, json!({ "applied": 2 }));
+        assert_eq!(
+            node.nft.scripts(),
+            ["add table ip convoy_port_forwards\n\
+              delete table ip convoy_port_forwards\n\
+              table ip convoy_port_forwards {\n    \
+                  chain prerouting {\n        \
+                      type nat hook prerouting priority dstnat; policy accept;\n        \
+                      fib daddr type local tcp dport 20022 dnat to 10.98.0.5:22\n        \
+                      fib daddr type local udp dport 20053 dnat to 10.98.0.6:53\n    \
+                  }\n\
+              }\n"]
+        );
+        assert_eq!(std::fs::read(node.nft.state_path()).unwrap(), FORWARDS);
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_removes_every_forward() {
+        let node = ForwardNode::new();
+        let body = br#"{"forwards":[]}"#;
+
+        let response = node.send(signed_forwards(body)).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_of(response).await, json!({ "applied": 0 }));
+        assert_eq!(
+            node.nft.scripts(),
+            ["add table ip convoy_port_forwards\ndelete table ip convoy_port_forwards\n"]
+        );
+        assert_eq!(std::fs::read(node.nft.state_path()).unwrap(), body);
+    }
+
+    /// Each request is the whole set, so the second replaces the first and
+    /// sending the same one again changes nothing.
+    #[tokio::test]
+    async fn a_second_list_replaces_the_first() {
+        let node = ForwardNode::new();
+        let second = br#"{"forwards":[{"protocol":"tcp","port":20443,"destination":"10.98.0.7","destination_port":443}]}"#;
+
+        for body in [FORWARDS, second, second] {
+            let response = node.send(signed_forwards(body)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let scripts = node.nft.scripts();
+        assert_eq!(scripts.len(), 3);
+        assert!(scripts[1].contains("tcp dport 20443 dnat to 10.98.0.7:443"));
+        assert!(!scripts[1].contains("20022"));
+        assert_eq!(scripts[1], scripts[2]);
+        assert_eq!(std::fs::read(node.nft.state_path()).unwrap(), second);
+    }
+
+    /// A ruleset nft refuses is the node's problem: a 500 with the detail in
+    /// the log, and the saved set left as it was.
+    #[tokio::test]
+    async fn a_refused_ruleset_is_the_nodes_fault_and_saves_nothing() {
+        let node = ForwardNode::with(FakeNft::failing(), |_| {});
+
+        let response = node.send(signed_forwards(FORWARDS)).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            json_of(response).await["error"],
+            "Anchor could not complete this request"
+        );
+        assert!(!node.nft.state_path().exists());
     }
 }

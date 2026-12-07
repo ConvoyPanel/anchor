@@ -177,6 +177,17 @@ pub struct AgentConfig {
     /// cannot manage this node until it is enrolled again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxmox_token: Option<ProxmoxToken>,
+    /// Whether this agent will manage port forwards at all.
+    #[serde(default = "default_true")]
+    pub port_forwards_enabled: bool,
+    /// Applies the port forwards, as one `nft -f -` transaction.
+    #[serde(default = "default_nft_path")]
+    pub nft_path: String,
+    /// The last set of port forwards the panel sent, kept so they can be put
+    /// back when Anchor starts after a reboot. nftables rules live only in the
+    /// kernel.
+    #[serde(default = "default_port_forwards_state_path")]
+    pub port_forwards_state_path: String,
 }
 
 /// A Proxmox API token: the full id, `user@realm!name`, and its secret.
@@ -226,6 +237,9 @@ impl Default for AgentConfig {
             pve_local_dir: default_pve_local_dir(),
             pve_api_url: default_pve_api_url(),
             proxmox_token: None,
+            port_forwards_enabled: default_true(),
+            nft_path: default_nft_path(),
+            port_forwards_state_path: default_port_forwards_state_path(),
         }
     }
 }
@@ -326,6 +340,23 @@ impl Config {
         {
             return Err(Error::Configuration(
                 "agent.proxmox_token needs both an id and a secret".into(),
+            ));
+        }
+        if self.mode == Mode::Agent
+            && self.agent.port_forwards_enabled
+            && self.agent.nft_path.trim().is_empty()
+        {
+            return Err(Error::Configuration(
+                "agent.nft_path must not be empty when port forwards are enabled".into(),
+            ));
+        }
+        if self.mode == Mode::Agent
+            && self.agent.port_forwards_enabled
+            && self.agent.port_forwards_state_path.trim().is_empty()
+        {
+            return Err(Error::Configuration(
+                "agent.port_forwards_state_path must not be empty when port forwards are enabled"
+                    .into(),
             ));
         }
         if self.agent.template_concurrency == 0 {
@@ -433,6 +464,14 @@ fn default_pve_api_url() -> Url {
     Url::parse("https://127.0.0.1:8006").expect("default Proxmox API URL is valid")
 }
 
+fn default_nft_path() -> String {
+    "/usr/sbin/nft".to_owned()
+}
+
+fn default_port_forwards_state_path() -> String {
+    "/etc/anchor/port-forwards.json".to_owned()
+}
+
 fn default_apidoc_path() -> String {
     "/usr/share/pve-docs/api-viewer/apidoc.js".to_owned()
 }
@@ -481,6 +520,12 @@ panel_url = "https://panel.example.com"
         assert!(config.agent.snippets_enabled);
         assert_eq!(config.agent.pvesm_path, "/usr/sbin/pvesm");
         assert_eq!(config.agent.pve_local_dir, "/etc/pve/local");
+        assert!(config.agent.port_forwards_enabled);
+        assert_eq!(config.agent.nft_path, "/usr/sbin/nft");
+        assert_eq!(
+            config.agent.port_forwards_state_path,
+            "/etc/anchor/port-forwards.json"
+        );
         // A file from before the panel delivered settings: still plain HTTP,
         // and no revision for the panel to compare against.
         assert_eq!(config.tls, Tls::Off);
@@ -642,6 +687,49 @@ panel_url = "https://panel.example.com"
 [agent]
 snippets_enabled = false
 pvesm_path = ""
+"#,
+        )
+        .unwrap();
+
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_node_that_forwards_ports_needs_nft_and_a_state_file() {
+        for agent in ["nft_path = \"\"", "port_forwards_state_path = \"\""] {
+            let config: Config = toml::from_str(&format!(
+                r#"
+mode = "agent"
+installation_id = "anchor_123"
+secret = "12345678901234567890123456789012"
+panel_url = "https://panel.example.com"
+
+[agent]
+{agent}
+"#
+            ))
+            .unwrap();
+
+            assert!(
+                matches!(config.validate(), Err(Error::Configuration(_))),
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_without_port_forwards_need_not_have_nft() {
+        let config: Config = toml::from_str(
+            r#"
+mode = "agent"
+installation_id = "anchor_123"
+secret = "12345678901234567890123456789012"
+panel_url = "https://panel.example.com"
+
+[agent]
+port_forwards_enabled = false
+nft_path = ""
+port_forwards_state_path = ""
 "#,
         )
         .unwrap();
