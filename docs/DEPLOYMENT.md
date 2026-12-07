@@ -22,7 +22,7 @@ apt update
 apt install anchor
 ```
 
-The repository is signed with the key `9CFD 82EC BF08 2575 26D0  4BBA 8295 871A D23A 741F`. Check it with `gpg --show-keys /etc/apt/keyrings/convoy.asc`.
+The repository is signed with the key `9904 1AF0 5D59 8C0E FD8C  1734 7011 1B76 57E2 2048`. Check it with `gpg --show-keys /etc/apt/keyrings/convoy.asc`.
 
 It has two suites. `testing` has every release, prereleases included, and `stable` has only stable releases. Until Anchor has a stable release, `stable` is empty, so use `testing`. Packages are built for amd64 and arm64, and run on Proxmox VE 8 and 9.
 

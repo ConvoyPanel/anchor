@@ -22,7 +22,7 @@ A published version should not be rebuilt with different contents. Nodes that al
 
 ## Repository setup
 
-- **Signing key.** The repository is signed with the key `9CFD82ECBF08257526D04BBA8295871AD23A741F`, held in the `APT_SIGNING_KEY` Actions secret, unprotected. The maintainers keep an offline copy and its revocation certificate. The key does not expire. If it is ever replaced, every node has to download the new public key from `https://apt.convoypanel.com/convoy.asc` before `apt update` works again.
+- **Signing key.** The repository is signed with the key `99041AF05D598C0EFD8C173470111B7657E22048`, held in the `APT_SIGNING_KEY` Actions secret, unprotected. The maintainers keep an offline copy and its revocation certificate. The key does not expire. If it is ever replaced, every node has to download the new public key from `https://apt.convoypanel.com/convoy.asc` before `apt update` works again.
 - **Hosting.** GitHub Pages serves the site, deployed by `apt.yml` rather than from a branch. The `github-pages` environment allows deployments from `main` and from `v*` tags, because a release event runs on its tag.
 - **Domain.** `apt.convoypanel.com` is a CNAME to `convoypanel.github.io` in Convoy's Cloudflare DNS, set to DNS only, and is the Pages custom domain in the repository settings. Nodes only know this address, so moving the repository elsewhere means moving the record, not changing nodes.
 - **Building it locally.** `packaging/apt/build-repository.sh RELEASES SITE` builds the same site from a directory of releases, signing with the key in `GNUPGHOME`. The script describes the layout it expects.
