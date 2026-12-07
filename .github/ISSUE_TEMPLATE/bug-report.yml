@@ -1,0 +1,108 @@
+name: Bug Report
+description: Something isn't working quite right in Anchor, the node agent or relay.
+type: Bug
+labels: [not confirmed]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Bug reports are for issues with how Anchor works. For help installing Anchor, or for
+        debugging your own host, Proxmox cluster or networking, please use our
+        [Discord server](https://discord.convoypanel.com) instead. Problems with the panel itself
+        belong in the [panel repository](https://github.com/ConvoyPanel/panel/issues).
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you open this issue
+      options:
+        - label: I have [searched the existing issues](https://github.com/ConvoyPanel/anchor/issues?q=is%3Aissue) and this has not been reported.
+          required: true
+        - label: I have checked in the Discord server and believe this is a bug in the software, not a configuration issue with my system.
+          required: true
+        - label: I am running the latest Anchor release where practical.
+          required: true
+
+  - type: textarea
+    id: current-behavior
+    attributes:
+      label: Current Behavior
+      description: A clear and concise description of what actually happens.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: |
+        Numbered steps someone else can follow on a fresh install. Issues without steps to reproduce
+        will be closed.
+      placeholder: |
+        1. Enroll a node with '...'
+        2. Open the console of '...'
+        3. See error
+    validations:
+      required: true
+
+  - type: dropdown
+    id: role
+    attributes:
+      label: Where is Anchor running?
+      options:
+        - Agent on a Proxmox VE node (apt package)
+        - Relay bundled with the panel's Docker install
+        - Relay I run myself with Docker
+        - Other (explain in Additional Context)
+    validations:
+      required: true
+
+  - type: input
+    id: anchor-version
+    attributes:
+      label: Anchor Version
+      description: The output of `anchor --version` on the node, or the relay's image tag. "latest" is not a version.
+      placeholder: 0.1.0-alpha.1
+    validations:
+      required: true
+
+  - type: input
+    id: panel-version
+    attributes:
+      label: Panel Version
+      description: The version shown in the panel's footer.
+      placeholder: 6.0.0
+    validations:
+      required: true
+
+  - type: input
+    id: proxmox-version
+    attributes:
+      label: Proxmox VE Version
+      description: The output of `pveversion` on the node. Leave empty for a relay-only problem.
+      placeholder: pve-manager/9.0.10
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Logs
+      description: |
+        On a node, run `journalctl -u anchor --since "1 hour ago"`. For the bundled relay, run
+        `convoy logs relay` on the panel host, and for your own relay, `docker compose logs anchor`.
+        Paste the relevant output below, or link a [gist](https://gist.github.com) if it is long.
+        Redact tokens, passwords and customer data.
+      render: shell
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional Context
+      description: Anything else that might matter, such as reverse proxies, firewalls, or changes to the systemd unit.
