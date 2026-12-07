@@ -4,7 +4,27 @@ Anchor uses the same binary for agent and relay installations, but each role has
 
 ## Agent on Proxmox VE
 
-Install the `.deb` directly on the Proxmox VE host. The service runs as root because `qm vncproxy` and `qm terminal` require local privileged access. The systemd unit removes Linux capabilities, prevents privilege escalation, makes the system filesystem read-only, and restricts namespaces and device access.
+Install the package directly on the Proxmox VE host. The service runs as root because `qm vncproxy` and `qm terminal` require local privileged access. The systemd unit removes Linux capabilities, prevents privilege escalation, makes the system filesystem read-only, and restricts namespaces and device access.
+
+The package comes from Convoy's apt repository at `https://apt.convoypanel.com`, so Anchor's updates arrive with the node's other updates and show in the node's Updates panel. Add the repository and install Anchor as root:
+
+```bash
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://apt.convoypanel.com/convoy.asc -o /etc/apt/keyrings/convoy.asc
+cat >/etc/apt/sources.list.d/convoy.sources <<'EOF'
+Types: deb
+URIs: https://apt.convoypanel.com
+Suites: testing
+Components: main
+Signed-By: /etc/apt/keyrings/convoy.asc
+EOF
+apt update
+apt install anchor
+```
+
+The repository is signed with the key `9CFD 82EC BF08 2575 26D0  4BBA 8295 871A D23A 741F`. Check it with `gpg --show-keys /etc/apt/keyrings/convoy.asc`.
+
+It has two suites. `testing` has every release, prereleases included, and `stable` has only stable releases. Until Anchor has a stable release, `stable` is empty, so use `testing`. Packages are built for amd64 and arm64, and run on Proxmox VE 8 and 9.
 
 After installing the package, enroll it with the one-time command shown by Convoy:
 
@@ -60,15 +80,21 @@ Caddy owns public TLS. Anchor serves HTTP within the private Compose network; `t
 
 ## Updates and Rollback
 
-Agent:
+Agent: Anchor upgrades with the node's other packages, through `apt full-upgrade` or the node's Updates panel. To upgrade only Anchor:
 
 ```bash
 apt update
 apt install --only-upgrade anchor
-apt install anchor=0.1.0~alpha.1
 ```
 
-Relay:
+The repository keeps every released version. To roll back, list them and install the one you want:
+
+```bash
+apt list -a anchor
+apt install anchor=<version>
+```
+
+Relay: the image is tagged with each version, with `testing` for the newest release, and with `latest` for the newest stable release.
 
 ```bash
 docker compose pull anchor

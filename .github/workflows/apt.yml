@@ -1,0 +1,83 @@
+name: Apt repository
+
+# Rebuilds https://apt.convoypanel.com, served by GitHub Pages, from the .deb
+# files attached to the published releases. Drafts are left out, and only
+# releases not marked as prereleases go into the stable suite. The whole site
+# is rebuilt every time, so unpublishing or deleting a release, or changing its
+# prerelease checkbox, takes it out or moves it on the next run.
+on:
+  release:
+    types: [published, unpublished, edited, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apt-repository
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      # A release event checks out the release's tag. The build script is
+      # always taken from main instead, so an older release does not rebuild
+      # the site with an older script.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      # `shell: bash` adds pipefail. Without it, a failed `gh release list`
+      # would read as no releases and deploy an empty repository.
+      - name: Download the published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir releases
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+            --json tagName,isDraft,isPrerelease \
+            --jq '.[] | select(.isDraft | not) | [.tagName, .isPrerelease] | @tsv' |
+          while IFS=$'\t' read -r tag prerelease; do
+            mkdir "releases/$tag"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[].name' | grep -q '\.deb$'; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir "releases/$tag"
+            fi
+            if [ "$prerelease" = true ]; then
+              touch "releases/$tag/prerelease"
+            fi
+          done
+
+      - name: Import the signing key
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "The APT_SIGNING_KEY secret is not set." >&2
+            exit 1
+          fi
+          echo "GNUPGHOME=$RUNNER_TEMP/gnupg" >> "$GITHUB_ENV"
+          install -d -m 0700 "$RUNNER_TEMP/gnupg"
+          GNUPGHOME="$RUNNER_TEMP/gnupg" gpg --batch --import <<< "$APT_SIGNING_KEY"
+
+      - name: Build the repository
+        run: packaging/apt/build-repository.sh releases site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    runs-on: ubuntu-24.04
+    needs: [build]
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
