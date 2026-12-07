@@ -10,7 +10,7 @@
 
 **Website:** https://convoypanel.com
 
-This End User License Agreement ("Agreement") governs your access to and use of the Convoy Panel software, including its source code, object code, documentation, updates, and related materials (collectively, the "Software"). By downloading, installing, copying, modifying, distributing, accessing, or using the Software, you agree to this Agreement. If you do not agree, do not use the Software.
+This End User License Agreement ("Agreement") governs your access to and use of the Convoy Anchor software, including its source code, object code, documentation, updates, and related materials (collectively, the "Software"). By downloading, installing, copying, modifying, distributing, accessing, or using the Software, you agree to this Agreement. If you do not agree, do not use the Software.
 
 Performave is a project or trade name and is not currently a separate legal entity. For purposes of this Agreement, "Eric Wang," "Licensor," "we," "us," and "our" mean Eric Wang, the individual project steward.
 
@@ -90,7 +90,7 @@ Contributions to the Software are governed by the repository's `CONTRIBUTOR_LICE
 
 The Software is licensed, not sold. Licensor and its licensors retain all right, title, and interest in and to the Software, including all copyrights, trade secrets, and other intellectual property rights. All rights not expressly granted are reserved.
 
-This Agreement does not grant you any trademark, service mark, trade name, logo, branding, domain name, or similar rights in "Convoy," "Convoy Panel," "Performave," or related names or marks. You may use those names only as necessary to make truthful, non-misleading references to the Software, including to state that a fork or modified version is derived from Convoy Panel, provided that you clearly identify it as unofficial and not endorsed by Licensor.
+This Agreement does not grant you any trademark, service mark, trade name, logo, branding, domain name, or similar rights in "Convoy," "Convoy Panel," "Performave," or related names or marks. You may use those names only as necessary to make truthful, non-misleading references to the Software, including to state that a fork or modified version is derived from Convoy Anchor, provided that you clearly identify it as unofficial and not endorsed by Licensor.
 
 ## 8. Third-Party Software
 
