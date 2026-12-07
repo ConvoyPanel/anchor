@@ -4,12 +4,13 @@ A release publishes two things: the container image at `ghcr.io/convoypanel/anch
 
 ## Steps
 
-1. Set `version` in `Cargo.toml` and run `cargo check` so `Cargo.lock` picks it up. Commit both. Release builds use `--locked`, so a stale `Cargo.lock` fails them.
-2. Tag the commit `v` plus that version and push the tag, for example `git tag v0.1.0-alpha.2 && git push origin v0.1.0-alpha.2`. The release workflow refuses a tag that does not match `Cargo.toml`.
-3. The tag starts two workflows:
+1. Set `version` in `Cargo.toml` and run `cargo check` so `Cargo.lock` picks it up. Release builds use `--locked`, so a stale `Cargo.lock` fails them.
+2. In `CHANGELOG.md`, rename `## Unreleased` to `## v` plus that version, and start a new empty `## Unreleased` above it. The release notes are taken from that section, and the release workflow stops if it is missing or empty.
+3. Commit these, tag the commit `v` plus the version and push the tag, for example `git tag v0.1.0-alpha.2 && git push origin v0.1.0-alpha.2`. The release workflow refuses a tag that does not match `Cargo.toml`.
+4. The tag starts two workflows:
    - **Docker** (`docker.yml`) pushes the image tagged with the version and `testing`, and also `latest` for a stable version. This happens straight away, not when the release is published.
-   - **Release** (`release.yml`) runs the tests, builds the amd64 and arm64 packages on bookworm, and makes a draft GitHub release with the packages and `SHA256SUMS`.
-4. Write the notes on the draft and publish it. Publishing runs **Apt repository** (`apt.yml`), which rebuilds and signs the repository and deploys it to GitHub Pages.
+   - **Release** (`release.yml`) runs the tests, builds the amd64 and arm64 packages on bookworm, and makes a draft GitHub release with the packages, `SHA256SUMS`, and the changelog section with the checksums as its notes.
+5. Check the draft and publish it. Publishing runs **Apt repository** (`apt.yml`), which rebuilds and signs the repository and deploys it to GitHub Pages.
 
 A version with a suffix (`-alpha.1`, `-rc.2`) is marked as a prerelease. Prereleases go into the `testing` suite only. Everything else goes into both `testing` and `stable`. The release's prerelease checkbox decides this, so changing it moves the release on the next rebuild.
 

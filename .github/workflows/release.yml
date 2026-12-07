@@ -1,8 +1,9 @@
 name: Release
 
 # A version tag builds the Debian packages and makes a draft GitHub release with
-# them. Nothing reaches the apt repository until that draft is published; see
-# apt.yml. Run by hand, this builds the packages without making a release.
+# them, with the tag's section of CHANGELOG.md as its notes. Nothing reaches the
+# apt repository until that draft is published; see apt.yml. Run by hand, this
+# builds the packages without making a release.
 on:
   push:
     tags:
@@ -13,9 +14,48 @@ permissions:
   contents: read
 
 jobs:
+  # Checked before the build, so a tag that cannot be released fails in seconds
+  # rather than after the packages are built.
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml." >&2
+            exit 1
+          fi
+
+      - name: Extract the changelog
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          # The heading has to match exactly, so that `## v0.2.0` does not
+          # also pick up `## v0.2.0-rc.1`.
+          awk -v heading="## ${GITHUB_REF_NAME}" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          if ! grep -q '[^[:space:]]' RELEASE_NOTES.md; then
+            echo "CHANGELOG.md has no notes under '## ${GITHUB_REF_NAME}'." >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: release-notes
+          path: RELEASE_NOTES.md
+          if-no-files-found: error
+
   deb:
     name: deb (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    needs: [check]
     # Built on bookworm, so the binary links against glibc 2.36 and runs on
     # Proxmox VE 8 (bookworm) as well as 9 (trixie).
     container: rust:1.93-bookworm
@@ -29,15 +69,6 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check the tag against Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml." >&2
-            exit 1
-          fi
 
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
@@ -68,19 +99,26 @@ jobs:
           pattern: deb-*
           merge-multiple: true
 
-      - name: Checksums
-        working-directory: dist
-        run: sha256sum -- *.deb > SHA256SUMS
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
 
-      # A draft, so the notes can be written before anything ships. A version
+      - name: Checksums
+        run: |
+          (cd dist && sha256sum -- *.deb > SHA256SUMS)
+          # shellcheck disable=SC2016 # the backticks are a Markdown fence
+          printf '\n#### SHA256 checksums\n\n```\n%s\n```\n' "$(cat dist/SHA256SUMS)" >> RELEASE_NOTES.md
+
+      # A draft, so the notes can be checked before anything ships. A version
       # with a suffix (-alpha.1, -rc.2) is marked as a prerelease, which keeps
       # it out of the stable apt suite. Changing that checkbox before
       # publishing changes which suites the release goes into.
       - uses: softprops/action-gh-release@v2
         with:
+          name: ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
           files: |
             dist/*.deb
             dist/SHA256SUMS

@@ -1,0 +1,29 @@
+name: Packaging
+on:
+  push:
+    branches:
+      - 'main'
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - '.github/workflows/packaging.yml'
+      - '.github/workflows/apt.yml'
+
+jobs:
+  packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # The maintainer scripts run as root on every node at each upgrade, and
+      # the repository script publishes what every node installs.
+      - name: shellcheck
+        run: shellcheck packaging/apt/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm
+
+      - name: Install apt-ftparchive
+        run: command -v apt-ftparchive || (sudo apt-get update && sudo apt-get install -y apt-utils)
+
+      # Signs a repository of stand-in packages and installs from it on
+      # bookworm and trixie, so the publishing path is tested without a release.
+      - name: Apt repository
+        run: packaging/apt/test-build-repository.sh
