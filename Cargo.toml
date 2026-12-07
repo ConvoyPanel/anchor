@@ -14,6 +14,9 @@ axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 hex = "0.4"
+# Already in the tree through axum and reqwest. Named for `ext::ReasonPhrase`,
+# which carries Proxmox's error messages through the API forwarding.
+hyper = { version = "1", default-features = false, features = ["http1"] }
 jsonwebtoken = "9.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
 # ring only, never the aws-lc-rs default: reqwest and tokio-tungstenite already

@@ -1,9 +1,9 @@
-//! The Proxmox API token an agent hands the panel when it enrolls.
+//! The Proxmox API token an agent creates when it enrolls.
 //!
-//! The panel manages a node through the Proxmox API, so it needs a token for
-//! it. Enrollment already runs as root on that node, so Anchor creates the
-//! token with `pveum` instead of an admin creating one and pasting it into the
-//! panel.
+//! The panel manages a node through the Proxmox API, which the agent forwards
+//! its calls to, so the agent needs a token for it. Enrollment already runs as
+//! root on that node, so Anchor creates the token with `pveum` and keeps it in
+//! its own configuration. The token never leaves the host.
 //!
 //! Every token Anchor creates is `root@pam!convoy-anchor-<8 hex>`, without
 //! privilege separation. That prefix is also the only thing Anchor ever
@@ -11,10 +11,11 @@
 
 use std::{fmt, time::Duration};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::{process::Command, sync::Notify};
 
 use crate::{
+    config::ProxmoxToken,
     error::{Error, Result},
     templates::command,
 };
@@ -24,7 +25,7 @@ use crate::{
 pub const PVEUM_PATH: &str = "/usr/sbin/pveum";
 
 /// The user every token belongs to. `--privsep 0` gives the token this user's
-/// permissions, which is what the panel needs to manage the node.
+/// permissions, which is what the panel needs to manage the node through it.
 const USER: &str = "root@pam";
 
 /// Only tokens whose name starts with this are ever removed.
@@ -35,14 +36,13 @@ const NAME_PREFIX: &str = "convoy-anchor-";
 /// hung `pveum` costs the token, not the enrollment.
 const PVEUM_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A token as the panel receives it: the full id, `user@realm!name`, exactly
-/// as `pveum` printed it, and the secret.
-#[derive(Clone, Serialize)]
+/// A token as `pveum` created it: the full id, `user@realm!name`, exactly as
+/// `pveum` printed it, and the secret.
+#[derive(Clone)]
 pub struct ApiToken {
     pub id: String,
     pub secret: String,
     /// The short name, which is what `pveum user token remove` takes.
-    #[serde(skip)]
     name: String,
 }
 
@@ -50,9 +50,17 @@ impl ApiToken {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// The token as the configuration keeps it.
+    pub fn credential(&self) -> ProxmoxToken {
+        ProxmoxToken {
+            id: self.id.clone(),
+            secret: self.secret.clone(),
+        }
+    }
 }
 
-/// The report derives `Debug`, and the secret must not reach a log through it.
+/// The secret must not reach a log through `Debug`.
 impl fmt::Debug for ApiToken {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -118,7 +126,7 @@ impl Pveum for SystemPveum {
     }
 }
 
-/// Creates a new token on `root@pam` for the panel.
+/// Creates a new token on `root@pam` for the agent to call the API with.
 pub async fn mint(pveum: &impl Pveum) -> Result<ApiToken> {
     let name = new_name();
     let stdout = pveum
@@ -147,7 +155,7 @@ pub async fn mint(pveum: &impl Pveum) -> Result<ApiToken> {
     }
 }
 
-/// Removes a token the panel never took.
+/// Removes a token no configuration ended up holding.
 pub async fn revoke(pveum: &impl Pveum, token: &ApiToken) -> Result<()> {
     pveum
         .run(&["user", "token", "remove", USER, &token.name])
@@ -155,12 +163,13 @@ pub async fn revoke(pveum: &impl Pveum, token: &ApiToken) -> Result<()> {
         .map(drop)
 }
 
-/// Removes every other `convoy-anchor-` token on `root@pam`, once the panel
-/// has accepted `current`.
+/// Removes every other `convoy-anchor-` token on `root@pam`, once `current` is
+/// in the configuration.
 ///
-/// Those are left over from earlier enrollments of this host, and the panel
-/// now holds `current` in their place. Returns what could not be done, for the
-/// caller to warn about: none of it undoes an enrollment the panel accepted.
+/// Those are left over from earlier enrollments of this host, including the
+/// ones older panels held, and `current` replaces them. Returns what could not
+/// be done, for the caller to warn about: none of it undoes an enrollment the
+/// panel accepted.
 pub async fn retire_previous(pveum: &impl Pveum, current: &ApiToken) -> Vec<Error> {
     let listed = match pveum
         .run(&["user", "token", "list", USER, "--output-format", "json"])
@@ -238,7 +247,7 @@ fn parse_listed(stdout: &str) -> Result<Vec<String>> {
 }
 
 /// The listed tokens an earlier enrollment created: Anchor's prefix, and not
-/// the one just handed to the panel.
+/// the one just written to the configuration.
 fn previous<'a>(listed: &'a [String], current: &str) -> Vec<&'a str> {
     listed
         .iter()
@@ -387,14 +396,18 @@ mod tests {
     }
 
     #[test]
-    fn serializes_as_the_id_and_secret_and_debugs_without_the_secret() {
+    fn keeps_the_id_and_secret_and_debugs_without_the_secret() {
         let token = token("convoy-anchor-1a2b3c4d");
+        let credential = token.credential();
 
+        assert_eq!(credential.id, "root@pam!convoy-anchor-1a2b3c4d");
+        assert_eq!(credential.secret, SECRET);
         assert_eq!(
-            serde_json::to_value(&token).unwrap(),
-            serde_json::json!({ "id": "root@pam!convoy-anchor-1a2b3c4d", "secret": SECRET })
+            credential.authorization(),
+            format!("PVEAPIToken=root@pam!convoy-anchor-1a2b3c4d={SECRET}")
         );
         assert!(!format!("{token:?}").contains(SECRET));
+        assert!(!format!("{credential:?}").contains(SECRET));
     }
 
     #[tokio::test]

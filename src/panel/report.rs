@@ -3,10 +3,12 @@ use std::{collections::BTreeSet, path::Path};
 use serde::Serialize;
 
 use crate::{
-    api::{AGENT_CAPABILITIES, CONFIG_REMOTE_CAPABILITY, RELAY_CAPABILITIES, TEMPLATE_CAPABILITY},
+    api::{
+        AGENT_CAPABILITIES, CONFIG_REMOTE_CAPABILITY, PVE_PROXY_CAPABILITY, RELAY_CAPABILITIES,
+        TEMPLATE_CAPABILITY,
+    },
     config::Mode,
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
-    pve::token::ApiToken,
 };
 
 /// The cluster CA PVE generates on install and shares across the cluster.
@@ -35,9 +37,9 @@ const PEM_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
 /// (`ClusterIdentityService`). Parsing it out of `/etc/pve` here would be a
 /// second implementation of an answer we can simply ask for.
 ///
-/// The cluster CA certificate is the exception to that rule. The panel needs
-/// it before it can verify TLS to the Proxmox API at all, so it cannot ask
-/// that API for it.
+/// The cluster CA certificate is the exception to that rule. The agent serves
+/// the node's Proxmox certificate, which that CA signed, so the panel needs it
+/// before it can verify TLS to the agent at all, and cannot ask the API for it.
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,12 +55,6 @@ pub struct Report {
     pub version: &'static str,
     pub protocol: ProtocolRange,
     pub capabilities: Vec<&'static str>,
-    /// The Proxmox API token enrollment created for the panel to manage this
-    /// node with. Unlike the rest of the report this is a credential, not
-    /// evidence. Absent when it could not be created, and always on a relay,
-    /// which never creates one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proxmox_token: Option<ApiToken>,
     /// The cluster's CA certificate, PEM, exactly as `/etc/pve` holds it. PVE
     /// signs each node's API certificate with this self-generated CA, which no
     /// system trust store knows, so the panel needs it to verify the node.
@@ -119,8 +115,6 @@ impl Report {
             version: env!("CARGO_PKG_VERSION"),
             protocol: ProtocolRange::default(),
             capabilities: capabilities(mode),
-            // Enrollment creates it, not the probe.
-            proxmox_token: None,
             proxmox_ca: match mode {
                 Mode::Agent => proxmox_ca(Path::new(PVE_ROOT_CA)).await,
                 Mode::Relay => None,
@@ -138,6 +132,9 @@ fn capabilities(mode: Mode) -> Vec<&'static str> {
             // later; this is only ever the opening claim.
             let mut capabilities = AGENT_CAPABILITIES.to_vec();
             capabilities.push(TEMPLATE_CAPABILITY);
+            // Enrollment fails without the token this needs, so an agent that
+            // gets as far as reporting always has it.
+            capabilities.push(PVE_PROXY_CAPABILITY);
             capabilities
         }
     };

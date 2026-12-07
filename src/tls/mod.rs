@@ -8,7 +8,10 @@
 
 mod server;
 
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -135,6 +138,111 @@ impl ServerCertVerifier for ClusterVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
+    }
+}
+
+/// A client config for this node's own pveproxy, which trusts exactly the
+/// certificate pveproxy serves and nothing else.
+///
+/// The agent connects to `127.0.0.1:8006` with a root API token, so what
+/// answers there has to be pveproxy and not whatever bound the port while
+/// pveproxy was down. Pinning the certificate settles that: only a process
+/// that can read the node's private key can complete the handshake.
+///
+/// Both of pveproxy's certificates are accepted, `pveproxy-ssl.pem` (uploaded
+/// or ACME) and `pve-ssl.pem` (the one the cluster CA signed), so a renewal or
+/// an upload is trusted from the moment it is written. The files are read for
+/// each handshake rather than once, for the same reason. A pinned certificate
+/// is trusted whatever names and dates it carries: it is the one this node is
+/// configured to serve, which is all the check needs to establish.
+pub fn local_proxmox_client_config(pve_local_dir: &Path) -> Result<ClientConfig> {
+    let verifier = Arc::new(LocalProxmoxVerifier {
+        dir: pve_local_dir.to_path_buf(),
+        provider: provider(),
+    });
+
+    Ok(ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| Error::Tls(error.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
+#[derive(Debug)]
+struct LocalProxmoxVerifier {
+    dir: PathBuf,
+    provider: Arc<CryptoProvider>,
+}
+
+impl LocalProxmoxVerifier {
+    /// The first certificate in each file, which is the node's own: an ACME
+    /// file goes on with its chain.
+    fn pinned(&self) -> Vec<CertificateDer<'static>> {
+        ["pveproxy-ssl.pem", "pve-ssl.pem"]
+            .into_iter()
+            .filter_map(|name| std::fs::read(self.dir.join(name)).ok())
+            .filter_map(|pem| CertificateDer::pem_slice_iter(&pem).next()?.ok())
+            .collect()
+    }
+}
+
+impl ServerCertVerifier for LocalProxmoxVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if self
+            .pinned()
+            .iter()
+            .any(|pinned| pinned.as_ref() == end_entity.as_ref())
+        {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    // The signature checks are what make the pin mean anything: they prove the
+    // peer holds the key, not just a copy of the public certificate.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -305,5 +413,75 @@ mod tests {
     fn refuses_a_ca_with_no_certificates() {
         assert!(cluster_client_config("").is_err());
         assert!(cluster_client_config("not a certificate").is_err());
+    }
+
+    fn local(dir: &Path, leaf: &str) -> std::result::Result<(), rustls::Error> {
+        let leaf = CertificateDer::from_pem_slice(leaf.as_bytes()).unwrap();
+
+        LocalProxmoxVerifier {
+            dir: dir.to_path_buf(),
+            provider: provider(),
+        }
+        .verify_server_cert(
+            &leaf,
+            &[],
+            &ServerName::IpAddress("127.0.0.1".parse::<IpAddr>().unwrap().into()),
+            &[],
+            UnixTime::now(),
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn local_pveproxy_is_trusted_with_the_certificate_the_node_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::new("PVE Cluster Manager CA");
+        let node = ca.issue(&["pve1"]);
+        node.install(dir.path(), "pve-ssl");
+
+        assert!(local(dir.path(), &node.cert_pem).is_ok());
+    }
+
+    /// An uploaded or ACME certificate is not signed by the cluster CA, and is
+    /// trusted all the same, with the chain that follows it in the file.
+    #[test]
+    fn local_pveproxy_is_trusted_with_an_uploaded_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = Ca::new("PVE Cluster Manager CA");
+        cluster.issue(&["pve1"]).install(dir.path(), "pve-ssl");
+        let public = Ca::new("Some Public CA");
+        let uploaded = public.issue(&["pve1.example.com"]);
+        std::fs::write(
+            dir.path().join("pveproxy-ssl.pem"),
+            format!("{}{}", uploaded.cert_pem, public.pem),
+        )
+        .unwrap();
+
+        assert!(local(dir.path(), &uploaded.cert_pem).is_ok());
+    }
+
+    /// Something else on port 8006, even with a certificate from the same
+    /// cluster CA, is not pveproxy.
+    #[test]
+    fn local_pveproxy_rejects_any_other_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::new("PVE Cluster Manager CA");
+        ca.issue(&["pve1"]).install(dir.path(), "pve-ssl");
+        let impostor = ca.issue(&["pve1"]);
+
+        assert!(matches!(
+            local(dir.path(), &impostor.cert_pem),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure
+            ))
+        ));
+    }
+
+    #[test]
+    fn local_pveproxy_rejects_everything_when_the_node_has_no_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Ca::new("PVE Cluster Manager CA").issue(&["pve1"]);
+
+        assert!(local(dir.path(), &node.cert_pem).is_err());
     }
 }

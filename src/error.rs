@@ -49,6 +49,22 @@ pub enum Error {
     SnippetStorage(String),
     #[error("the snippet is larger than the {0}-byte limit")]
     SnippetTooLarge(usize),
+    /// The agent holds no Proxmox API token, so it cannot forward the panel's
+    /// calls. Its configuration predates the proxy, or was written by hand.
+    #[error(
+        "this Anchor has no Proxmox API token. Run the enrollment command from the panel again"
+    )]
+    ProxmoxTokenMissing,
+    /// A forwarding request refused for what it asked for: a path outside
+    /// `/api2/json/`, or a body that is not the one the token was minted for.
+    #[error("{0}")]
+    InvalidProxmoxRequest(String),
+    #[error("the request body is larger than the {0}-byte limit")]
+    ProxmoxBodyTooLarge(usize),
+    /// This node's own Proxmox API did not answer. Not a bug in Anchor, and
+    /// the panel shows it to an admin, so the detail is kept.
+    #[error("Anchor could not reach the Proxmox API on this node: {0}")]
+    ProxmoxUnreachable(String),
     /// `pvesm` could not be run or failed outright. Not the storage's fault but
     /// the node's, so it is a 500 and its detail goes to the log.
     #[error("{0}")]
@@ -95,7 +111,8 @@ impl IntoResponse for Error {
             Self::UnsupportedProtocol(_)
             | Self::InvalidMode(_)
             | Self::Template(_)
-            | Self::InvalidSnippet(_) => StatusCode::BAD_REQUEST,
+            | Self::InvalidSnippet(_)
+            | Self::InvalidProxmoxRequest(_) => StatusCode::BAD_REQUEST,
             // The panel can act on this one: it names a file this node does not
             // have, which is a packaging problem an admin can fix.
             Self::Schema(_) => StatusCode::NOT_IMPLEMENTED,
@@ -103,8 +120,12 @@ impl IntoResponse for Error {
             Self::TemplatesDisabled
             | Self::ExportsDisabled
             | Self::SnippetsDisabled
-            | Self::SnippetStorage(_) => StatusCode::CONFLICT,
-            Self::SnippetTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            | Self::SnippetStorage(_)
+            | Self::ProxmoxTokenMissing => StatusCode::CONFLICT,
+            Self::SnippetTooLarge(_) | Self::ProxmoxBodyTooLarge(_) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            Self::ProxmoxUnreachable(_) => StatusCode::BAD_GATEWAY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
 

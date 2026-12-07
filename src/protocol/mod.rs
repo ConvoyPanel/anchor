@@ -288,6 +288,36 @@ pub enum SnippetAction {
     },
 }
 
+/// Claims on a token for one Proxmox API call, which the agent forwards to
+/// this node's own API.
+///
+/// Its own claim set, like the others. The panel mints one per request, and
+/// the request is inside it: a captured token replays only the exact call it
+/// was minted for, and only until it expires.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PveClaims {
+    pub iss: String,
+    pub sub: String,
+    pub aud: Audience,
+    pub exp: f64,
+    pub iat: f64,
+    pub jti: String,
+    pub protocol: u16,
+    pub pve: PveRequest,
+}
+
+/// The one call a Proxmox token authorises.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PveRequest {
+    /// Upper case, as it appears on the request line.
+    pub method: String,
+    /// The Proxmox path and query, exactly as sent after `/api/v1/pve`:
+    /// `/api2/json/nodes/pve1/status?x=1`, still percent-encoded.
+    pub path: String,
+    /// SHA-256 of the request body, lower-case hex. An empty body has one too.
+    pub sha256: String,
+}
+
 /// Claim sets that carry the protocol version Anchor negotiates on.
 pub trait Protocolled {
     fn protocol(&self) -> u16;
@@ -317,6 +347,12 @@ impl Protocolled for SnippetClaims {
     }
 }
 
+impl Protocolled for PveClaims {
+    fn protocol(&self) -> u16 {
+        self.protocol
+    }
+}
+
 pub fn decode_session(token: &str, config: &Config) -> Result<SessionClaims> {
     decode_claims(token, config)
 }
@@ -330,6 +366,10 @@ pub fn decode_schema(token: &str, config: &Config) -> Result<SchemaClaims> {
 }
 
 pub fn decode_snippet(token: &str, config: &Config) -> Result<SnippetClaims> {
+    decode_claims(token, config)
+}
+
+pub fn decode_pve(token: &str, config: &Config) -> Result<PveClaims> {
     decode_claims(token, config)
 }
 

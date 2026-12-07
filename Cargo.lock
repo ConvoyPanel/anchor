@@ -19,6 +19,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "hyper",
  "jsonwebtoken",
  "rcgen",
  "reqwest",

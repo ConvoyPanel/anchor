@@ -80,5 +80,19 @@ snippets_enabled = true
 # a snippet on one of them lives.
 pvesm_path = "/usr/sbin/pvesm"
 
-# Where `tls = "proxmox"` finds this node's certificate and key.
+# Where `tls = "proxmox"` finds this node's certificate and key. Also where the
+# agent finds the certificate pveproxy serves, the only one it accepts from
+# `pve_api_url`.
 pve_local_dir = "/etc/pve/local"
+
+# The panel's Proxmox API calls are forwarded here. pveproxy listens on every
+# address, so loopback works on any node.
+pve_api_url = "https://127.0.0.1:8006"
+
+# The API token the agent forwards those calls with. `anchor enroll` creates
+# it and writes it here; it is never sent to the panel. Without it the panel
+# cannot manage this node, so run the enrollment command again rather than
+# deleting it.
+# [agent.proxmox_token]
+# id = "root@pam!convoy-anchor-0a1b2c3d"
+# secret = "00000000-0000-0000-0000-000000000000"

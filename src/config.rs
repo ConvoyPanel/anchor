@@ -166,6 +166,43 @@ pub struct AgentConfig {
     /// the node it is mounted on.
     #[serde(default = "default_pve_local_dir")]
     pub pve_local_dir: String,
+    /// This node's own Proxmox API, which the panel reaches through Anchor
+    /// rather than directly. pveproxy listens on every address, so loopback is
+    /// always there.
+    #[serde(default = "default_pve_api_url")]
+    pub pve_api_url: Url,
+    /// The API token Anchor calls that API with. `anchor enroll` creates it
+    /// and writes it here; it never leaves this host. Absent in a file written
+    /// before Anchor carried the panel's Proxmox calls, and then the panel
+    /// cannot manage this node until it is enrolled again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxmox_token: Option<ProxmoxToken>,
+}
+
+/// A Proxmox API token: the full id, `user@realm!name`, and its secret.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProxmoxToken {
+    pub id: String,
+    pub secret: String,
+}
+
+impl ProxmoxToken {
+    /// The `Authorization` header value Proxmox expects for this token.
+    pub fn authorization(&self) -> String {
+        format!("PVEAPIToken={}={}", self.id, self.secret)
+    }
+}
+
+/// The configuration derives `Debug`, and the secret must not reach a log
+/// through it.
+impl fmt::Debug for ProxmoxToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProxmoxToken")
+            .field("id", &self.id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Default for AgentConfig {
@@ -187,6 +224,8 @@ impl Default for AgentConfig {
             snippets_enabled: default_true(),
             pvesm_path: default_pvesm_path(),
             pve_local_dir: default_pve_local_dir(),
+            pve_api_url: default_pve_api_url(),
+            proxmox_token: None,
         }
     }
 }
@@ -274,6 +313,19 @@ impl Config {
         {
             return Err(Error::Configuration(
                 "agent.pvesm_path must not be empty when snippets are enabled".into(),
+            ));
+        }
+        if self.mode == Mode::Agent && !matches!(self.agent.pve_api_url.scheme(), "http" | "https")
+        {
+            return Err(Error::Configuration(
+                "agent.pve_api_url must be an http or https URL".into(),
+            ));
+        }
+        if let Some(token) = &self.agent.proxmox_token
+            && (token.id.trim().is_empty() || token.secret.trim().is_empty())
+        {
+            return Err(Error::Configuration(
+                "agent.proxmox_token needs both an id and a secret".into(),
             ));
         }
         if self.agent.template_concurrency == 0 {
@@ -375,6 +427,10 @@ fn default_pvesm_path() -> String {
 
 fn default_pve_local_dir() -> String {
     "/etc/pve/local".to_owned()
+}
+
+fn default_pve_api_url() -> Url {
+    Url::parse("https://127.0.0.1:8006").expect("default Proxmox API URL is valid")
 }
 
 fn default_apidoc_path() -> String {

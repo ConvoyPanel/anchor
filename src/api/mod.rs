@@ -1,4 +1,5 @@
 mod artifacts;
+mod pve;
 mod snippets;
 
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use axum::{
     extract::{Path, State, WebSocketUpgrade, ws::WebSocket},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{any, get, post, put},
 };
 use serde::Serialize;
 use tower_http::{request_id::MakeRequestUuid, trace::TraceLayer};
@@ -21,7 +22,10 @@ use crate::{
         PROTOCOL_MAX, PROTOCOL_MIN, SESSION_PROTOCOL_PREFIX, SchemaRequest, TemplateAction,
         WEBSOCKET_PROTOCOL, decode_schema, decode_session, decode_template,
     },
-    pve::schema::{self, QemuCreateSchema},
+    pve::{
+        proxy::PveProxy,
+        schema::{self, QemuCreateSchema},
+    },
     templates::{Job, Jobs},
 };
 
@@ -29,6 +33,8 @@ use crate::{
 pub(crate) struct AppState {
     config: Arc<Config>,
     jobs: Jobs,
+    /// `None` on a relay, and on an agent without a Proxmox API token.
+    pve: Option<Arc<PveProxy>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +78,10 @@ pub const MIGRATION_INSTALL_CAPABILITY: &str = "migration.install";
 /// a node that does not say so, because Proxmox would have nowhere to read
 /// them from.
 pub const SNIPPETS_CAPABILITY: &str = "provisioning.snippets";
+/// This agent forwards the panel's Proxmox API calls to its own node, which is
+/// the only way the panel reaches that API. Reported only when the agent holds
+/// a token to make those calls with.
+pub const PVE_PROXY_CAPABILITY: &str = "pve.proxy";
 pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// This build applies the settings the panel sends in its heartbeat reply, so
 /// the panel is free to send them. Reported by agents and relays alike, and in
@@ -122,6 +132,9 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             if config.agent.snippets_enabled {
                 capabilities.push(SNIPPETS_CAPABILITY);
             }
+            if config.agent.proxmox_token.is_some() {
+                capabilities.push(PVE_PROXY_CAPABILITY);
+            }
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
             if config.tls == Tls::Proxmox {
                 capabilities.push(API_TLS_CAPABILITY);
@@ -152,6 +165,14 @@ pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
 /// together rather than the registry being buried in router state.
 pub fn build(config: Arc<Config>) -> (Router, Jobs) {
     let jobs = Jobs::new(Arc::clone(&config));
+    let pve = match config.mode {
+        Mode::Agent => PveProxy::new(&config.agent).unwrap_or_else(|error| {
+            tracing::error!(%error, "cannot forward the panel's Proxmox API calls");
+            None
+        }),
+        Mode::Relay => None,
+    }
+    .map(Arc::new);
 
     let router = Router::new()
         .route("/health", get(health))
@@ -181,9 +202,11 @@ pub fn build(config: Arc<Config>) -> (Router, Jobs) {
             "/api/v1/snippets/{name}",
             put(snippets::write).delete(snippets::delete),
         )
+        .route(&format!("{}/{{*path}}", pve::PREFIX), any(pve::forward))
         .with_state(AppState {
             config,
             jobs: jobs.clone(),
+            pve,
         })
         .layer(tower_http::request_id::SetRequestIdLayer::new(
             axum::http::HeaderName::from_static("x-request-id"),
@@ -1977,5 +2000,297 @@ esac
             "Anchor could not complete this request"
         );
         assert!(node.files().is_empty());
+    }
+
+    /// A stand-in for pveproxy: answers every call with `status`, `reason` and
+    /// `body`, and keeps what it was sent.
+    async fn pve_upstream(
+        status: StatusCode,
+        reason: Option<&'static str>,
+        body: &'static str,
+    ) -> (Url, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = Router::new().fallback({
+            let seen = Arc::clone(&seen);
+            move |method: axum::http::Method,
+                  uri: axum::http::Uri,
+                  headers: HeaderMap,
+                  sent: axum::body::Bytes| async move {
+                let header = |name: &str| {
+                    headers
+                        .get(name)
+                        .map(|value| value.to_str().unwrap().to_owned())
+                };
+                seen.lock().unwrap().push(json!({
+                    "method": method.as_str(),
+                    "uri": uri.to_string(),
+                    "authorization": header("authorization"),
+                    "content_type": header("content-type"),
+                    "body": String::from_utf8(sent.to_vec()).unwrap(),
+                }));
+
+                let mut response = (
+                    status,
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/json;charset=UTF-8",
+                    )],
+                    body,
+                )
+                    .into_response();
+                if let Some(reason) = reason {
+                    response
+                        .extensions_mut()
+                        .insert(hyper::ext::ReasonPhrase::from_static(reason.as_bytes()));
+                }
+                response
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        (Url::parse(&format!("http://{address}")).unwrap(), seen)
+    }
+
+    const PVE_TOKEN_SECRET: &str = "5c3f8a1e-0d2b-4c6a-9e7f-1b2d3c4e5f60";
+
+    fn pve_config(upstream: &Url) -> Config {
+        let mut config = config(Mode::Agent);
+        config.agent.pve_api_url = upstream.clone();
+        config.agent.proxmox_token = Some(crate::config::ProxmoxToken {
+            id: "root@pam!convoy-anchor-0a1b2c3d".into(),
+            secret: PVE_TOKEN_SECRET.into(),
+        });
+        config
+    }
+
+    /// Mint a Proxmox call token the way the panel does.
+    fn pve_token(method: &str, path: &str, body: &[u8]) -> String {
+        let claims = json!({
+            "iss": "https://panel.example.com",
+            "sub": "anchor_1",
+            "aud": "anchor_1",
+            "exp": now() + 60,
+            "iat": now(),
+            "jti": "pve_1",
+            "protocol": PROTOCOL_MAX,
+            "pve": {
+                "method": method,
+                "path": path,
+                "sha256": hex::encode(Sha256::digest(body)),
+            },
+        });
+
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    fn pve_call(method: &str, path: &str, token: &str, body: &'static [u8]) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/pve{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn forwards_a_call_to_proxmox_with_the_agents_own_token() {
+        let (upstream, seen) =
+            pve_upstream(StatusCode::OK, None, r#"{"data":"UPID:pve1:1"}"#).await;
+        let path = "/api2/json/nodes/pve1/qemu/101/status/start?timeout=5";
+        let body = br#"{"skiplock":1}"#;
+
+        let response = router(pve_config(&upstream))
+            .oneshot(pve_call("POST", path, &pve_token("POST", path, body), body))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_of(&response, "proxmox-reason"), "OK");
+        assert_eq!(
+            header_of(&response, "content-type"),
+            "application/json;charset=UTF-8"
+        );
+        assert_eq!(body_of(response).await, br#"{"data":"UPID:pve1:1"}"#);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [json!({
+                "method": "POST",
+                "uri": path,
+                "authorization": format!("PVEAPIToken=root@pam!convoy-anchor-0a1b2c3d={PVE_TOKEN_SECRET}"),
+                "content_type": "application/json",
+                "body": r#"{"skiplock":1}"#,
+            })]
+        );
+    }
+
+    /// Proxmox puts its error messages in the reason phrase, which is all the
+    /// panel has to show an admin.
+    #[tokio::test]
+    async fn carries_the_reason_proxmox_gave() {
+        let (upstream, _) = pve_upstream(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("VM 101 not running"),
+            r#"{"data":null}"#,
+        )
+        .await;
+        let path = "/api2/json/nodes/pve1/qemu/101/status/current";
+
+        let response = router(pve_config(&upstream))
+            .oneshot(pve_call("GET", path, &pve_token("GET", path, b""), b""))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(header_of(&response, "proxmox-reason"), "VM 101 not running");
+        assert_eq!(
+            response
+                .extensions()
+                .get::<hyper::ext::ReasonPhrase>()
+                .map(|reason| reason.as_bytes().to_vec()),
+            Some(b"VM 101 not running".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxmox_token_is_good_for_one_call_only() {
+        let (upstream, seen) = pve_upstream(StatusCode::OK, None, "{}").await;
+        let router = router(pve_config(&upstream));
+        let status = "/api2/json/nodes/pve1/status";
+        let token = pve_token("GET", status, b"");
+
+        for request in [
+            pve_call("GET", "/api2/json/nodes/pve2/status", &token, b""),
+            pve_call("GET", &format!("{status}?full=1"), &token, b""),
+            pve_call("DELETE", status, &token, b""),
+        ] {
+            assert_eq!(
+                status_of(router.clone(), request).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_proxmox_token_pins_the_body() {
+        let (upstream, seen) = pve_upstream(StatusCode::OK, None, "{}").await;
+        let path = "/api2/json/nodes/pve1/qemu/101/config";
+        let token = pve_token("PUT", path, br#"{"memory":2048}"#);
+
+        let response = router(pve_config(&upstream))
+            .oneshot(pve_call("PUT", path, &token, br#"{"memory":65536}"#))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get("proxmox-reason").is_none());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forwards_nothing_outside_the_json_api() {
+        let (upstream, seen) = pve_upstream(StatusCode::OK, None, "{}").await;
+        let router = router(pve_config(&upstream));
+
+        for path in [
+            "/pve2/js/pvemanagerlib.js",
+            "/api2/extjs/nodes",
+            "/api2/json/../extjs/nodes",
+        ] {
+            let status = status_of(
+                router.clone(),
+                pve_call("GET", path, &pve_token("GET", path, b""), b""),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_a_proxmox_token_forwards_nothing() {
+        let (upstream, seen) = pve_upstream(StatusCode::OK, None, "{}").await;
+        let mut config = pve_config(&upstream);
+        config.agent.proxmox_token = None;
+        let path = "/api2/json/version";
+
+        assert!(
+            !capabilities_of(config.clone())
+                .await
+                .contains(&json!(PVE_PROXY_CAPABILITY))
+        );
+        let response = router(config)
+            .oneshot(pve_call("GET", path, &pve_token("GET", path, b""), b""))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            json_of(response).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("Run the enrollment command")
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn advertises_the_proxy_with_a_proxmox_token() {
+        let (upstream, _) = pve_upstream(StatusCode::OK, None, "{}").await;
+
+        assert!(
+            capabilities_of(pve_config(&upstream))
+                .await
+                .contains(&json!(PVE_PROXY_CAPABILITY))
+        );
+    }
+
+    /// The panel has to be able to tell "Proxmox said no" from "Anchor could
+    /// not ask", so Anchor's own failure carries no Proxmox reason.
+    #[tokio::test]
+    async fn says_so_when_proxmox_does_not_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let path = "/api2/json/version";
+
+        let response = router(pve_config(&upstream))
+            .oneshot(pve_call("GET", path, &pve_token("GET", path, b""), b""))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(response.headers().get("proxmox-reason").is_none());
+        let error = json_of(response).await["error"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            error.starts_with("Anchor could not reach the Proxmox API on this node:"),
+            "{error}"
+        );
+        assert!(error.contains("Connection refused"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_forwards_nothing() {
+        let path = "/api2/json/version";
+
+        let status = status_of(
+            router(config(Mode::Relay)),
+            pve_call("GET", path, &pve_token("GET", path, b""), b""),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

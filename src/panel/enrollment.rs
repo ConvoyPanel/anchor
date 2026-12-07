@@ -42,51 +42,87 @@ async fn enroll_with(
         .join("api/anchor/enroll")
         .map_err(|error| Error::Configuration(error.to_string()))?;
 
-    // A relay is not on a Proxmox node, so it has no token to create.
+    // A relay is not on a Proxmox node, so it has no token to create. An agent
+    // cannot do without one: the panel reaches this node's API only through it.
     let minted = match mode {
-        Mode::Agent => match pve_token::mint(pveum).await {
-            Ok(minted) => Some(minted),
-            Err(error) => {
-                // Not fatal: the panel decides whether it can do without one,
-                // and says so in its own words if it cannot.
-                eprintln!(
-                    "warning: could not create a Proxmox API token, so enrolling without one: {error}"
-                );
-                None
-            }
-        },
+        Mode::Agent => Some(pve_token::mint(pveum).await.map_err(|error| {
+            Error::Pveum(format!(
+                "could not create the Proxmox API token Anchor calls this node's API with: {error}"
+            ))
+        })?),
         Mode::Relay => None,
     };
 
-    let mut report = Report::gather(mode).await;
-    report.proxmox_token = minted.clone();
+    // The token never leaves this host, so until it is in the configuration
+    // nobody else holds it, and every failure on the way there removes it.
+    let config = match register(endpoint, token, mode).await {
+        Ok(mut config) => {
+            config.agent.proxmox_token = minted.as_ref().map(ApiToken::credential);
+            match save(&config, &path).await {
+                Ok(()) => config,
+                Err(error) => {
+                    discard(pveum, minted.as_ref()).await;
+                    return Err(error);
+                }
+            }
+        }
+        Err(error) => {
+            discard(pveum, minted.as_ref()).await;
+            return Err(error);
+        }
+    };
 
-    let response = match reqwest::Client::new()
+    // Both belong to whatever was enrolled here before. A refusal it recorded
+    // names a revision of that installation's settings, and must not stop this
+    // one's being applied.
+    for stale in [
+        settings::previous_path(&path),
+        settings::rejected_path(&path),
+    ] {
+        if let Err(error) = tokio::fs::remove_file(&stale).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("warning: could not remove {}: {error}", stale.display());
+        }
+    }
+
+    // Not fatal: the panel has already registered this node. But the first
+    // start would fail, and this is the moment someone is watching.
+    if config.tls == Tls::Proxmox
+        && let Err(error) =
+            tls::load_proxmox_certificate(Path::new(&config.agent.pve_local_dir)).await
+    {
+        eprintln!(
+            "warning: the panel asked for HTTPS with this node's Proxmox certificate, \
+             which could not be loaded, so Anchor will not start: {error}"
+        );
+    }
+
+    // Only once this host is configured with the new token can the ones from
+    // earlier enrollments of this host go.
+    if let Some(minted) = &minted {
+        for failure in pve_token::retire_previous(pveum, minted).await {
+            eprintln!("warning: {failure}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Ask the panel to enroll this host, and hand back the configuration it
+/// answers with.
+async fn register(endpoint: Url, token: String, mode: Mode) -> Result<Config> {
+    let response = reqwest::Client::new()
         .post(endpoint)
         .json(&EnrollmentRequest {
             token,
             mode,
-            report,
+            report: Report::gather(mode).await,
         })
         .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            // A connection that never opened carried nothing, so the panel
-            // cannot have the token. Any later failure might have come after
-            // the panel stored it, and removing it then could break a node the
-            // panel just created.
-            if error.is_connect() {
-                discard(pveum, minted.as_ref()).await;
-            }
-            return Err(error.into());
-        }
-    };
+        .await?;
 
     if response.status() != StatusCode::OK {
-        discard(pveum, minted.as_ref()).await;
-
         // The panel's own words where it has any: "this key does not admit an
         // agent" is the whole answer, and a bare status code sends an operator
         // to the panel's logs to rediscover it.
@@ -107,53 +143,21 @@ async fn enroll_with(
         }));
     }
 
-    let response: EnrollmentResponse = response.json().await?;
-    response.config.validate()?;
+    Ok(response.json::<EnrollmentResponse>().await?.config)
+}
+
+async fn save(config: &Config, path: &Path) -> Result<()> {
+    config.validate()?;
     if path.parent().is_none() {
         return Err(Error::Configuration(
             "configuration path has no parent".into(),
         ));
     }
-    response.config.save(&path).await?;
 
-    // Both belong to whatever was enrolled here before. A refusal it recorded
-    // names a revision of that installation's settings, and must not stop this
-    // one's being applied.
-    for stale in [
-        settings::previous_path(&path),
-        settings::rejected_path(&path),
-    ] {
-        if let Err(error) = tokio::fs::remove_file(&stale).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("warning: could not remove {}: {error}", stale.display());
-        }
-    }
-
-    // Not fatal: the panel has already registered this node. But the first
-    // start would fail, and this is the moment someone is watching.
-    if response.config.tls == Tls::Proxmox
-        && let Err(error) =
-            tls::load_proxmox_certificate(Path::new(&response.config.agent.pve_local_dir)).await
-    {
-        eprintln!(
-            "warning: the panel asked for HTTPS with this node's Proxmox certificate, \
-             which could not be loaded, so Anchor will not start: {error}"
-        );
-    }
-
-    // Only once this host is configured: the panel now holds the new token,
-    // so the ones it held for earlier enrollments of this host can go.
-    if let Some(minted) = &minted {
-        for failure in pve_token::retire_previous(pveum, minted).await {
-            eprintln!("warning: {failure}");
-        }
-    }
-
-    Ok(())
+    config.save(path).await
 }
 
-/// Removes a token the panel did not take, so a failed enrollment does not
+/// Removes a token no configuration holds, so a failed enrollment does not
 /// leave a root token behind on the node.
 async fn discard(pveum: &impl Pveum, minted: Option<&ApiToken>) {
     let Some(minted) = minted else {
@@ -178,7 +182,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::pve::token::fake::{FakePveum, added};
+    use crate::{
+        config::ProxmoxToken,
+        pve::token::fake::{FakePveum, added},
+    };
 
     const SECRET: &str = "0b5fd8ae-6a3c-4f0e-9b1d-2c7e8f4a5d6b";
 
@@ -231,7 +238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hands_the_panel_a_new_token_and_retires_the_old_one() {
+    async fn keeps_a_new_token_and_retires_the_old_one() {
         let (url, seen) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("anchor.toml");
@@ -242,12 +249,24 @@ mod tests {
             .unwrap();
 
         let name = minted_name(&pveum);
-        let request = seen.lock().unwrap().take().unwrap();
+        let token = Config::load(&path).await.unwrap().agent.proxmox_token;
         assert_eq!(
-            request["report"]["proxmox_token"],
-            json!({ "id": format!("root@pam!{name}"), "secret": SECRET })
+            token,
+            Some(ProxmoxToken {
+                id: format!("root@pam!{name}"),
+                secret: SECRET.into(),
+            })
         );
-        assert!(path.exists());
+        // The panel is told the agent can carry its API calls, and never
+        // sees the secret.
+        let request = seen.lock().unwrap().take().unwrap();
+        assert!(!request.to_string().contains(SECRET));
+        assert!(
+            request["report"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("pve.proxy"))
+        );
         // The admin's own `convoy` token is never touched.
         assert_eq!(
             pveum.calls()[1..],
@@ -311,29 +330,55 @@ mod tests {
         );
     }
 
+    /// Without a token the panel could not manage the node at all, so the
+    /// agent does not ask to be enrolled.
     #[tokio::test]
-    async fn enrolls_without_a_token_it_could_not_create() {
+    async fn an_agent_does_not_enroll_without_a_token() {
         let (url, seen) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
         let pveum = FakePveum::new(|_: &[&str]| {
             Err(Error::Pveum("could not execute /usr/sbin/pveum".into()))
         });
 
-        enroll_with(
-            &pveum,
-            url,
-            "key".into(),
-            Mode::Agent,
-            dir.path().join("anchor.toml"),
-        )
-        .await
-        .unwrap();
+        let error = enroll_with(&pveum, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap_err();
 
-        let request = seen.lock().unwrap().take().unwrap();
-        assert!(request["report"].get("proxmox_token").is_none());
-        // Without a new token in the panel's hands, the old ones are still
-        // the ones it uses.
+        assert!(
+            error
+                .to_string()
+                .contains("could not execute /usr/sbin/pveum"),
+            "{error}"
+        );
+        assert!(seen.lock().unwrap().is_none());
+        assert!(!path.exists());
         assert_eq!(pveum.calls().len(), 1);
+    }
+
+    /// The panel accepted, but the file could not be written, so nothing holds
+    /// the new token and it goes.
+    #[tokio::test]
+    async fn removes_the_new_token_when_the_configuration_is_refused() {
+        let (url, _) = panel(
+            StatusCode::OK,
+            json!({ "config": { "mode": "agent", "installation_id": "anchor_1", "secret": "short", "panel_url": "https://panel.example.com" } }),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+
+        enroll_with(&pveum, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap_err();
+
+        assert!(!path.exists());
+        let name = minted_name(&pveum);
+        assert_eq!(
+            pveum.calls()[1..],
+            [format!("user token remove root@pam {name}")]
+        );
     }
 
     /// A current panel hands a new agent the HTTPS listener and the revision
@@ -441,7 +486,12 @@ mod tests {
         .unwrap();
 
         let request = seen.lock().unwrap().take().unwrap();
-        assert!(request["report"].get("proxmox_token").is_none());
+        assert!(
+            !request["report"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("pve.proxy"))
+        );
         assert!(pveum.calls().is_empty());
     }
 }

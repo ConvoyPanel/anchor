@@ -21,8 +21,10 @@ The first release of Anchor, the node agent and console relay that replace Coter
 
 - **Agent for Proxmox VE nodes.** Installed from the apt repository at `apt.convoypanel.com` and enrolled with a
   one-time command from the panel.
-  - Enrollment creates the Proxmox API token the panel uses and sends it to the panel with the cluster's CA
-    certificate, so nothing has to be created in Proxmox or pasted into the panel.
+  - Carries the panel's Proxmox API calls to the node's own API on port 8006, so the panel needs only port 2115
+    on the node and never holds a Proxmox credential.
+  - Enrollment creates the Proxmox API token for those calls and keeps it on the node, and sends the panel the
+    cluster's CA certificate, so nothing has to be created in Proxmox or pasted into the panel.
   - Serves HTTPS on port 2115 with the certificate Proxmox already serves on port 8006, and picks up a renewed
     certificate without a restart.
   - Takes its panel address, listen address and TLS mode from the panel. A change that needs a restart waits for
