@@ -14,6 +14,7 @@ RUN apt-get update \
     && install --directory --owner anchor --group anchor /etc/anchor
 
 COPY --from=builder /usr/src/anchor/target/release/anchor /usr/local/bin/anchor
+COPY LICENSE.md /usr/share/doc/anchor/LICENSE.md
 
 USER anchor
 EXPOSE 2115

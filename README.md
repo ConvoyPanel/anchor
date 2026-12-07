@@ -7,3 +7,7 @@ The `agent` role runs on a Proxmox VE node and bridges authenticated WebSocket s
 Anchor is under active development and is not ready for production deployment.
 
 See [the handoff](docs/HANDOFF.md) for current implementation status and decisions.
+
+## License
+
+Anchor is licensed under our own proprietary license. See [LICENSE.md](LICENSE.md).

@@ -2,7 +2,9 @@
 name = "anchor"
 version = "0.1.0-alpha.1"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE.md"
+# Proprietary, so never published to crates.io.
+publish = false
 repository = "https://github.com/ConvoyPanel/anchor"
 description = "Headless console agent and relay for Convoy"
 authors = ["Convoy Panel"]
