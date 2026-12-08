@@ -7,11 +7,36 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+## v0.1.0-alpha.2
+
+The panel now reaches Proxmox only through Anchor. After upgrading an agent from v0.1.0-alpha.1, run the enrollment
+command from the node's Settings page in the panel again. The panel can't manage the node until you do.
+
+### Added
+
+- **Proxmox API calls through Anchor.** The agent carries the panel's Proxmox API calls to the node's own API on
+  port 8006, so the panel needs only port 2115 on the node and never holds a Proxmox credential. Each call needs a
+  token the panel signs for that one request, and only paths under `/api2/json/` are forwarded.
+- **Port forwards.** Applies the node's port forwards from the panel as DNAT rules in the nftables table
+  `ip convoy_port_forwards`, replacing the whole set each time, and applies the last set again when Anchor starts.
+  The systemd unit loads the nftables NAT modules before Anchor starts. Set `agent.port_forwards_enabled = false` to
+  turn this off.
+
+### Changed
+
+- **Enrollment keeps the Proxmox API token on the node.** The token enrollment creates is written to `anchor.toml`
+  under `[agent.proxmox_token]` and is no longer sent to the panel. Enrollment now stops with the error if `pveum`
+  can't create the token, instead of continuing without one.
+
 ### Fixed
 
 - **Release checksums.** `SHA256SUMS` names the packages the way the release serves them, so
   `sha256sum -c SHA256SUMS` works on downloaded packages. It used to list prerelease packages with a `~` in the
   version, where the download has a `.`.
+- **Error messages.** A command that fails prints its error and the causes as one line, such as
+  `error: configuration error: panel rejected enrollment: ...`, instead of the debug form
+  `Error: Configuration("panel rejected enrollment: ...")`.
+- **Package description.** `apt show anchor` prints a short description of Anchor instead of the whole README.
 
 ## v0.1.0-alpha.1
 
@@ -21,10 +46,8 @@ The first release of Anchor, the node agent and console relay that replace Coter
 
 - **Agent for Proxmox VE nodes.** Installed from the apt repository at `apt.convoypanel.com` and enrolled with a
   one-time command from the panel.
-  - Carries the panel's Proxmox API calls to the node's own API on port 8006, so the panel needs only port 2115
-    on the node and never holds a Proxmox credential.
-  - Enrollment creates the Proxmox API token for those calls and keeps it on the node, and sends the panel the
-    cluster's CA certificate, so nothing has to be created in Proxmox or pasted into the panel.
+  - Enrollment creates the Proxmox API token the panel uses and sends it to the panel with the cluster's CA
+    certificate, so nothing has to be created in Proxmox or pasted into the panel.
   - Serves HTTPS on port 2115 with the certificate Proxmox already serves on port 8006, and picks up a renewed
     certificate without a restart.
   - Takes its panel address, listen address and TLS mode from the panel. A change that needs a restart waits for
@@ -39,8 +62,4 @@ The first release of Anchor, the node agent and console relay that replace Coter
   restores it there.
 - **Provisioner snippets.** Writes and removes the cloud-init snippets for the panel's provisioner scripts, on any
   storage with the snippets content type.
-- **Port forwards.** Applies the node's port forwards from the panel as DNAT rules in the nftables table
-  `ip convoy_port_forwards`, replacing the whole set each time, and applies the last set again when Anchor starts.
-  The systemd unit loads the nftables NAT modules before Anchor starts. Set `agent.port_forwards_enabled = false` to
-  turn this off.
 - **Debian package** for amd64 and arm64, with a hardened systemd unit, for Proxmox VE 8 and 9.
