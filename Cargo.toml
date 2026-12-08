@@ -52,6 +52,13 @@ strip = true
 section = "net"
 priority = "optional"
 depends = "ca-certificates"
+# Without this, cargo-deb uses the whole README, Markdown and all, as the
+# description `apt show anchor` prints.
+extended-description = """\
+Anchor runs on each Proxmox VE node that Convoy manages. It carries the \
+panel's Proxmox API calls to the node, serves VM consoles, installs templates, \
+moves guests between clusters and applies port forwards. Enroll it with the \
+command the panel shows for the node."""
 maintainer-scripts = "packaging/debian"
 assets = [
     ["target/release/anchor", "usr/bin/anchor", "755"],
