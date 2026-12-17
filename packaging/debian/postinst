@@ -1,12 +1,22 @@
 #!/bin/sh
 set -e
 
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload
-    systemctl enable anchor.service >/dev/null 2>&1 || true
-
-    if [ -f /etc/anchor/anchor.toml ]; then
-        systemctl restart anchor.service
-    fi
+# The directories anchor.service needs that Proxmox creates only on demand.
+# systemd-tmpfiles-setup.service creates them at each boot; this is for now.
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create anchor.conf || true
 fi
 
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+
+    if [ -f /etc/anchor/anchor.toml ]; then
+        systemctl enable anchor.service >/dev/null 2>&1 || true
+        systemctl restart anchor.service
+    else
+        # `anchor enroll` enables and starts the unit once there is a
+        # configuration to start it with.
+        systemctl disable anchor.service >/dev/null 2>&1 || true
+        echo "Anchor is installed. Run the enrollment command from Convoy to connect this node. It starts Anchor."
+    fi
+fi

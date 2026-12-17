@@ -95,6 +95,11 @@ pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// the enrollment report too: the panel decides there whether to give a new
 /// agent the HTTPS listener or the old loopback one.
 pub const CONFIG_REMOTE_CAPABILITY: &str = "config.remote";
+/// `anchor enroll` answers the panel's reachability check on port 2115 while
+/// it waits for the panel's reply, so the panel can tell it which address
+/// reaches the node. Reported in the enrollment report only, by agents: the
+/// panel refuses an agent that does not say so.
+pub const ENROLL_REACHABILITY_CAPABILITY: &str = "enroll.reachability";
 /// This agent is serving HTTPS itself, with the node's Proxmox certificate.
 /// Reported for the setting in effect, not the one in the file, which can be
 /// a restart ahead.

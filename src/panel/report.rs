@@ -4,8 +4,8 @@ use serde::Serialize;
 
 use crate::{
     api::{
-        AGENT_CAPABILITIES, CONFIG_REMOTE_CAPABILITY, PVE_PROXY_CAPABILITY, RELAY_CAPABILITIES,
-        TEMPLATE_CAPABILITY,
+        AGENT_CAPABILITIES, CONFIG_REMOTE_CAPABILITY, ENROLL_REACHABILITY_CAPABILITY,
+        PVE_PROXY_CAPABILITY, RELAY_CAPABILITIES, TEMPLATE_CAPABILITY,
     },
     config::Mode,
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
@@ -135,6 +135,9 @@ fn capabilities(mode: Mode) -> Vec<&'static str> {
             // Enrollment fails without the token this needs, so an agent that
             // gets as far as reporting always has it.
             capabilities.push(PVE_PROXY_CAPABILITY);
+            // `anchor enroll` answers on port 2115 while the panel checks
+            // which address reaches this node.
+            capabilities.push(ENROLL_REACHABILITY_CAPABILITY);
             capabilities
         }
     };

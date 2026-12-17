@@ -1,0 +1,6 @@
+# Directories that anchor.service lists in ReadWritePaths= and that Proxmox
+# creates only when it first needs them: vzdump's log directory on the first
+# backup, and qemu-server's runtime directory, which is on tmpfs, after each
+# boot. systemd can't start the unit while a listed path is missing.
+d /var/log/vzdump 0755 root root -
+d /run/qemu-server 0755 root root -

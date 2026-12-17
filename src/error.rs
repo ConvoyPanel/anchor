@@ -96,6 +96,11 @@ pub enum Error {
     Restart(String),
     #[error("health check failed with HTTP {0}")]
     Health(reqwest::StatusCode),
+    /// `anchor.service` could not be enabled or started once enrollment had
+    /// written its configuration. The message is systemd's, followed by where
+    /// to look next.
+    #[error("{0}")]
+    Service(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

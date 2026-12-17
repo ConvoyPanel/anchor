@@ -1,16 +1,36 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fmt::Write as _,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::{Config, Mode, Tls},
+    config::{Config, Mode, Tls, default_pve_local_dir},
     error::{Error, Result},
-    panel::{report::Report, settings},
+    panel::{
+        answer::Answering,
+        report::Report,
+        service::{Service, State, Systemd},
+        settings,
+    },
     pve::token::{self as pve_token, ApiToken, Pveum, SystemPveum},
     tls,
 };
+
+/// Where an agent serves the panel once it is enrolled, and so where the
+/// panel checks for it while it handles the enrollment.
+const AGENT_ADDRESS: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 2115);
+
+/// The panel checks each address the node might have before it answers, a few
+/// seconds at most for each, so this is well past the slowest reply it can
+/// give.
+const ENROLL_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Serialize)]
 struct EnrollmentRequest {
@@ -25,19 +45,92 @@ struct EnrollmentRequest {
 #[derive(Debug, Deserialize)]
 struct EnrollmentResponse {
     config: Config,
+    /// The node's or relay's name in the panel. Absent from an older panel.
+    #[serde(default)]
+    name: Option<String>,
+    /// Absent when the panel did not check, as for a relay or an agent behind
+    /// an address an admin set.
+    #[serde(default)]
+    reachability: Option<Reachability>,
+}
+
+/// Which address the panel reached this node at, from its check during
+/// enrollment.
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Reachability {
+    /// The address the panel kept, or none when no address answered.
+    #[serde(default)]
+    pub address: Option<String>,
+    /// Every address tried, in order.
+    #[serde(default)]
+    pub attempts: Vec<Attempt>,
+    /// The next step when no address answered, in the panel's words.
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct Attempt {
+    pub address: String,
+    /// Why this address failed, written to follow it: "didn't resolve". None
+    /// when it answered.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// What `anchor enroll` did, for the admin who ran it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Enrolled {
+    pub mode: Mode,
+    pub name: Option<String>,
+    pub reachability: Option<Reachability>,
+    pub service: Started,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Started {
+    /// `anchor.service` is running with the new configuration.
+    Running,
+    /// It did not start, with systemd's reason.
+    Failed(String),
+    /// No systemd unit to start, as in a container.
+    Manually,
+}
+
+/// What enrollment runs against: the real node, or a test's stand-ins.
+pub struct Host<'a, P, S> {
+    pub pveum: &'a P,
+    pub service: &'a S,
+    /// Where an agent answers the panel's check while it waits for the reply.
+    pub answer_on: SocketAddr,
+    pub pve_local_dir: PathBuf,
 }
 
 pub async fn enroll(panel_url: Url, token: String, mode: Mode, path: PathBuf) -> Result<()> {
-    enroll_with(&SystemPveum::default(), panel_url, token, mode, path).await
+    let host = Host {
+        pveum: &SystemPveum::default(),
+        service: &Systemd,
+        answer_on: AGENT_ADDRESS,
+        pve_local_dir: PathBuf::from(default_pve_local_dir()),
+    };
+    let enrolled = enroll_with(&host, panel_url, token, mode, path).await?;
+
+    print!("{}", enrolled.summary());
+    match enrolled.service {
+        Started::Failed(reason) => Err(Error::Service(format!(
+            "Anchor didn't start: {reason}. Check `journalctl -u anchor`"
+        ))),
+        Started::Running | Started::Manually => Ok(()),
+    }
 }
 
 async fn enroll_with(
-    pveum: &impl Pveum,
+    host: &Host<'_, impl Pveum, impl Service>,
     panel_url: Url,
     token: String,
     mode: Mode,
     path: PathBuf,
-) -> Result<()> {
+) -> Result<Enrolled> {
     let endpoint = panel_url
         .join("api/anchor/enroll")
         .map_err(|error| Error::Configuration(error.to_string()))?;
@@ -45,7 +138,7 @@ async fn enroll_with(
     // A relay is not on a Proxmox node, so it has no token to create. An agent
     // cannot do without one: the panel reaches this node's API only through it.
     let minted = match mode {
-        Mode::Agent => Some(pve_token::mint(pveum).await.map_err(|error| {
+        Mode::Agent => Some(pve_token::mint(host.pveum).await.map_err(|error| {
             Error::Pveum(format!(
                 "could not create the Proxmox API token Anchor calls this node's API with: {error}"
             ))
@@ -53,24 +146,53 @@ async fn enroll_with(
         Mode::Relay => None,
     };
 
-    // The token never leaves this host, so until it is in the configuration
-    // nobody else holds it, and every failure on the way there removes it.
-    let config = match register(endpoint, token, mode).await {
-        Ok(mut config) => {
-            config.agent.proxmox_token = minted.as_ref().map(ApiToken::credential);
-            match save(&config, &path).await {
-                Ok(()) => config,
+    let state = host.service.state().await;
+    // A running service holds port 2115 and answers the panel's check itself.
+    // One that is starting, or waiting to restart after a failure, would take
+    // the port while enrollment holds it, so it waits until enrollment is done.
+    let stopped = state == Some(State::Activating) && host.service.stop().await.is_ok();
+    let answering = match mode {
+        Mode::Agent if state != Some(State::Active) => {
+            match Answering::start(host.answer_on, &host.pve_local_dir).await {
+                Ok(answering) => Some(answering),
                 Err(error) => {
-                    discard(pveum, minted.as_ref()).await;
-                    return Err(error);
+                    eprintln!(
+                        "warning: could not answer Convoy's check on port {}: {error}",
+                        host.answer_on.port()
+                    );
+                    None
                 }
             }
         }
+        _ => None,
+    };
+
+    // The token never leaves this host, so until it is in the configuration
+    // nobody else holds it, and every failure on the way there removes it.
+    let registered = register(endpoint, token, mode).await;
+    if let Some(answering) = answering {
+        answering.close().await;
+    }
+    let saved = match registered {
+        Ok(mut response) => {
+            response.config.agent.proxmox_token = minted.as_ref().map(ApiToken::credential);
+            save(&response.config, &path).await.map(|()| response)
+        }
+        Err(error) => Err(error),
+    };
+    let response = match saved {
+        Ok(response) => response,
         Err(error) => {
-            discard(pveum, minted.as_ref()).await;
+            discard(host.pveum, minted.as_ref()).await;
+            // Put back what was there: a service that was starting, or
+            // retrying, goes on doing so with the configuration it had.
+            if stopped {
+                let _ = host.service.start().await;
+            }
             return Err(error);
         }
     };
+    let config = &response.config;
 
     // Both belong to whatever was enrolled here before. A refusal it recorded
     // names a revision of that installation's settings, and must not stop this
@@ -101,18 +223,100 @@ async fn enroll_with(
     // Only once this host is configured with the new token can the ones from
     // earlier enrollments of this host go.
     if let Some(minted) = &minted {
-        for failure in pve_token::retire_previous(pveum, minted).await {
+        for failure in pve_token::retire_previous(host.pveum, minted).await {
             eprintln!("warning: {failure}");
         }
     }
 
-    Ok(())
+    // A running service still holds the old secret, and a stopped one has
+    // never run with this file. Either way it starts now.
+    let service = match state {
+        None => Started::Manually,
+        Some(_) => match host.service.enable_and_restart().await {
+            Ok(()) => Started::Running,
+            Err(reason) => Started::Failed(reason),
+        },
+    };
+
+    Ok(Enrolled {
+        mode,
+        name: response.name,
+        reachability: response.reachability,
+        service,
+    })
 }
 
-/// Ask the panel to enroll this host, and hand back the configuration it
-/// answers with.
-async fn register(endpoint: Url, token: String, mode: Mode) -> Result<Config> {
-    let response = reqwest::Client::new()
+impl Enrolled {
+    /// What `anchor enroll` prints on success, one sentence to a line.
+    pub fn summary(&self) -> String {
+        let mut out = String::new();
+        let enrolled = match (&self.mode, &self.name) {
+            (Mode::Relay, Some(name)) => format!("Enrolled as relay {name}"),
+            (Mode::Agent, Some(name)) => format!("Enrolled as {name}"),
+            (_, None) => "Enrolled".to_owned(),
+        };
+
+        match &self.reachability {
+            Some(Reachability {
+                address: Some(address),
+                attempts,
+                ..
+            }) => {
+                let _ = writeln!(out, "{enrolled}.");
+                let failed: Vec<String> = attempts
+                    .iter()
+                    .filter_map(|attempt| {
+                        attempt
+                            .error
+                            .as_ref()
+                            .map(|error| format!("{} {error}", attempt.address))
+                    })
+                    .collect();
+                if failed.is_empty() {
+                    let _ = writeln!(out, "Convoy reaches this node at {address}.");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "Convoy reaches this node at {address} ({}).",
+                        failed.join("; ")
+                    );
+                }
+            }
+            Some(Reachability {
+                address: None,
+                attempts,
+                hint,
+            }) => {
+                let _ = writeln!(out, "{enrolled}, but Convoy can't reach this node:");
+                for attempt in attempts {
+                    let error = attempt.error.as_deref().unwrap_or("didn't answer");
+                    let _ = writeln!(out, "  {} {error}", attempt.address);
+                }
+                if let Some(hint) = hint {
+                    let _ = writeln!(out, "{hint}");
+                }
+            }
+            None => {
+                let _ = writeln!(out, "{enrolled}.");
+            }
+        }
+
+        match self.service {
+            Started::Running => out.push_str("Anchor is running.\n"),
+            Started::Manually => out.push_str("Start Anchor to connect it to Convoy.\n"),
+            // The error that follows says why.
+            Started::Failed(_) => {}
+        }
+
+        out
+    }
+}
+
+/// Ask the panel to enroll this host, and hand back its answer.
+async fn register(endpoint: Url, token: String, mode: Mode) -> Result<EnrollmentResponse> {
+    let response = reqwest::Client::builder()
+        .timeout(ENROLL_TIMEOUT)
+        .build()?
         .post(endpoint)
         .json(&EnrollmentRequest {
             token,
@@ -143,7 +347,7 @@ async fn register(endpoint: Url, token: String, mode: Mode) -> Result<Config> {
         }));
     }
 
-    Ok(response.json::<EnrollmentResponse>().await?.config)
+    Ok(response.json::<EnrollmentResponse>().await?)
 }
 
 async fn save(config: &Config, path: &Path) -> Result<()> {
@@ -184,8 +388,21 @@ mod tests {
     use super::*;
     use crate::{
         config::ProxmoxToken,
+        panel::{answer::testing::fetch, service::fake::FakeService},
         pve::token::fake::{FakePveum, added},
+        tls::testing::Ca,
     };
+
+    /// A host with no Proxmox certificate, so an agent's check listener does
+    /// not start and the tests that are not about it need no port.
+    fn host<'a, P: Pveum>(pveum: &'a P, service: &'a FakeService) -> Host<'a, P, FakeService> {
+        Host {
+            pveum,
+            service,
+            answer_on: "127.0.0.1:0".parse().unwrap(),
+            pve_local_dir: PathBuf::from("/nonexistent/pve/local"),
+        }
+    }
 
     const SECRET: &str = "0b5fd8ae-6a3c-4f0e-9b1d-2c7e8f4a5d6b";
 
@@ -244,9 +461,15 @@ mod tests {
         let path = dir.path().join("anchor.toml");
         let pveum = FakePveum::new(node);
 
-        enroll_with(&pveum, url, "key".into(), Mode::Agent, path.clone())
-            .await
-            .unwrap();
+        enroll_with(
+            &host(&pveum, &FakeService::new(None)),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap();
 
         let name = minted_name(&pveum);
         let token = Config::load(&path).await.unwrap().agent.proxmox_token;
@@ -288,9 +511,15 @@ mod tests {
         let path = dir.path().join("anchor.toml");
         let pveum = FakePveum::new(node);
 
-        let error = enroll_with(&pveum, url, "key".into(), Mode::Agent, path.clone())
-            .await
-            .unwrap_err();
+        let error = enroll_with(
+            &host(&pveum, &FakeService::new(None)),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(
             error.to_string().contains("this key has expired"),
@@ -314,7 +543,7 @@ mod tests {
         let pveum = FakePveum::new(node);
 
         enroll_with(
-            &pveum,
+            &host(&pveum, &FakeService::new(None)),
             url,
             "key".into(),
             Mode::Agent,
@@ -341,9 +570,15 @@ mod tests {
             Err(Error::Pveum("could not execute /usr/sbin/pveum".into()))
         });
 
-        let error = enroll_with(&pveum, url, "key".into(), Mode::Agent, path.clone())
-            .await
-            .unwrap_err();
+        let error = enroll_with(
+            &host(&pveum, &FakeService::new(None)),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(
             error
@@ -369,9 +604,15 @@ mod tests {
         let path = dir.path().join("anchor.toml");
         let pveum = FakePveum::new(node);
 
-        enroll_with(&pveum, url, "key".into(), Mode::Agent, path.clone())
-            .await
-            .unwrap_err();
+        enroll_with(
+            &host(&pveum, &FakeService::new(None)),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(!path.exists());
         let name = minted_name(&pveum);
@@ -412,7 +653,7 @@ mod tests {
         .unwrap();
 
         enroll_with(
-            &FakePveum::new(node),
+            &host(&FakePveum::new(node), &FakeService::new(None)),
             url,
             "key".into(),
             Mode::Agent,
@@ -453,7 +694,7 @@ mod tests {
         let path = dir.path().join("anchor.toml");
 
         enroll_with(
-            &FakePveum::new(node),
+            &host(&FakePveum::new(node), &FakeService::new(None)),
             url,
             "key".into(),
             Mode::Agent,
@@ -476,7 +717,7 @@ mod tests {
         let pveum = FakePveum::new(node);
 
         enroll_with(
-            &pveum,
+            &host(&pveum, &FakeService::new(None)),
             url,
             "key".into(),
             Mode::Relay,
@@ -493,5 +734,252 @@ mod tests {
                 .contains(&json!("pve.proxy"))
         );
         assert!(pveum.calls().is_empty());
+    }
+
+    /// A port nothing is listening on, for a check listener a test has to
+    /// know the address of.
+    fn free_port() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    /// A panel that checks `/health` on `probe` before it answers with
+    /// `body`, and keeps what the check got back.
+    async fn checking_panel(
+        probe: SocketAddr,
+        ca: String,
+        body: Value,
+    ) -> (Url, Arc<Mutex<Option<String>>>) {
+        let checked = Arc::new(Mutex::new(None));
+        let router = Router::new().route(
+            "/api/anchor/enroll",
+            post({
+                let checked = Arc::clone(&checked);
+                move |Json(_): Json<Value>| async move {
+                    let response = fetch(probe, &ca, "GET /health HTTP/1.1\r\nhost: pve1\r\n\r\n")
+                        .await
+                        .unwrap_or_else(|error| format!("failed: {error}"));
+                    *checked.lock().unwrap() = Some(response);
+                    (StatusCode::OK, Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        (Url::parse(&format!("http://{address}/")).unwrap(), checked)
+    }
+
+    fn reached(mode: Mode) -> Value {
+        let mut body = accepted(mode);
+        body["name"] = json!("pve1");
+        body["reachability"] = json!({
+            "address": "203.0.113.7",
+            "attempts": [
+                { "address": "pve1", "error": "didn't resolve" },
+                { "address": "203.0.113.7", "error": null },
+            ],
+        });
+        body
+    }
+
+    #[tokio::test]
+    async fn answers_the_panels_check_while_it_enrolls() {
+        tls::install_default_provider();
+        let pve = tempfile::tempdir().unwrap();
+        let ca = Ca::new("PVE Cluster Manager CA");
+        ca.issue(&["pve1"]).install(pve.path(), "pve-ssl");
+        let probe = free_port();
+        let (url, checked) = checking_panel(probe, ca.pem.clone(), reached(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = FakeService::new(Some(State::Inactive));
+        let pveum = FakePveum::new(node);
+
+        let enrolled = enroll_with(
+            &Host {
+                pveum: &pveum,
+                service: &service,
+                answer_on: probe,
+                pve_local_dir: pve.path().to_path_buf(),
+            },
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap();
+
+        let checked = checked.lock().unwrap().take().unwrap();
+        assert!(checked.starts_with("HTTP/1.1 200 OK"), "{checked}");
+        // Closed again, for the service to bind.
+        std::net::TcpListener::bind(probe).unwrap();
+        assert_eq!(service.calls(), ["restart"]);
+        assert_eq!(enrolled.service, Started::Running);
+        assert_eq!(
+            enrolled.reachability.unwrap().address.as_deref(),
+            Some("203.0.113.7")
+        );
+    }
+
+    /// The running service holds the port and answers for itself, and is
+    /// restarted so that it stops using the old secret.
+    #[tokio::test]
+    async fn a_running_service_answers_and_is_restarted() {
+        tls::install_default_provider();
+        let pve = tempfile::tempdir().unwrap();
+        let ca = Ca::new("PVE Cluster Manager CA");
+        ca.issue(&["pve1"]).install(pve.path(), "pve-ssl");
+        let probe = free_port();
+        let (url, checked) = checking_panel(probe, ca.pem.clone(), reached(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = FakeService::new(Some(State::Active));
+        let pveum = FakePveum::new(node);
+
+        enroll_with(
+            &Host {
+                pveum: &pveum,
+                service: &service,
+                answer_on: probe,
+                pve_local_dir: pve.path().to_path_buf(),
+            },
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap();
+
+        // Nothing of enrollment's listened: the service would have.
+        let checked = checked.lock().unwrap().take().unwrap();
+        assert!(checked.starts_with("failed"), "{checked}");
+        assert_eq!(service.calls(), ["restart"]);
+    }
+
+    #[tokio::test]
+    async fn a_retrying_service_waits_and_goes_on_when_the_panel_refuses() {
+        let (url, _) = panel(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "message": "this key has expired" }),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = FakeService::new(Some(State::Activating));
+
+        enroll_with(
+            &host(&FakePveum::new(node), &service),
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(service.calls(), ["stop", "start"]);
+    }
+
+    #[tokio::test]
+    async fn a_service_that_does_not_start_is_reported() {
+        let (url, _) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = FakeService::new(Some(State::Inactive));
+        service.restart_error = Some("Job for anchor.service failed".into());
+
+        let enrolled = enroll_with(
+            &host(&FakePveum::new(node), &service),
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            enrolled.service,
+            Started::Failed("Job for anchor.service failed".into())
+        );
+        // The configuration stays: the panel has already enrolled the node.
+        assert!(dir.path().join("anchor.toml").exists());
+    }
+
+    fn enrolled(reachability: Option<Reachability>, service: Started) -> Enrolled {
+        Enrolled {
+            mode: Mode::Agent,
+            name: Some("pm".into()),
+            reachability,
+            service,
+        }
+    }
+
+    #[test]
+    fn says_which_address_reached_the_node_and_why_the_others_did_not() {
+        let summary = enrolled(
+            Some(Reachability {
+                address: Some("203.0.113.7".into()),
+                attempts: vec![
+                    Attempt {
+                        address: "pm".into(),
+                        error: Some("didn't resolve".into()),
+                    },
+                    Attempt {
+                        address: "203.0.113.7".into(),
+                        error: None,
+                    },
+                ],
+                hint: None,
+            }),
+            Started::Running,
+        )
+        .summary();
+
+        assert_eq!(
+            summary,
+            "Enrolled as pm.\nConvoy reaches this node at 203.0.113.7 (pm didn't resolve).\nAnchor is running.\n"
+        );
+    }
+
+    #[test]
+    fn lists_every_address_when_none_reached_the_node() {
+        let summary = enrolled(
+            Some(Reachability {
+                address: None,
+                attempts: vec![
+                    Attempt {
+                        address: "pm".into(),
+                        error: Some("didn't resolve".into()),
+                    },
+                    Attempt {
+                        address: "203.0.113.7".into(),
+                        error: Some("didn't answer on port 2115".into()),
+                    },
+                ],
+                hint: Some("Allow port 2115 from Convoy.".into()),
+            }),
+            Started::Running,
+        )
+        .summary();
+
+        assert_eq!(
+            summary,
+            "Enrolled as pm, but Convoy can't reach this node:\n  pm didn't resolve\n  203.0.113.7 didn't answer on port 2115\nAllow port 2115 from Convoy.\nAnchor is running.\n"
+        );
+    }
+
+    #[test]
+    fn says_nothing_of_an_address_the_panel_did_not_check() {
+        let mut relay = enrolled(None, Started::Manually);
+        relay.mode = Mode::Relay;
+        relay.name = Some("edge".into());
+
+        assert_eq!(
+            relay.summary(),
+            "Enrolled as relay edge.\nStart Anchor to connect it to Convoy.\n"
+        );
     }
 }

@@ -246,7 +246,18 @@ impl Default for AgentConfig {
 
 impl Config {
     pub async fn load(path: &Path) -> Result<Self> {
-        let contents = tokio::fs::read_to_string(path).await?;
+        let contents =
+            tokio::fs::read_to_string(path)
+                .await
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::NotFound => Error::Configuration(format!(
+                        "{} does not exist. Run the enrollment command from Convoy to create it",
+                        path.display()
+                    )),
+                    _ => {
+                        Error::Configuration(format!("could not read {}: {error}", path.display()))
+                    }
+                })?;
         let config: Self = toml::from_str(&contents)?;
         config.validate()?;
         Ok(config)
@@ -456,7 +467,7 @@ fn default_pvesm_path() -> String {
     "/usr/sbin/pvesm".to_owned()
 }
 
-fn default_pve_local_dir() -> String {
+pub(crate) fn default_pve_local_dir() -> String {
     "/etc/pve/local".to_owned()
 }
 

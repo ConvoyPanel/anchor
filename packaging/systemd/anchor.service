@@ -3,7 +3,9 @@ Description=Convoy Anchor agent
 Documentation=https://github.com/ConvoyPanel/anchor
 After=network-online.target pve-cluster.service
 Wants=network-online.target
-ConditionPathExists=/etc/anchor/anchor.toml
+# Assert, not Condition: a start before `anchor enroll` fails visibly instead of
+# being skipped without a word. `anchor enroll` enables and starts the unit.
+AssertPathExists=/etc/anchor/anchor.toml
 
 [Service]
 Type=simple
@@ -95,11 +97,11 @@ ProtectKernelTunables=no
 #                         provisioner snippet is written to. `-` because a node
 #                         with only local storage has no such directory, and a
 #                         missing path would otherwise stop the unit starting
-#   /var/run/qemu-server  the chardev sockets the serial console attaches to
+#   -/var/run/qemu-server the chardev sockets the serial console attaches to
 #   /etc/pve              the cluster filesystem `qm` writes guest configs into
 #   /var/log/pve          vzdump refuses to start without its task log, and
 #                         reports the log rather than the archive
-#   /var/log/vzdump       vzdump's own per-guest log, separate from the above
+#   -/var/log/vzdump      vzdump's own per-guest log, separate from the above
 #                         and fatal on its own
 #   /run/lock             the guest locks vzdump and qmrestore take
 #   /etc/anchor           Anchor's own configuration. The panel sends settings
@@ -111,11 +113,21 @@ ProtectKernelTunables=no
 #                         Also port-forwards.json, the last set of port
 #                         forwards, applied again at startup
 #
+# Proxmox creates /var/run/qemu-server and /var/log/vzdump only when it first
+# needs them: the first is on tmpfs and gone after every boot until a guest
+# runs, and the second appears with the node's first backup. A missing path
+# here fails every command in the unit with 226/NAMESPACE, before Anchor runs,
+# and `+` on an ExecStartPre= does not get around it, because systemd builds
+# the namespace for those too. So the package's tmpfiles.d entry
+# (/usr/lib/tmpfiles.d/anchor.conf) creates both, at install and at each boot
+# before this unit starts. The `-` is for a node where they are missing anyway:
+# Anchor starts, and only a vzdump or QEMU it runs fails to write there.
+#
 # A directory storage at a path of its own (`/srv/vz`, say) is not covered, and
 # a snippet written to it fails as a read-only filesystem. Add that path with a
 # drop-in rather than loosening ProtectSystem.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/vz -/mnt/pve /var/run/qemu-server /etc/pve /var/log/pve /var/log/vzdump /run/lock /etc/anchor
+ReadWritePaths=/var/lib/vz -/mnt/pve -/var/run/qemu-server /etc/pve /var/log/pve -/var/log/vzdump /run/lock /etc/anchor
 
 # Relaxed: AF_NETLINK is how a network interface is configured. Without it the
 # bridge script fails with a message naming neither the socket nor this line.

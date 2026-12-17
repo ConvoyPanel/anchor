@@ -7,6 +7,28 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+### Added
+
+- **Address check at enrollment.** `anchor enroll` answers the panel's check on port 2115 while the panel handles the
+  enrollment, so the panel can tell which address reaches the node, and prints the result: the address the panel
+  kept, or each address it tried and why it failed. A panel that requires the check turns away older builds.
+
+### Changed
+
+- **Enrollment starts Anchor.** `anchor enroll` enables `anchor.service` and starts it, or restarts it if it was
+  running. Running the command again on an enrolled node used to leave the service on the old secret, so the panel
+  refused its heartbeats until it was restarted. If the service doesn't start, enrollment says so and exits non-zero.
+- **The package no longer enables Anchor before enrollment.** `systemctl start anchor` before `anchor enroll` fails
+  with an assertion instead of doing nothing.
+
+### Fixed
+
+- **Starting on a node that has never run a backup.** The unit failed with `226/NAMESPACE` when `/var/log/vzdump` or
+  `/run/qemu-server` was missing, which is the case on a node with no backups yet, and after each reboot until a guest
+  runs. The package creates both at install and at each boot, and the unit starts without them.
+- **Missing configuration.** `anchor serve` and `anchor validate` name the missing file and say to run the
+  enrollment command, instead of printing only `No such file or directory (os error 2)`.
+
 ## v0.1.0-alpha.2
 
 The panel now reaches Proxmox only through Anchor. After upgrading an agent from v0.1.0-alpha.1, run the enrollment

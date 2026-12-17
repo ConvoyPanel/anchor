@@ -32,10 +32,23 @@ After installing the package, enroll it with the one-time command shown by Convo
 anchor enroll \
   --panel-url https://panel.example.com \
   --token 'one-time-token'
-
-systemctl start anchor
-systemctl status anchor
 ```
+
+Installing the package doesn't start Anchor or enable it at boot, because there is nothing to start it with until enrollment. `systemctl start anchor` before then fails with `Assertion failed on job for anchor.service`.
+
+While the panel handles the enrollment, it checks which address reaches the agent. `anchor enroll` answers that check itself on port 2115, with the node's Proxmox certificate, and closes the port before it goes on. If Anchor is already running, the running service answers instead. The panel tries the node's hostname, then the address the enrollment came from, and keeps the first that answers as the node's address. Then `anchor enroll` enables `anchor.service` and starts it, or restarts it if it was running, so that it uses the new configuration. It prints the result:
+
+```text
+Enrolled as pm.
+Convoy reaches this node at 203.0.113.7 (pm didn't resolve).
+Anchor is running.
+```
+
+If no address answered, it lists each address with the reason it failed, and what to do next. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, `anchor enroll` says so and exits non-zero.
+
+The panel turns away a version of Anchor that can't answer the check, with a message to update Anchor.
+
+The package installs `/usr/lib/tmpfiles.d/anchor.conf`, which creates `/var/log/vzdump` and `/run/qemu-server` at install and at each boot. Proxmox creates both only when it first needs them, and the unit makes them writable to the tools Anchor runs.
 
 Enrollment creates `/etc/anchor/anchor.toml` with mode `0600`. Package upgrades preserve that file.
 

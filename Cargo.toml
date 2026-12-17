@@ -63,6 +63,7 @@ maintainer-scripts = "packaging/debian"
 assets = [
     ["target/release/anchor", "usr/bin/anchor", "755"],
     ["packaging/systemd/anchor.service", "lib/systemd/system/anchor.service", "644"],
+    ["packaging/systemd/anchor.tmpfiles", "usr/lib/tmpfiles.d/anchor.conf", "644"],
     ["config/anchor.example.toml", "usr/share/doc/anchor/examples/anchor.toml", "644"],
     ["README.md", "usr/share/doc/anchor/README.md", "644"],
     ["docs/HANDOFF.md", "usr/share/doc/anchor/HANDOFF.md", "644"],
