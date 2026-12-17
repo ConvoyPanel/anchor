@@ -114,7 +114,7 @@ The rules need the `nft_chain_nat`, `nft_nat` and `nft_fib_ipv4` modules. The un
 - Atomic enrollment config writes with owner-only permissions.
 - Initial configuration, protocol, health, and discovery tests.
 - Native `anchor health` command for container and service checks.
-- Outbound authenticated heartbeat every 60 seconds, including version, mode, protocol range, and capabilities.
+- Outbound authenticated heartbeat every 60 seconds, including version, mode, protocol range, and capabilities. An agent also sends `proxmox_ca_fingerprint`, the SHA-256 of `/etc/pve/pve-root-ca.pem`'s certificate as Proxmox prints it, and `proxmox_ca`, the file itself, on the heartbeat after a reply with `"send_proxmox_ca": true`.
 - Domain-oriented Rust layout: `api`, `console`, `panel`, and `protocol` modules; agent and relay bridges are isolated; `main.rs` only initializes tracing and dispatches the CLI.
 - Hardened systemd unit and cargo-deb package metadata for Proxmox agents.
 - Non-root multi-stage Docker image and Compose+Caddy relay example.

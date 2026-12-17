@@ -23,6 +23,10 @@ use crate::{
 pub struct Reply {
     #[serde(default)]
     pub config: Option<Offer>,
+    /// Send the cluster CA with the next heartbeat. The panel asks when the
+    /// fingerprint it was sent doesn't match a CA it holds.
+    #[serde(default)]
+    pub send_proxmox_ca: bool,
 }
 
 /// One revision of the settings the panel wants this installation to run

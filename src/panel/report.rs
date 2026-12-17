@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, path::Path};
 
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     api::{
@@ -11,8 +13,9 @@ use crate::{
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
 };
 
-/// The cluster CA PVE generates on install and shares across the cluster.
-const PVE_ROOT_CA: &str = "/etc/pve/pve-root-ca.pem";
+/// The cluster CA PVE generates on install and shares across the cluster,
+/// under the pmxcfs mount.
+const PVE_ROOT_CA: &str = "pve-root-ca.pem";
 
 /// PVE's CA is about 2 KiB. Anything far past that is not the file we mean,
 /// and is not worth putting in an enrollment request.
@@ -116,7 +119,7 @@ impl Report {
             protocol: ProtocolRange::default(),
             capabilities: capabilities(mode),
             proxmox_ca: match mode {
-                Mode::Agent => proxmox_ca(Path::new(PVE_ROOT_CA)).await,
+                Mode::Agent => cluster_ca(Path::new("/etc/pve")).await,
                 Mode::Relay => None,
             },
         }
@@ -177,6 +180,28 @@ fn short_hostname(hostname: &str) -> Option<String> {
         .next()
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
+}
+
+/// The cluster CA under `pve_dir`, the pmxcfs mount, exactly as enrollment
+/// sends it.
+pub async fn cluster_ca(pve_dir: &Path) -> Option<String> {
+    proxmox_ca(&pve_dir.join(PVE_ROOT_CA)).await
+}
+
+/// The SHA-256 fingerprint of the first certificate in `pem`, written the way
+/// Proxmox's API writes it (`AB:CD:...`), so the panel can compare the two.
+pub fn fingerprint(pem: &str) -> Option<String> {
+    let certificate = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .next()?
+        .ok()?;
+
+    Some(
+        Sha256::digest(certificate.as_ref())
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
 }
 
 /// The cluster CA, read straight from the file. Missing, unreadable, empty,
@@ -264,7 +289,7 @@ fn memory_bytes(meminfo: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The panel reads this at enrollment to choose between the HTTPS
@@ -385,6 +410,51 @@ hvcNAQELBQAwdjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50
         let padded = format!("{CA}{}", "A".repeat(MAX_CA_BYTES - CA.len()));
 
         assert!(certificate(padded).is_some());
+    }
+
+    /// A real certificate, and its fingerprint as `openssl x509 -fingerprint
+    /// -sha256` prints it, which is how Proxmox's API reports it too.
+    pub(crate) const REAL_CA: &str = "\
+-----BEGIN CERTIFICATE-----
+MIICCjCCAbGgAwIBAgIUQVjOX5j5nAj0ZiCKkBT7gPhNVxAwCgYIKoZIzj0EAwIw
+WjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50MREwDwYDVQQL
+DAh0ZXN0LW9sZDEfMB0GA1UECgwWUFZFIENsdXN0ZXIgTWFuYWdlciBDQTAgFw0y
+NjEyMTcwMzQ5NTRaGA8yMTI2MTEyMzAzNDk1NFowWjEkMCIGA1UEAwwbUHJveG1v
+eCBWaXJ0dWFsIEVudmlyb25tZW50MREwDwYDVQQLDAh0ZXN0LW9sZDEfMB0GA1UE
+CgwWUFZFIENsdXN0ZXIgTWFuYWdlciBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH
+A0IABH2bV245KEyNUSUgK5vakB8d5iZVWvuHR8ayL7M0089Tm920EoTNg7QqMpWq
+TWtsw3D7ZUcBIT8ahdxswFal9bqjUzBRMB0GA1UdDgQWBBTJVJYYnENd+1sgod11
+mJ2SOHDbRjAfBgNVHSMEGDAWgBTJVJYYnENd+1sgod11mJ2SOHDbRjAPBgNVHRMB
+Af8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIE58DQM4hfXtkhTFAn/BQEJy67/g
+71nOQj93tKPi6outAiAeeodE44sN2gt84Sgj8GDXSAkc7rYRZ0710D9k7EQNfQ==
+-----END CERTIFICATE-----
+";
+    pub(crate) const REAL_CA_FINGERPRINT: &str = "E4:6A:4C:AE:DF:B1:AE:CD:8E:4C:64:93:A5:90:E7:73:D9:DF:62:5A:A6:28:A6:97:88:37:0F:09:FD:26:63:A5";
+
+    #[test]
+    fn fingerprints_the_certificate_as_proxmox_does() {
+        assert_eq!(fingerprint(REAL_CA).as_deref(), Some(REAL_CA_FINGERPRINT));
+        // The certificate, not the file: line endings don't change it.
+        assert_eq!(
+            fingerprint(&REAL_CA.replace('\n', "\r\n")).as_deref(),
+            Some(REAL_CA_FINGERPRINT)
+        );
+    }
+
+    #[test]
+    fn fingerprints_nothing_that_is_not_a_certificate() {
+        assert!(fingerprint("").is_none());
+        assert!(
+            fingerprint("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n").is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_the_cluster_ca_under_the_pve_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pve-root-ca.pem"), REAL_CA).unwrap();
+
+        assert_eq!(cluster_ca(dir.path()).await.as_deref(), Some(REAL_CA));
     }
 
     #[tokio::test]

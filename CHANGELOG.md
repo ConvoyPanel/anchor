@@ -12,6 +12,9 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 - **Address check at enrollment.** `anchor enroll` answers the panel's check on port 2115 while the panel handles the
   enrollment, so the panel can tell which address reaches the node, and prints the result: the address the panel
   kept, or each address it tried and why it failed. A panel that requires the check turns away older builds.
+- **Cluster CA in the heartbeat.** An agent sends the SHA-256 fingerprint of `/etc/pve/pve-root-ca.pem` with each
+  heartbeat, and the file itself when the panel asks for it, so the panel can follow a cluster whose CA was replaced.
+  Until now the panel only got the CA at enrollment.
 
 ### Changed
 
