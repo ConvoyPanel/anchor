@@ -7,10 +7,12 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
-A panel with an identity key refuses to enroll an Anchor without the `panel.identity` capability, and its enrollment
-commands carry `--panel-key`, which older builds don't accept. Update Anchor on a node before running its enrollment
-command. An enrolled node keeps working after the update, and pins the panel's key by itself if a system CA vouches
-for the panel's certificate.
+## v0.1.0-alpha.4
+
+Convoy v6.0.0-alpha.5 and later refuse to enroll a node running an older Anchor, and their enrollment commands carry
+`--panel-key`, which older builds don't accept. Update Anchor on a node before running its enrollment command. An
+enrolled node keeps working after the update, and pins the panel's key by itself when a system CA vouches for the
+panel's certificate.
 
 ### Added
 
@@ -55,14 +57,10 @@ for the panel's certificate.
   pinned key if there is one, and otherwise keeps the old address and reports the revision as refused there. A
   mistyped address used to cut the node off from the panel.
 - **Enrolled nodes pin the panel's key by themselves.** An Anchor with no panel key pins the one in a signed heartbeat
-  reply, but only over a connection a system CA or the `--panel-tls-sha256` certificate verified, never with
-  `tls_verify = false` or over plain HTTP.
+  reply, but only over a connection a system CA verified, never with `tls_verify = false` or over plain HTTP.
 - **The heartbeat says how it reached the panel.** Each heartbeat reports the pinned key's id as `panel_key`, and
   `panel_tls`: `ca`, `pinned`, `off` or `plain`, with the SHA-256 of the panel's certificate. Heartbeats, the
   enrollment report and `/api/v1/info` list the `panel.identity` capability.
-- **`anchor enroll --panel-tls-sha256` is deprecated.** `--panel-key` replaces it. The flag is hidden, prints a warning
-  and will be removed in the next release. A node enrolled with it keeps the certificate in `panel_tls_sha256`, and
-  Anchor accepts it as one the panel vouches for until the node is enrolled again.
 - **Stopping Anchor cancels jobs and gives the tools time to clean up.** On a stop or a restart Anchor takes no new
   jobs, sends `vzdump` and `qmrestore` SIGTERM so they unlock the guest and remove what they allocated, and waits up
   to 2 minutes for each before it kills it. Cancelling a job from the panel does the same. Both used to send the
