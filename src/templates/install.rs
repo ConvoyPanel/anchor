@@ -430,12 +430,16 @@ fn download_error(spec: &InstallSpec, error: reqwest::Error) -> Error {
     ))
 }
 
-/// `url` without its query and fragment, which is where a token goes.
+/// `url` without its query and fragment, which is where a token goes, and
+/// without a user name and password, which are credentials too.
 fn redacted(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(mut url) => {
             url.set_query(None);
             url.set_fragment(None);
+            // Only fails for a URL that cannot have credentials at all.
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
             url.to_string()
         }
         Err(_) => "the download URL".to_owned(),
@@ -813,6 +817,47 @@ mod tests {
             redacted("https://a.example.com/x?token=t#f"),
             "https://a.example.com/x"
         );
+        assert_eq!(
+            redacted("https://mirror:hunter2@a.example.com/x"),
+            "https://a.example.com/x"
+        );
+    }
+
+    /// The other way a download fails: the server answers, but not with the
+    /// file. This message is a migration's failure reason in the panel.
+    #[tokio::test]
+    async fn a_refused_download_does_not_repeat_the_token() {
+        let router = axum::Router::new().route(
+            "/artifacts/x",
+            axum::routing::get(|| async { StatusCode::FORBIDDEN }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new(std::sync::Arc::new(
+            crate::panel::settings::testing::config(crate::config::Mode::Agent),
+        ));
+        let mut spec = spec();
+        spec.url = format!("http://{address}/artifacts/x?token=secret-token");
+
+        let error = attempt_download(
+            &client(&spec).unwrap(),
+            &jobs,
+            "job",
+            &spec,
+            &Cancel::never(),
+            &dir.path().join("archive.vma.zst"),
+            &mut Partial::new(),
+        )
+        .await
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(!message.contains("secret-token"), "{message}");
+        assert!(message.contains("403"), "{message}");
+        assert!(message.contains("/artifacts/x"), "{message}");
     }
 
     #[tokio::test]

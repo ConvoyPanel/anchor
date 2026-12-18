@@ -102,7 +102,9 @@ for the panel's certificate.
 - **A console that stops reading no longer hangs its session.** A guest that stopped reading its serial port blocked
   the session, so the browser's input, keepalives and close went unanswered.
 - **Download errors no longer include the URL's token.** Errors from a failed download, in the log and in the job's
-  status, show the URL without its query string.
+  status, show the URL without its query string or a user name and password. The panel shows that status as a
+  migration's failure reason. Anchor's request log, written at debug level, records each request's path without its
+  query string, so an artifact download's token doesn't reach the journal either.
 - **Finished jobs are forgotten after 24 hours.** Anchor kept every job it had run in memory until it restarted.
 - **`pve.proxy` is only reported with a usable token.** A Proxmox token that cannot be sent in a header no longer makes
   the panel think it can manage the node.

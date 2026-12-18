@@ -245,9 +245,22 @@ pub fn build(config: Arc<Config>) -> (Router, Jobs) {
             axum::http::HeaderName::from_static("x-request-id"),
             MakeRequestUuid,
         ))
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http().make_span_with(request_span));
 
     (router, jobs)
+}
+
+/// The span a request is traced in: its method and path, never its query
+/// string. An artifact download carries its token there, and the token reads
+/// a guest's whole disk for hours, so it must not reach the journal even with
+/// debug logging on.
+fn request_span(request: &axum::http::Request<Body>) -> tracing::Span {
+    tracing::debug_span!(
+        "request",
+        method = %request.method(),
+        path = %request.uri().path(),
+        version = ?request.version(),
+    )
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -1580,6 +1593,59 @@ esac
 
             assert!(capabilities.contains(&json!(CONFIG_REMOTE_CAPABILITY)));
         }
+    }
+
+    /// Logs written while `run` runs, at every level.
+    async fn logs_of<F: std::future::Future>(run: F) -> String {
+        use std::{
+            io,
+            sync::{Arc, Mutex},
+        };
+
+        #[derive(Clone)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Captured(Arc::default());
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        run.await;
+
+        String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// A destination fetches an artifact with its token in the query string.
+    #[tokio::test]
+    async fn the_request_log_leaves_out_the_query_string() {
+        let logs = logs_of(async {
+            router(config(Mode::Agent))
+                .oneshot(
+                    Request::get("/artifacts/abc?token=secret-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert!(logs.contains("path=/artifacts/abc"), "{logs}");
+        assert!(!logs.contains("secret-token"), "{logs}");
     }
 
     #[tokio::test]
