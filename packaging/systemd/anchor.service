@@ -81,11 +81,17 @@ SystemCallArchitectures=native
 #   CAP_SETUID, CAP_SETGID  PVE tooling drops privileges as it works
 #   CAP_NET_ADMIN           QEMU creates the guest's tap interface; without it
 #                           /dev/net/tun opens and then refuses to configure
+#   CAP_SYS_ADMIN           device-mapper's ioctls, which LVM and LVM-thin, the
+#                           default `local-lvm` storage, use to activate and
+#                           create volumes (ZFS's need it as well). Without it
+#                           every export from LVM and every restore onto it
+#                           fails with "Incompatible libdevmapper ... and
+#                           kernel driver (unknown version)"
 #
 # Narrow rather than empty, but not mistaken for a strong boundary: this service
 # runs as root:root with write access to /etc/pve.
-AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN
+AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_ADMIN
 
 # Relaxed: a private /dev holds pseudo devices only, and backing a guest up
 # means starting QEMU. /dev/kvm is needed first -- the failure reads "KVM
@@ -118,6 +124,11 @@ ProtectKernelTunables=no
 #   -/var/log/vzdump      vzdump's own per-guest log, separate from the above
 #                         and fatal on its own
 #   /run/lock             the guest locks vzdump and qmrestore take
+#   /etc/lvm              LVM archives a volume group's metadata to
+#                         /etc/lvm/archive and /etc/lvm/backup before it
+#                         changes it, and refuses the change ("Cannot archive
+#                         volume group metadata") when it can't
+#   -/run/lvm             LVM's lock files and its metadata daemon's socket
 #   /etc/anchor           Anchor's own configuration. The panel sends settings
 #                         with each heartbeat and the agent rewrites
 #                         anchor.toml to keep them, beside anchor.toml.previous
@@ -137,11 +148,13 @@ ProtectKernelTunables=no
 # before this unit starts. The `-` is for a node where they are missing anyway:
 # Anchor starts, and only a vzdump or QEMU it runs fails to write there.
 #
-# A directory storage at a path of its own (`/srv/vz`, say) is not covered, and
-# a snippet written to it fails as a read-only filesystem. Add that path with a
-# drop-in rather than loosening ProtectSystem.
+# A directory storage at a path of its own (`/srv/vz`, say) is not covered here.
+# `anchor enroll` reads /etc/pve/storage.cfg and names each such path in the
+# drop-in anchor.service.d/50-storage-paths.conf. Run it again after adding a
+# directory storage, or add the path to that drop-in, rather than loosening
+# ProtectSystem.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/vz -/mnt/pve -/var/run/qemu-server /etc/pve /var/log/pve -/var/log/vzdump /run/lock /etc/anchor
+ReadWritePaths=/var/lib/vz -/mnt/pve -/var/run/qemu-server /etc/pve /var/log/pve -/var/log/vzdump /run/lock /etc/anchor /etc/lvm -/run/lvm
 
 # Relaxed: AF_NETLINK is how a network interface is configured. Without it the
 # bridge script fails with a message naming neither the socket nor this line.

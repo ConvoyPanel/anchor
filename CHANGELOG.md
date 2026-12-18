@@ -9,6 +9,13 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ### Added
 
+- **Panels on an IP address.** `anchor enroll --panel-tls-sha256 <fingerprint>` trusts the panel certificate with that
+  SHA-256, for enrollment and every heartbeat after it, as well as certificates a system CA vouches for. A panel
+  installed on an IP address serves a self-signed certificate, and enrollment against it failed with
+  `CaUsedAsEndEntity`, so such a panel could manage no node. The panel's enrollment command includes the fingerprint.
+- **Directory storages anywhere.** `anchor enroll` writes a drop-in that makes each directory storage in
+  `/etc/pve/storage.cfg` outside `/var/lib/vz` and `/mnt/pve` writable to Anchor. Exports from and restores onto such
+  a storage failed as a read-only filesystem.
 - **Resumed template downloads.** An install or migration whose download drops part way asks for the rest with
   `Range` on the next attempt instead of starting again from the first byte. Each attempt gives up after 2 minutes
   without data, instead of waiting forever on a stalled connection.
@@ -47,6 +54,9 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ### Fixed
 
+- **Migrations to and from LVM.** The unit now has `CAP_SYS_ADMIN` and write access to `/etc/lvm` and `/run/lvm`.
+  Without them `vzdump` couldn't activate an LVM or LVM-thin volume and `qmrestore` couldn't create one, so no guest
+  with a disk on `local-lvm`, Proxmox's default storage, could be migrated. ZFS volumes need the same capability.
 - **Startup cleans up only what Anchor created.** At startup Anchor removes leftover job directories and exports from
   `template_temp_dir` and `export_dir`. It used to delete everything in both, including files an admin kept there.
   Now only entries named with a job id go, and links are never followed.

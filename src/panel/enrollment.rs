@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::{Config, Mode, Tls, default_pve_local_dir},
+    config::{Config, Mode, Tls, default_pve_dir, default_pve_local_dir},
     error::{Error, Result},
     panel::{
         answer::Answering,
         report::{self, Report},
         service::{Service, State, Systemd},
-        settings,
+        settings, storage_paths,
     },
     pve::token::{self as pve_token, ApiToken, Pveum, SystemPveum},
     tls,
@@ -106,9 +106,20 @@ pub struct Host<'a, P, S> {
     pub pve_local_dir: PathBuf,
     /// This node's Proxmox name, which goes in the API token's name.
     pub node: Option<String>,
+    /// The panel certificate's SHA-256 the admin gave, for a panel whose
+    /// certificate no public CA issued.
+    pub panel_tls_sha256: Option<String>,
+    /// Where `anchor.service`'s drop-ins go, or none to write none (tests).
+    pub unit_dropin_dir: Option<PathBuf>,
 }
 
-pub async fn enroll(panel_url: Url, token: String, mode: Mode, path: PathBuf) -> Result<()> {
+pub async fn enroll(
+    panel_url: Url,
+    token: String,
+    mode: Mode,
+    path: PathBuf,
+    panel_tls_sha256: Option<String>,
+) -> Result<()> {
     let pve_local_dir = PathBuf::from(default_pve_local_dir());
     let host = Host {
         pveum: &SystemPveum::default(),
@@ -116,6 +127,8 @@ pub async fn enroll(panel_url: Url, token: String, mode: Mode, path: PathBuf) ->
         answer_on: AGENT_ADDRESS,
         node: report::node_name(&pve_local_dir).await,
         pve_local_dir,
+        panel_tls_sha256,
+        unit_dropin_dir: Some(PathBuf::from("/etc/systemd/system/anchor.service.d")),
     };
     let enrolled = enroll_with(&host, panel_url, token, mode, path).await?;
 
@@ -138,6 +151,18 @@ async fn enroll_with(
     let endpoint = panel_url
         .join("api/anchor/enroll")
         .map_err(|error| Error::Configuration(error.to_string()))?;
+
+    // Written as Anchor compares it: lowercase hex, no colons. Checked before
+    // anything is created, so a mistyped fingerprint leaves nothing behind.
+    let pin = match &host.panel_tls_sha256 {
+        Some(value) => Some(hex::encode(tls::parse_sha256(value).ok_or_else(|| {
+            Error::Configuration(
+                "--panel-tls-sha256 must be the SHA-256 fingerprint the panel shows: 64 hex digits"
+                    .into(),
+            )
+        })?)),
+        None => None,
+    };
 
     // What this host was enrolled with before, if anything. Its `[agent]`
     // section is the admin's and is kept, and its token is the one this
@@ -178,7 +203,7 @@ async fn enroll_with(
 
     // The token never leaves this host, so until it is in the configuration
     // nobody else holds it, and every failure on the way there removes it.
-    let registered = register(endpoint, token, mode).await;
+    let registered = register(endpoint, token, mode, pin.as_deref()).await;
     if let Some(answering) = answering {
         answering.close().await;
     }
@@ -192,6 +217,9 @@ async fn enroll_with(
                 .map(|existing| existing.agent.clone())
                 .unwrap_or_default();
             response.config.agent.proxmox_token = minted.as_ref().map(ApiToken::credential);
+            // Every later request to the panel, the heartbeat above all, has
+            // to trust the certificate this one did.
+            response.config.panel_tls_sha256 = pin.clone();
             save(&response.config, &path).await.map(|()| response)
         }
         Err(error) => Err(error),
@@ -248,6 +276,19 @@ async fn enroll_with(
         {
             eprintln!("warning: {failure}");
         }
+    }
+
+    // Before the restart, so the unit starts with the storages it needs.
+    if mode == Mode::Agent
+        && state.is_some()
+        && let Some(dir) = &host.unit_dropin_dir
+        && let Err(error) = storage_paths::sync(dir, Path::new(&default_pve_dir())).await
+    {
+        eprintln!(
+            "warning: could not write {}: {error}. Exports from and restores onto a \
+             directory storage outside /var/lib/vz will fail until it exists",
+            dir.join(storage_paths::DROPIN).display()
+        );
     }
 
     // A running service still holds the old secret, and a stopped one has
@@ -335,8 +376,13 @@ impl Enrolled {
 }
 
 /// Ask the panel to enroll this host, and hand back its answer.
-async fn register(endpoint: Url, token: String, mode: Mode) -> Result<EnrollmentResponse> {
-    let response = reqwest::Client::builder()
+async fn register(
+    endpoint: Url,
+    token: String,
+    mode: Mode,
+    pin: Option<&str>,
+) -> Result<EnrollmentResponse> {
+    let response = tls::panel_client(pin)?
         .timeout(ENROLL_TIMEOUT)
         .build()?
         .post(endpoint)
@@ -432,6 +478,8 @@ mod tests {
             answer_on: "127.0.0.1:0".parse().unwrap(),
             pve_local_dir: PathBuf::from("/nonexistent/pve/local"),
             node: Some("pve1".into()),
+            panel_tls_sha256: None,
+            unit_dropin_dir: None,
         }
     }
 
@@ -483,6 +531,51 @@ mod tests {
 
     fn minted_name(pveum: &FakePveum<impl Fn(&[&str]) -> Result<String>>) -> String {
         pveum.calls()[0].split(' ').nth(4).unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn keeps_the_panel_certificate_pin_for_later_requests() {
+        let (url, _) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        // As `openssl x509 -fingerprint -sha256` writes it.
+        host.panel_tls_sha256 = Some("AB:".repeat(31) + "AB");
+
+        enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            Config::load(&path).await.unwrap().panel_tls_sha256,
+            Some("ab".repeat(32))
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_mistyped_pin_before_it_makes_a_token() {
+        let (url, seen) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.panel_tls_sha256 = Some("abcd".into());
+
+        let error = enroll_with(
+            &host,
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("--panel-tls-sha256"));
+        assert!(pveum.calls().is_empty());
+        assert!(seen.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -886,6 +979,8 @@ mod tests {
                 answer_on: probe,
                 pve_local_dir: pve.path().to_path_buf(),
                 node: Some("pve1".into()),
+                panel_tls_sha256: None,
+                unit_dropin_dir: None,
             },
             url,
             "key".into(),
@@ -928,6 +1023,8 @@ mod tests {
                 answer_on: probe,
                 pve_local_dir: pve.path().to_path_buf(),
                 node: Some("pve1".into()),
+                panel_tls_sha256: None,
+                unit_dropin_dir: None,
             },
             url,
             "key".into(),

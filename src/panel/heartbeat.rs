@@ -128,7 +128,7 @@ struct HeartbeatClaims<'a> {
 /// with. Returns only when those settings need a restart, which the caller
 /// carries out by exiting.
 pub async fn run(mut settings: Settings, jobs: Jobs) {
-    let client = client();
+    let client = client(settings.config().panel_tls_sha256.as_deref());
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut state = Beat::default();
@@ -142,8 +142,11 @@ pub async fn run(mut settings: Settings, jobs: Jobs) {
     }
 }
 
-fn client() -> Client {
-    Client::builder()
+/// Trusts the panel certificate enrollment pinned, if any, besides the system
+/// CAs. The pin was checked when the configuration loaded.
+fn client(pin: Option<&str>) -> Client {
+    crate::tls::panel_client(pin)
+        .expect("the configuration's panel_tls_sha256 was validated when it loaded")
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .build()

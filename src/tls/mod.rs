@@ -246,6 +246,142 @@ impl ServerCertVerifier for LocalProxmoxVerifier {
     }
 }
 
+/// The 32 bytes of a SHA-256 fingerprint written as 64 hex digits, with or
+/// without the colons `openssl x509 -fingerprint` puts between bytes.
+pub fn parse_sha256(value: &str) -> Option<[u8; 32]> {
+    let digits: String = value.chars().filter(|c| *c != ':').collect();
+    let bytes = hex::decode(digits.trim()).ok()?;
+
+    bytes.try_into().ok()
+}
+
+/// A client config for talking to the panel: any certificate a system CA
+/// vouches for, as before, and also the one certificate `pin` names.
+///
+/// A panel reached by IP address, or on a private network, has a certificate
+/// no public CA issued. The admin copies its fingerprint into `anchor enroll`
+/// from the panel, so it is checked against something that did not come over
+/// the connection being checked.
+pub fn panel_client_config(pin: [u8; 32]) -> Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for certificate in native.certs {
+        // A system store with one unparseable entry is still a store.
+        let _ = roots.add(certificate);
+    }
+
+    // With no system CAs at all, only the pin can verify the panel.
+    let webpki = if roots.is_empty() {
+        None
+    } else {
+        Some(
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+                .build()
+                .map_err(|error| Error::Tls(error.to_string()))?,
+        )
+    };
+
+    Ok(ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| Error::Tls(error.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PanelVerifier {
+            pin,
+            webpki,
+            provider: provider(),
+        }))
+        .with_no_client_auth())
+}
+
+#[derive(Debug)]
+struct PanelVerifier {
+    pin: [u8; 32],
+    webpki: Option<Arc<WebPkiServerVerifier>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PanelVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        use sha2::{Digest, Sha256};
+
+        // The exact certificate the admin vouched for: no name, CA or date
+        // check applies to it, as none does to an SSH host key.
+        if Sha256::digest(end_entity.as_ref()).as_slice() == self.pin {
+            return Ok(ServerCertVerified::assertion());
+        }
+
+        match &self.webpki {
+            Some(webpki) => webpki.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            ),
+            None => Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            )),
+        }
+    }
+
+    // As for the local Proxmox pin, these prove the peer holds the pinned
+    // certificate's key, not just a copy of the certificate.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A reqwest client builder for requests to the panel, trusting `pin` too
+/// when there is one.
+pub fn panel_client(pin: Option<&str>) -> Result<reqwest::ClientBuilder> {
+    let builder = reqwest::Client::builder();
+    let Some(pin) = pin else {
+        return Ok(builder);
+    };
+    let pin = parse_sha256(pin).ok_or_else(|| {
+        Error::Configuration("panel_tls_sha256 must be a SHA-256 fingerprint: 64 hex digits".into())
+    })?;
+
+    Ok(builder.use_preconfigured_tls(panel_client_config(pin)?))
+}
+
 /// Certificates for the tests: a cluster CA, a node certificate it signed, and
 /// helpers to lay them out the way Proxmox does.
 #[cfg(test)]

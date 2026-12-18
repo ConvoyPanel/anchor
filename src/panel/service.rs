@@ -111,6 +111,8 @@ impl Service for Systemd {
     }
 
     async fn enable_and_restart(&self) -> Result<(), String> {
+        // Enrollment may have just written a drop-in for the unit.
+        Self::systemctl(&["daemon-reload"]).await?;
         Self::systemctl(&["enable", "--quiet", UNIT]).await?;
         Self::systemctl(&["restart", UNIT]).await?;
 

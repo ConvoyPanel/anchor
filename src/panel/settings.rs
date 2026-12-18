@@ -479,6 +479,7 @@ pub(crate) mod testing {
             public_url: None,
             tls: Tls::Off,
             revision: Some("r1".into()),
+            panel_tls_sha256: None,
             agent: AgentConfig::default(),
         }
     }

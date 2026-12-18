@@ -29,6 +29,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # build rustls on ring, and rustls 0.23 refuses to pick a provider when both are
 # compiled in.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The system's CAs, for the panel verifier that also accepts a pinned
+# certificate. Already in the tree through reqwest's native roots.
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

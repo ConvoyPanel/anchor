@@ -546,6 +546,7 @@ mod tests {
                 public_url: None,
                 tls: Default::default(),
                 revision: None,
+                panel_tls_sha256: None,
                 agent: AgentConfig {
                     vzdump_path: vzdump.display().to_string(),
                     qemu_config_dir: guest_dir.display().to_string(),

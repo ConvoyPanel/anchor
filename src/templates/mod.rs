@@ -606,6 +606,7 @@ mod tests {
             public_url: None,
             tls: Default::default(),
             revision: None,
+            panel_tls_sha256: None,
             agent: AgentConfig::default(),
         })
     }

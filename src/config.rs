@@ -81,6 +81,12 @@ pub struct Config {
     pub installation_id: String,
     pub secret: String,
     pub panel_url: Url,
+    /// SHA-256 of the certificate the panel serves, as 64 hex digits, for a
+    /// panel whose certificate no public CA issued, such as one reached by IP
+    /// address. Anchor then accepts that certificate as well as any a system
+    /// CA vouches for. Set by `anchor enroll --panel-tls-sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_tls_sha256: Option<String>,
     #[serde(default)]
     pub public_url: Option<Url>,
     #[serde(default)]
@@ -286,6 +292,14 @@ impl Config {
                 "secret must contain at least 32 characters".into(),
             ));
         }
+        if let Some(pin) = &self.panel_tls_sha256
+            && crate::tls::parse_sha256(pin).is_none()
+        {
+            return Err(Error::Configuration(
+                "panel_tls_sha256 must be a SHA-256 fingerprint: 64 hex digits".into(),
+            ));
+        }
+
         // The heartbeat joins its endpoint onto this, which only works for a
         // URL that can have a path.
         if !matches!(self.panel_url.scheme(), "http" | "https") {
@@ -460,7 +474,7 @@ fn default_vzdump_path() -> String {
     "/usr/bin/vzdump".to_owned()
 }
 
-fn default_pve_dir() -> String {
+pub(crate) fn default_pve_dir() -> String {
     "/etc/pve".to_owned()
 }
 

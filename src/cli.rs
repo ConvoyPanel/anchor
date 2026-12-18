@@ -46,6 +46,11 @@ enum Command {
         mode: Mode,
         #[arg(short, long, default_value = "/etc/anchor/anchor.toml")]
         config: PathBuf,
+        /// The SHA-256 fingerprint of the panel's certificate, for a panel no
+        /// public CA issued a certificate for, such as one reached by IP
+        /// address. The panel's enrollment command includes it when needed.
+        #[arg(long)]
+        panel_tls_sha256: Option<String>,
     },
     /// Validate a configuration file without starting Anchor.
     Validate {
@@ -71,7 +76,8 @@ pub async fn run() -> Result<()> {
             token,
             mode,
             config,
-        } => enrollment::enroll(panel_url, token, mode, config).await,
+            panel_tls_sha256,
+        } => enrollment::enroll(panel_url, token, mode, config, panel_tls_sha256).await,
         Command::Validate { config } => {
             Config::load(&config).await?;
             info!(path = %config.display(), "configuration is valid");

@@ -48,6 +48,10 @@ If no address answered, it lists each address with the reason it failed, and wha
 
 The panel turns away a version of Anchor that can't answer the check, with a message to update Anchor.
 
+A panel reached by IP address, or by a name no public CA issues for, serves a certificate Anchor can't verify. Its enrollment command then adds `--panel-tls-sha256` with the SHA-256 fingerprint of that certificate. Anchor accepts that one certificate, as well as any a system CA vouches for, for enrollment and every heartbeat after it, and keeps the fingerprint in `anchor.toml` as `panel_tls_sha256`. The fingerprint comes from the panel's page, not from the connection, so a machine between the node and the panel can't substitute its own certificate. Compare it with the panel's if you type it by hand: `openssl s_client -connect <panel>:443 </dev/null | openssl x509 -noout -fingerprint -sha256` on a machine you trust.
+
+`anchor enroll` also reads `/etc/pve/storage.cfg` and writes `/etc/systemd/system/anchor.service.d/50-storage-paths.conf`, naming every directory storage outside `/var/lib/vz` and `/mnt/pve`. The unit makes the rest of the filesystem read-only, and `vzdump` and `qmrestore`, which Anchor runs for migrations and template installs, write to these storages. Run `anchor enroll` again after adding a directory storage, or add its path to that file and run `systemctl daemon-reload && systemctl restart anchor`.
+
 The package installs `/usr/lib/tmpfiles.d/anchor.conf`, which creates `/var/log/vzdump` and `/run/qemu-server` at install and at each boot. Proxmox creates both only when it first needs them, and the unit makes them writable to the tools Anchor runs.
 
 Enrollment creates `/etc/anchor/anchor.toml` with mode `0600`. Package upgrades preserve that file.
