@@ -7,6 +7,11 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+## v0.1.0-alpha.3
+
+Convoy v6.0.0-alpha.4 and later refuse to enroll a node running an older Anchor, so update Anchor on a node before
+running its enrollment command. An enrolled node keeps working after the update and doesn't need to be enrolled again.
+
 ### Added
 
 - **Address check at enrollment.** `anchor enroll` answers the panel's check on port 2115 while the panel handles the
