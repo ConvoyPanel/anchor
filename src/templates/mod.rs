@@ -6,12 +6,13 @@ mod vmid;
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Semaphore, watch};
 
 pub use artifacts::{Artifact, Artifacts};
 
@@ -132,8 +133,64 @@ impl Job {
 /// A job's live record plus the handle used to interrupt it.
 struct Entry {
     job: Job,
-    cancel: Arc<Notify>,
+    cancel: Cancel,
 }
+
+/// A request to stop one job, which stays made once it is made.
+///
+/// A flag rather than a notification: a job checks it between phases and
+/// while it waits for its turn, so a cancel that arrives while nothing is
+/// listening is not lost. Every future from [`Cancel::cancelled`] sees one
+/// made before it existed.
+#[derive(Clone, Debug)]
+pub struct Cancel(Arc<watch::Sender<bool>>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self(Arc::new(watch::channel(false).0))
+    }
+
+    /// One nobody will ever pull, for a call that is not a job.
+    pub fn never() -> Self {
+        Self::new()
+    }
+
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once the job has been cancelled, at once if it already was.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        // The sender lives as long as `self`, so this only returns once the
+        // flag is set.
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+
+    /// `Err(TemplateCancelled)` once the job has been cancelled, for the
+    /// checks between phases.
+    pub fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(Error::TemplateCancelled);
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How long a finished job stays in the registry. The panel polls a job until
+/// it is finished and then stops asking, so this only has to outlast that.
+const JOB_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// In-memory registry of template installs.
 ///
@@ -146,6 +203,8 @@ struct Entry {
 #[derive(Clone)]
 pub struct Jobs {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
+    /// Set once Anchor is shutting down. No new job starts after it.
+    closing: Arc<std::sync::atomic::AtomicBool>,
     /// Bounds how many multi-GB downloads, `qmrestore`s and `vzdump`s run at
     /// once; queued jobs sit in `Pending` until a permit frees up.
     permits: Arc<Semaphore>,
@@ -157,6 +216,7 @@ impl Jobs {
     pub fn new(config: Arc<Config>) -> Self {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             permits: Arc::new(Semaphore::new(config.agent.template_concurrency)),
             artifacts: Artifacts::new(
                 config.agent.export_dir.clone(),
@@ -174,14 +234,15 @@ impl Jobs {
 
     /// Clear scratch space left by a previous run.
     ///
-    /// Nothing survives a restart, so anything still in the temp directory is
-    /// an orphaned partial download holding onto gigabytes of the dump volume.
+    /// Nothing survives a restart, so a job directory still in the temp
+    /// directory is an orphaned partial download holding onto gigabytes of the
+    /// dump volume. Only the job directories go: anything else in there is not
+    /// Anchor's, whatever an admin pointed `template_temp_dir` at.
     pub async fn sweep_temp_dir(&self) {
-        let dir = &self.config.agent.template_temp_dir;
-        match tokio::fs::remove_dir_all(dir).await {
-            Ok(()) => tracing::info!(dir, "cleared template scratch space from a previous run"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(dir, %error, "could not clear template scratch space"),
+        let dir = Path::new(&self.config.agent.template_temp_dir);
+        let removed = remove_leftovers(dir).await;
+        if removed > 0 {
+            tracing::info!(dir = %dir.display(), removed, "cleared template scratch space from a previous run");
         }
     }
 
@@ -190,16 +251,16 @@ impl Jobs {
         if !self.config.agent.templates_enabled {
             return Err(Error::TemplatesDisabled);
         }
+        self.ensure_open()?;
 
         let (job, cancel) = self.register(Job::for_install(new_id(), &spec));
         let id = job.id.clone();
         let jobs = self.clone();
         tokio::spawn(async move {
-            let permit = jobs
-                .permits
-                .acquire()
-                .await
-                .expect("semaphore is not closed");
+            let Some(permit) = jobs.wait_for_turn(&cancel).await else {
+                jobs.finish(&id, Err(Error::TemplateCancelled));
+                return;
+            };
             let outcome = install::run(&jobs, &id, &spec, &cancel).await;
             drop(permit);
             jobs.finish(&id, outcome);
@@ -220,16 +281,16 @@ impl Jobs {
         if !self.config.agent.exports_enabled {
             return Err(Error::ExportsDisabled);
         }
+        self.ensure_open()?;
 
         let (job, cancel) = self.register(Job::for_export(new_id(), &spec, &self.config));
         let id = job.id.clone();
         let jobs = self.clone();
         tokio::spawn(async move {
-            let permit = jobs
-                .permits
-                .acquire()
-                .await
-                .expect("semaphore is not closed");
+            let Some(permit) = jobs.wait_for_turn(&cancel).await else {
+                jobs.finish(&id, Err(Error::TemplateCancelled));
+                return;
+            };
             let outcome = export::run(&jobs, &id, &spec, &cancel).await;
             drop(permit);
             jobs.finish(&id, outcome);
@@ -238,16 +299,47 @@ impl Jobs {
         Ok(job)
     }
 
+    /// Wait for a concurrency permit, or `None` if the job is cancelled while
+    /// it waits: a queued job can sit here for hours behind a large one.
+    async fn wait_for_turn(&self, cancel: &Cancel) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            permit = Arc::clone(&self.permits).acquire_owned() => {
+                Some(permit.expect("semaphore is not closed"))
+            }
+        }
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::ShuttingDown);
+        }
+
+        Ok(())
+    }
+
     /// Record a job as `Pending` without starting it. Split out of `start` so
     /// the state machine can be exercised without a worker racing the test.
-    fn register(&self, job: Job) -> (Job, Arc<Notify>) {
-        let cancel = Arc::new(Notify::new());
+    ///
+    /// Also forgets jobs that finished more than a day ago, so the registry
+    /// does not grow for as long as the agent runs.
+    fn register(&self, job: Job) -> (Job, Cancel) {
+        let cancel = Cancel::new();
+        let forget_before = now().saturating_sub(JOB_RETENTION.as_secs());
 
-        self.entries.lock().expect("jobs lock").insert(
+        let mut entries = self.entries.lock().expect("jobs lock");
+        entries.retain(|_, entry| {
+            entry
+                .job
+                .finished_at
+                .is_none_or(|finished| finished >= forget_before)
+        });
+        entries.insert(
             job.id.clone(),
             Entry {
                 job: job.clone(),
-                cancel: Arc::clone(&cancel),
+                cancel: cancel.clone(),
             },
         );
 
@@ -269,10 +361,71 @@ impl Jobs {
         let entries = self.entries.lock().expect("jobs lock");
         let entry = entries.get(id).ok_or(Error::UnknownJob)?;
         if !entry.job.status.is_terminal() {
-            entry.cancel.notify_waiters();
+            entry.cancel.cancel();
         }
 
         Ok(entry.job.clone())
+    }
+
+    /// Refuse new jobs from now on. Called as soon as Anchor starts shutting
+    /// down, so nothing starts that the shutdown would have to cancel.
+    pub fn refuse_new(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Cancel every job still running and wait for them to finish, for up to
+    /// `grace`.
+    ///
+    /// Cancelling is what lets `vzdump` and `qmrestore` clean up: each is sent
+    /// SIGTERM, unlocks its guest and frees what it allocated, and only then
+    /// exits. Leaving them to be killed with the process would leave a
+    /// migrating guest locked and a half-restored one behind. The unit's
+    /// `KillMode=mixed` sends the shutdown signal to Anchor alone, so each
+    /// tool is signalled once, from here.
+    pub async fn close(&self, grace: Duration) {
+        self.refuse_new();
+
+        let running: Vec<Cancel> = self
+            .entries
+            .lock()
+            .expect("jobs lock")
+            .values()
+            .filter(|entry| !entry.job.status.is_terminal())
+            .map(|entry| entry.cancel.clone())
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+
+        tracing::warn!(
+            jobs = running.len(),
+            "cancelling running jobs before Anchor stops"
+        );
+        for cancel in &running {
+            cancel.cancel();
+        }
+
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.running() > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    jobs = self.running(),
+                    "jobs were still running when Anchor stopped"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn running(&self) -> usize {
+        self.entries
+            .lock()
+            .expect("jobs lock")
+            .values()
+            .filter(|entry| !entry.job.status.is_terminal())
+            .count()
     }
 
     pub fn config(&self) -> &Config {
@@ -378,6 +531,56 @@ impl Jobs {
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Remove what an earlier run left in `dir` and return how many entries went.
+///
+/// Anchor names everything it creates in its scratch and export directories
+/// with a hyphenated UUID, a job's or an artifact's, so those are the only
+/// entries removed. An admin can point either setting at a directory that
+/// holds other things, such as a storage's `dump` directory full of backups,
+/// and a startup must never delete those. A symlink is removed, never
+/// followed.
+pub(crate) async fn remove_leftovers(dir: &Path) -> usize {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "could not read a directory to clear what an earlier run left");
+            return 0;
+        }
+    };
+
+    let mut removed = 0;
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "could not read a directory to clear what an earlier run left");
+                break;
+            }
+        };
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(artifacts::is_valid_id) {
+            continue;
+        }
+
+        let path = entry.path();
+        let outcome = match entry.file_type().await {
+            Ok(kind) if kind.is_dir() => tokio::fs::remove_dir_all(&path).await,
+            Ok(_) => tokio::fs::remove_file(&path).await,
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "could not remove what an earlier run left");
+            }
+        }
+    }
+
+    removed
 }
 
 fn now() -> u64 {
@@ -568,5 +771,76 @@ mod tests {
         let job = jobs.get(&job.id).unwrap();
         assert_eq!(job.status, JobStatus::Failed);
         assert!(job.error.unwrap().contains("boom"));
+    }
+
+    /// A cancel that arrives while the job waits for its turn is kept, and
+    /// the job never starts.
+    #[tokio::test]
+    async fn a_queued_job_can_be_cancelled() {
+        let mut config = (*config()).clone();
+        config.agent.template_concurrency = 1;
+        let jobs = Jobs::new(Arc::new(config));
+        // Hold the only permit, so the next job queues behind it.
+        let _busy = Arc::clone(&jobs.permits).acquire_owned().await.unwrap();
+
+        let job = jobs.start(spec()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Pending);
+
+        jobs.cancel(&job.id).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn closing_cancels_running_jobs_and_refuses_new_ones() {
+        let mut config = (*config()).clone();
+        config.agent.template_concurrency = 1;
+        let jobs = Jobs::new(Arc::new(config));
+        let _busy = Arc::clone(&jobs.permits).acquire_owned().await.unwrap();
+        let job = jobs.start(spec()).unwrap();
+
+        jobs.close(Duration::from_secs(5)).await;
+
+        assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Cancelled);
+        assert!(matches!(jobs.start(spec()), Err(Error::ShuttingDown)));
+    }
+
+    #[tokio::test]
+    async fn forgets_jobs_that_finished_long_ago() {
+        let jobs = Jobs::new(config());
+        let (old, _) = jobs.register(Job::for_install(new_id(), &spec()));
+        jobs.update(&old.id, |job| {
+            job.status = JobStatus::Completed;
+            job.finished_at = Some(now() - JOB_RETENTION.as_secs() - 1);
+        });
+        let (running, _) = jobs.register(Job::for_install(new_id(), &spec()));
+
+        jobs.register(Job::for_install(new_id(), &spec()));
+
+        assert!(matches!(jobs.get(&old.id), Err(Error::UnknownJob)));
+        assert!(jobs.get(&running.id).is_ok());
+    }
+
+    /// An admin can point `template_temp_dir` at a directory with other
+    /// things in it. Only job directories go.
+    #[tokio::test]
+    async fn clearing_scratch_space_leaves_what_anchor_did_not_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let job_dir = dir.path().join(new_id());
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::fs::write(job_dir.join("partial.vma.zst"), b"partial").unwrap();
+        let backup = dir
+            .path()
+            .join("vzdump-qemu-101-2026_12_01-00_00_00.vma.zst");
+        std::fs::write(&backup, b"backup").unwrap();
+        let mut config = (*config()).clone();
+        config.agent.template_temp_dir = dir.path().display().to_string();
+
+        Jobs::new(Arc::new(config)).sweep_temp_dir().await;
+
+        assert!(!job_dir.exists());
+        assert!(backup.exists());
     }
 }

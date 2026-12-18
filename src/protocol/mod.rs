@@ -1,5 +1,8 @@
-#[cfg(test)]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -342,14 +345,25 @@ pub struct PortForwardGrant {
     pub sha256: String,
 }
 
-/// Claim sets that carry the protocol version Anchor negotiates on.
+/// Claim sets that carry the protocol version Anchor negotiates on, and the id
+/// and expiry [`ReplayGuard`] keeps them by.
 pub trait Protocolled {
     fn protocol(&self) -> u16;
+    fn jti(&self) -> &str;
+    fn exp(&self) -> f64;
 }
 
 impl Protocolled for SessionClaims {
     fn protocol(&self) -> u16 {
         self.protocol
+    }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
     }
 }
 
@@ -357,11 +371,27 @@ impl Protocolled for TemplateClaims {
     fn protocol(&self) -> u16 {
         self.protocol
     }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
+    }
 }
 
 impl Protocolled for SchemaClaims {
     fn protocol(&self) -> u16 {
         self.protocol
+    }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
     }
 }
 
@@ -369,17 +399,41 @@ impl Protocolled for SnippetClaims {
     fn protocol(&self) -> u16 {
         self.protocol
     }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
+    }
 }
 
 impl Protocolled for PveClaims {
     fn protocol(&self) -> u16 {
         self.protocol
     }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
+    }
 }
 
 impl Protocolled for PortForwardClaims {
     fn protocol(&self) -> u16 {
         self.protocol
+    }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
     }
 }
 
@@ -433,12 +487,66 @@ fn decode_claims<T: DeserializeOwned + Protocolled>(token: &str, config: &Config
     Ok(claims)
 }
 
-#[cfg(test)]
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system time is after Unix epoch")
-        .as_secs()
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// How long past `exp` a token is still accepted: jsonwebtoken's default
+/// leeway, which `decode_claims` leaves as it is.
+const EXPIRY_LEEWAY: u64 = 60;
+
+/// How often the guard forgets ids whose tokens have expired.
+const PRUNE_INTERVAL: u64 = 30;
+
+/// Refuses a token that has already been used.
+///
+/// The panel mints a token for one request, with an id of its own, but a
+/// token alone does not stop the same request being sent again until it
+/// expires: a captured call through the Proxmox proxy, an install or a port
+/// forward list could be repeated for as long as two minutes. So the routes
+/// that change something take each token id once, and remember it until the
+/// token would have expired anyway.
+///
+/// In memory: after a restart a token from before it is accepted again, for
+/// what is left of its two minutes. Reads, and artifact downloads, which a
+/// destination repeats with one token to resume, are not guarded.
+#[derive(Debug, Default)]
+pub struct ReplayGuard {
+    seen: Mutex<Seen>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    /// Token id to the time it can be forgotten.
+    ids: HashMap<String, u64>,
+    pruned_at: u64,
+}
+
+impl ReplayGuard {
+    pub fn admit(&self, claims: &impl Protocolled) -> Result<()> {
+        let jti = claims.jti();
+        if jti.is_empty() {
+            return Err(Error::InvalidSession);
+        }
+
+        let now = now();
+        let forget_at = (claims.exp().max(0.0).ceil() as u64).saturating_add(EXPIRY_LEEWAY);
+        let mut seen = self.seen.lock().expect("replay guard lock");
+        if now.saturating_sub(seen.pruned_at) >= PRUNE_INTERVAL {
+            seen.ids.retain(|_, forget| *forget > now);
+            seen.pruned_at = now;
+        }
+
+        if seen.ids.get(jti).is_some_and(|forget| *forget > now) {
+            tracing::warn!(jti, "refused a token that was already used");
+            return Err(Error::TokenReused);
+        }
+        seen.ids.insert(jti.to_owned(), forget_at);
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]

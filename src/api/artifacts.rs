@@ -179,6 +179,10 @@ fn authorise(
     if named != id {
         return Err(Error::InvalidSession);
     }
+    // A download is repeated with one token to resume it. A discard is not.
+    if matches!(claims.template, TemplateAction::Discard { .. }) {
+        state.replay.admit(&claims)?;
+    }
 
     state.jobs.artifacts().get(id)
 }

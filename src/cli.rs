@@ -12,6 +12,7 @@ use crate::{
         settings::{self, Settings},
     },
     port_forwards,
+    server::{self, Gate, PlainListener},
     tls::{self, Certificates, TlsListener},
 };
 
@@ -102,8 +103,8 @@ async fn serve(path: PathBuf) -> Result<()> {
 
     let config = Arc::new(config);
     let (router, jobs) = api::build(Arc::clone(&config));
-    // Template jobs do not survive a restart, so anything still in the scratch
-    // directory is an orphaned partial download sitting on the dump volume.
+    // Template jobs do not survive a restart, so a job directory still in the
+    // scratch directory is an orphaned partial download on the dump volume.
     jobs.sweep_temp_dir().await;
     // Same reasoning for exports, which are larger still: the registry that
     // made them reachable is gone, so whatever is left is unreachable.
@@ -111,18 +112,24 @@ async fn serve(path: PathBuf) -> Result<()> {
     // Nothing else deletes an artifact whose migration failed before the panel
     // got as far as `Discard`.
     let sweeper = tokio::spawn(jobs.artifacts().clone().run_sweeper());
-    // Forwards are kernel state and do not survive a reboot. Put back in the
-    // background, so a failing `nft` never holds up the listener.
-    tokio::spawn(port_forwards::restore(Arc::clone(&config)));
+    // Forwards are kernel state and do not survive a reboot, nor a flush of
+    // the ruleset. Put back in the background, so a failing `nft` never holds
+    // up the listener, and kept there.
+    let forwards = tokio::spawn(port_forwards::keep_applied(Arc::clone(&config)));
 
     // The heartbeat only returns when the panel's settings need a restart.
     let settings = Settings::open(path, (*config).clone()).await;
     let (restart, restarting) = watch::channel(false);
-    let heartbeat = tokio::spawn(async move {
-        heartbeat::run(settings, jobs).await;
-        let _ = restart.send(true);
+    let heartbeat = tokio::spawn({
+        let jobs = jobs.clone();
+        async move {
+            heartbeat::run(settings, jobs).await;
+            let _ = restart.send(true);
+        }
     });
 
+    // Set once a stop has begun, for whatever reason.
+    let (stopping, stopped) = watch::channel(false);
     let stop = {
         let restarting = restarting.clone();
         async move {
@@ -130,30 +137,39 @@ async fn serve(path: PathBuf) -> Result<()> {
                 () = shutdown_signal() => {},
                 () = restart_requested(restarting) => {},
             }
+            let _ = stopping.send(true);
         }
     };
-    // Shutting down waits for requests in flight. A restart is not the admin
-    // asking, so it does not wait forever for one that will not finish.
+    // Jobs are cancelled the moment a stop begins, alongside the requests in
+    // flight rather than after them, so vzdump and qmrestore have the whole
+    // of their grace to unlock and clean up inside the unit's TimeoutStopSec.
+    let closing = {
+        let jobs = jobs.clone();
+        let mut stopped = stopped.clone();
+        tokio::spawn(async move {
+            if stopped.wait_for(|stopping| *stopping).await.is_ok() {
+                jobs.close(JOB_SHUTDOWN_GRACE).await;
+            }
+        })
+    };
+    // Stopping waits for requests in flight, but not forever: an artifact
+    // download can run for hours, and the destination resumes it.
     let deadline = {
-        let restarting = restarting.clone();
+        let mut stopped = stopped.clone();
         async move {
-            restart_requested(restarting).await;
-            tokio::time::sleep(RESTART_GRACE).await;
+            if stopped.wait_for(|stopping| *stopping).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(REQUEST_GRACE).await;
         }
     };
 
     let served = async {
         match listener {
-            Bound::Plain(listener) => {
-                axum::serve(listener, router.into_make_service())
-                    .with_graceful_shutdown(stop)
-                    .await
-            }
+            Bound::Plain(listener) => server::serve(listener, router, stop).await,
             Bound::Tls(listener, certificates) => {
                 let reload = tokio::spawn(certificates.keep_fresh());
-                let served = axum::serve(listener, router.into_make_service())
-                    .with_graceful_shutdown(stop)
-                    .await;
+                let served = server::serve(listener, router, stop).await;
                 reload.abort();
                 served
             }
@@ -161,10 +177,15 @@ async fn serve(path: PathBuf) -> Result<()> {
     };
     tokio::select! {
         served = served => served?,
-        () = deadline => tracing::warn!("requests were still in flight; restarting anyway"),
+        () = deadline => tracing::warn!("requests were still in flight; stopping anyway"),
     }
     heartbeat.abort();
     sweeper.abort();
+    forwards.abort();
+
+    // Jobs outlive the listener. Their cancelling is what lets vzdump and
+    // qmrestore unlock and clean up before the process goes.
+    let _ = closing.await;
 
     if *restarting.borrow() {
         // Exiting non-zero is the request: systemd's `Restart=on-failure` and
@@ -177,25 +198,34 @@ async fn serve(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// How long a restart for new settings waits for requests in flight.
-const RESTART_GRACE: Duration = Duration::from_secs(30);
+/// How long a stop waits for cancelled jobs to clean up. Past
+/// `TERMINATE_GRACE`, so a tool that ignores SIGTERM is killed before this
+/// runs out, and inside the unit's `TimeoutStopSec`.
+const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(150);
+
+/// How long a stop waits for requests in flight.
+const REQUEST_GRACE: Duration = Duration::from_secs(30);
 
 enum Bound {
-    Plain(TcpListener),
+    Plain(PlainListener),
     Tls(TlsListener, Arc<Certificates>),
 }
 
 /// Bind the listener `config` asks for. The certificate is loaded first: it
 /// has no side effects, and its error says more than a bind would.
 async fn bind(config: &Config) -> Result<Bound> {
+    let gate = Gate::new();
     match config.tls {
-        Tls::Off => Ok(Bound::Plain(TcpListener::bind(config.listen_addr).await?)),
+        Tls::Off => Ok(Bound::Plain(PlainListener::new(
+            TcpListener::bind(config.listen_addr).await?,
+            gate,
+        ))),
         Tls::Proxmox => {
             let certificates = Certificates::load(&config.agent.pve_local_dir).await?;
             let server_config = Arc::new(certificates.server_config()?);
             let listener = TcpListener::bind(config.listen_addr).await?;
             Ok(Bound::Tls(
-                TlsListener::new(listener, server_config)?,
+                TlsListener::new(listener, server_config, gate)?,
                 certificates,
             ))
         }

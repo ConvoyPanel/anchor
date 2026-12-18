@@ -7,6 +7,65 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+### Added
+
+- **Resumed template downloads.** An install or migration whose download drops part way asks for the rest with
+  `Range` on the next attempt instead of starting again from the first byte. Each attempt gives up after 2 minutes
+  without data, instead of waiting forever on a stalled connection.
+- **Port forwards come back by themselves.** Anchor checks every minute that its nftables table is still there and
+  applies the saved forwards again if it is not, for instance after a firewall reload flushed the ruleset. Until now
+  forwards were only restored at startup.
+
+### Changed
+
+- **The heartbeat no longer sends the installation secret.** Each heartbeat carries a token signed with the secret,
+  good for 2 minutes and for that heartbeat's body only. A panel from before this change refuses the token, with a 401
+  or a 500, and Anchor sends the secret to it as before, trying a token again every hour.
+- **A new panel address has to answer before Anchor moves to it.** A `panel_url` from the panel is tried for 3
+  heartbeats. Anchor only writes it to `anchor.toml` once the new address has answered a heartbeat, and otherwise
+  keeps the old address and reports the revision as refused there. A mistyped address used to cut the node off from
+  the panel.
+- **Stopping Anchor cancels jobs and gives the tools time to clean up.** On a stop or a restart Anchor takes no new
+  jobs, sends `vzdump` and `qmrestore` SIGTERM so they unlock the guest and remove what they allocated, and waits up
+  to 2 minutes for each before it kills it. Cancelling a job from the panel does the same. Both used to send the
+  tools SIGKILL. The unit now has `KillMode=mixed` and `TimeoutStopSec=180`, so systemd signals Anchor alone and
+  waits for this, instead of signalling every process Anchor started.
+- **Console sessions end after 12 hours.** The browser is told why and can reconnect. The panel checks the user's
+  access when a session opens, so a user who lost access to a server could keep a console open indefinitely.
+- **Tokens are used once.** Anchor refuses a token from the panel it has already accepted, on every route that changes
+  something: Proxmox API calls, consoles, template installs and exports, cancels, discards, snippets and port
+  forwards. Status checks and artifact downloads, which repeat with one token, are not affected.
+- **Connection limits.** Anchor serves up to 4096 connections, 256 from any one address (one /64 for IPv6), and closes
+  a connection that sends no request for 30 seconds. One client could hold every descriptor Anchor had. The unit
+  raises `LimitNOFILE` to 65536.
+- **Proxmox API tokens are named for their node.** Enrollment creates `root@pam!convoy-anchor-<node>-<8 hex digits>`.
+  Afterwards it removes the token the previous `anchor.toml` named and this node's other tokens in that format. Until
+  now it removed every `convoy-anchor-` token, and `/etc/pve/user.cfg` is shared by the whole cluster, so enrolling
+  one node removed the tokens of the others, which then could not reach Proxmox.
+- **Enrolling again keeps the `[agent]` settings.** Paths, limits and switches set by hand in `anchor.toml` survive a
+  second `anchor enroll`. They used to be reset to the defaults.
+
+### Fixed
+
+- **Startup cleans up only what Anchor created.** At startup Anchor removes leftover job directories and exports from
+  `template_temp_dir` and `export_dir`. It used to delete everything in both, including files an admin kept there.
+  Now only entries named with a job id go, and links are never followed.
+- **A failed or cancelled install leaves no guest behind.** `qmrestore` leaves a stub config when it fails or is
+  cancelled, which kept the VMID taken. Anchor now removes the guest its own restore created, as it does when making
+  the guest a template fails.
+- **Overwriting a template only replaces a template.** An install with overwrite on refuses a VMID that is not a
+  template on this node, instead of destroying the guest.
+- **An export refuses a running guest.** `vzdump --mode stop` would shut it down and start it again after the dump,
+  so it ran here while the destination restored it.
+- **Cancelling a queued job.** A job cancelled while it waited for its turn could start anyway once a slot opened.
+- **A console that stops reading no longer hangs its session.** A guest that stopped reading its serial port blocked
+  the session, so the browser's input, keepalives and close went unanswered.
+- **Download errors no longer include the URL's token.** Errors from a failed download, in the log and in the job's
+  status, show the URL without its query string.
+- **Finished jobs are forgotten after 24 hours.** Anchor kept every job it had run in memory until it restarted.
+- **`pve.proxy` is only reported with a usable token.** A Proxmox token that cannot be sent in a header no longer makes
+  the panel think it can manage the node.
+
 ## v0.1.0-alpha.3
 
 Convoy v6.0.0-alpha.4 and later refuse to enroll a node running an older Anchor, so update Anchor on a node before

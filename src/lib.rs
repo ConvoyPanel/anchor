@@ -7,6 +7,7 @@ mod panel;
 mod port_forwards;
 mod protocol;
 mod pve;
+mod server;
 mod snippets;
 mod templates;
 mod tls;

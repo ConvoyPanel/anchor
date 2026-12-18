@@ -43,6 +43,8 @@ qmrestore_path = "/usr/sbin/qmrestore"
 # Read to learn which VMIDs the cluster already uses, so a collision is caught
 # before the download rather than by `qmrestore` after it.
 pve_dir = "/etc/pve"
+# Downloads in progress. At startup Anchor removes the job directories left in
+# it and nothing else.
 template_temp_dir = "/var/lib/vz/dump/anchor-tmp"
 templates_enabled = true
 # Concurrent installs. This is a disk budget as much as a CPU one — each one
@@ -58,9 +60,8 @@ template_concurrency = 2
 # the `migration.export` capability then disappears from /api/v1/info.
 vzdump_path = "/usr/bin/vzdump"
 exports_enabled = true
-# Where an export lands when the request names no storage. Anchor owns this
-# directory outright and clears it at startup, so it never has to reason about
-# an admin's own backups.
+# Where an export lands when the request names no storage. At startup Anchor
+# removes the exports left in it, and only those: entries named with a job id.
 export_dir = "/var/lib/vz/dump/anchor-exports"
 # How long a finished artifact survives before it is swept, whether or not any
 # migration claimed it. This is the answer to a multi-gigabyte file nobody
@@ -105,5 +106,5 @@ pve_api_url = "https://127.0.0.1:8006"
 # cannot manage this node, so run the enrollment command again rather than
 # deleting it.
 # [agent.proxmox_token]
-# id = "root@pam!convoy-anchor-0a1b2c3d"
+# id = "root@pam!convoy-anchor-pve1-0a1b2c3d"
 # secret = "00000000-0000-0000-0000-000000000000"

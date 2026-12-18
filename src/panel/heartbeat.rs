@@ -1,8 +1,14 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
-use reqwest::{Client, StatusCode};
+use jsonwebtoken::{EncodingKey, Header, encode};
+use reqwest::{Client, Response, StatusCode, header::CONTENT_TYPE};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::time::MissedTickBehavior;
+use url::Url;
 
 use super::{
     report,
@@ -10,10 +16,29 @@ use super::{
 };
 use crate::{
     api::capabilities,
-    config::Mode,
+    config::{Config, Mode},
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
     templates::Jobs,
 };
+
+/// The most one heartbeat may take, reply included. Without it a panel, or a
+/// proxy in front of one, that took the request and never answered would
+/// stop the heartbeat for good: no more reports, and no more settings.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Who a heartbeat token is for. The panel accepts no other audience on its
+/// heartbeat endpoint, so the token cannot be used anywhere else.
+pub const HEARTBEAT_AUDIENCE: &str = "anchor.heartbeat";
+
+/// How long a heartbeat token is good for. One minute is the interval, so
+/// this only has to cover a slow request and a little clock skew.
+const TOKEN_LIFETIME: Duration = Duration::from_secs(120);
+
+/// How long to keep sending the secret itself to a panel that turned a token
+/// down, before trying a token again: the panel may have been upgraded since.
+const TOKEN_RETRY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Serialize)]
 struct Heartbeat<'a> {
@@ -40,32 +65,98 @@ struct ProtocolRange {
     max: u16,
 }
 
+/// What one heartbeat hands the next.
+#[derive(Debug, Default)]
+pub struct Beat {
+    /// Send the cluster CA: the panel's last reply asked for it.
+    send_ca: bool,
+    auth: Auth,
+}
+
+/// How heartbeats prove which installation sent them.
+///
+/// A token signed with the installation secret, so the secret itself never
+/// crosses the wire: whoever terminates the panel's TLS, a CDN or a proxy
+/// with an access log, would otherwise see the one credential that lets
+/// anyone sign requests to this node. A panel from before tokens answers one
+/// with 401, and is then sent the secret as before. Once a panel has taken a
+/// token it is never sent the secret again by this process.
+#[derive(Debug)]
+enum Auth {
+    Token { confirmed: bool },
+    Secret { until: Instant },
+}
+
+impl Default for Auth {
+    fn default() -> Self {
+        Self::Token { confirmed: false }
+    }
+}
+
+impl Auth {
+    fn use_token(&mut self) -> bool {
+        match self {
+            Self::Token { .. } => true,
+            Self::Secret { until } if Instant::now() >= *until => {
+                *self = Self::Token { confirmed: false };
+                true
+            }
+            Self::Secret { .. } => false,
+        }
+    }
+
+    fn confirmed(&self) -> bool {
+        matches!(self, Self::Token { confirmed: true })
+    }
+}
+
+/// The claims of a heartbeat token. `sha256` pins the body, so a captured
+/// token cannot carry a different report.
+#[derive(Debug, Serialize)]
+struct HeartbeatClaims<'a> {
+    iss: &'a str,
+    sub: &'a str,
+    aud: &'static str,
+    iat: u64,
+    nbf: u64,
+    exp: u64,
+    jti: String,
+    sha256: String,
+}
+
 /// Report to the panel every minute and apply whatever settings it answers
 /// with. Returns only when those settings need a restart, which the caller
 /// carries out by exiting.
 pub async fn run(mut settings: Settings, jobs: Jobs) {
-    let client = Client::new();
+    let client = client();
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut send_ca = false;
+    let mut state = Beat::default();
 
     loop {
         interval.tick().await;
         let busy = jobs.restart_blocker();
-        if beat(&client, &mut settings, busy, &mut send_ca).await == Outcome::Restart {
+        if beat(&client, &mut settings, busy, &mut state).await == Outcome::Restart {
             return;
         }
     }
 }
 
+fn client() -> Client {
+    Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .expect("the heartbeat client builds")
+}
+
 /// One heartbeat: report, then act on the reply. `busy` is passed through to
-/// [`Settings::offer`]. `send_ca` carries whether the panel asked for the
-/// cluster CA from one heartbeat to the next.
+/// [`Settings::offer`].
 async fn beat(
     client: &Client,
     settings: &mut Settings,
     busy: Option<String>,
-    send_ca: &mut bool,
+    state: &mut Beat,
 ) -> Outcome {
     // Read on every beat: the point is to notice when the file changes.
     let ca = match settings.config().mode {
@@ -73,17 +164,27 @@ async fn beat(
         Mode::Relay => None,
     };
 
-    let reply = match send(client, settings, ca.as_deref(), *send_ca).await {
+    let endpoint = settings.endpoint().clone();
+    let reply = match send(client, settings, &endpoint, ca.as_deref(), state).await {
         Ok(reply) => reply,
         Err(error) => {
+            if settings.trialing() {
+                return settings.trial_failed(&error.to_string()).await;
+            }
             tracing::warn!(%error, "could not report heartbeat to the panel");
             return Outcome::Unchanged;
         }
     };
-    *send_ca = reply.send_proxmox_ca;
+    state.send_ca = reply.send_proxmox_ca;
+
+    // The panel answered at the address it is moving to. What it sent with
+    // this reply is read on the next beat, once that address is in effect.
+    if settings.trialing() {
+        return settings.trial_succeeded(busy).await;
+    }
 
     match reply.config {
-        Some(offer) => settings.offer(offer, busy).await,
+        Some(offer) => settings.offer(offer, busy, &endpoint).await,
         None => Outcome::Unchanged,
     }
 }
@@ -91,22 +192,32 @@ async fn beat(
 async fn send(
     client: &Client,
     settings: &Settings,
+    endpoint: &Url,
     ca: Option<&str>,
-    send_ca: bool,
+    state: &mut Beat,
 ) -> reqwest::Result<Reply> {
-    // Read on every beat, because the last reply may have moved the panel.
     let config = settings.config();
-    let endpoint = config
-        .panel_url
+    let url = endpoint
         .join("api/anchor/heartbeat")
         .expect("validated panel URL accepts a relative endpoint");
-    let response = client
-        .post(endpoint)
-        .bearer_auth(format!("{}.{}", config.installation_id, config.secret))
-        .json(&heartbeat(settings, ca, send_ca))
-        .send()
-        .await?
-        .error_for_status()?;
+    // Serialised here, not by reqwest, because the token signs these bytes.
+    let body = serde_json::to_vec(&heartbeat(settings, ca, state.send_ca))
+        .expect("a heartbeat serialises");
+
+    let token = state.auth.use_token();
+    let mut response = post(client, &url, config, &body, token).await?;
+    if token && refuses_tokens(response.status()) && !state.auth.confirmed() {
+        tracing::info!(
+            "the panel does not accept signed heartbeats; sending the installation secret until it is upgraded"
+        );
+        state.auth = Auth::Secret {
+            until: Instant::now() + TOKEN_RETRY,
+        };
+        response = post(client, &url, config, &body, false).await?;
+    } else if token && response.status().is_success() {
+        state.auth = Auth::Token { confirmed: true };
+    }
+    let response = response.error_for_status()?;
 
     // A panel that predates delivered settings answers 204 with no body.
     if response.status() == StatusCode::NO_CONTENT {
@@ -123,6 +234,59 @@ async fn send(
         tracing::warn!(%error, "could not read the panel's heartbeat reply");
         Reply::default()
     }))
+}
+
+/// How a panel from before signed heartbeats answers one. It reads the bearer
+/// as `<uuid>.<secret>`, so the token's header lands in a uuid column: a 401
+/// on MySQL, and a 500 on PostgreSQL, which refuses it as a uuid.
+fn refuses_tokens(status: StatusCode) -> bool {
+    status == StatusCode::UNAUTHORIZED || status == StatusCode::INTERNAL_SERVER_ERROR
+}
+
+async fn post(
+    client: &Client,
+    url: &Url,
+    config: &Config,
+    body: &[u8],
+    token: bool,
+) -> reqwest::Result<Response> {
+    let bearer = if token {
+        heartbeat_token(config, body)
+    } else {
+        format!("{}.{}", config.installation_id, config.secret)
+    };
+
+    client
+        .post(url.clone())
+        .bearer_auth(bearer)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
+        .send()
+        .await
+}
+
+/// A token for one heartbeat, signed with the installation secret.
+fn heartbeat_token(config: &Config, body: &[u8]) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let claims = HeartbeatClaims {
+        iss: &config.installation_id,
+        sub: &config.installation_id,
+        aud: HEARTBEAT_AUDIENCE,
+        iat: now,
+        nbf: now,
+        exp: now + TOKEN_LIFETIME.as_secs(),
+        jti: uuid::Uuid::new_v4().simple().to_string(),
+        sha256: hex::encode(Sha256::digest(body)),
+    };
+
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(config.secret.as_bytes()),
+    )
+    .expect("HS256 signing does not fail")
 }
 
 /// The same capabilities `/api/v1/info` reports, not just the console ones.
@@ -255,7 +419,7 @@ mod tests {
         let (url, seen) = panel(StatusCode::NO_CONTENT, None).await;
         let (_dir, _path, mut settings) = agent_at(&url).await;
 
-        beat(&Client::new(), &mut settings, None, &mut false).await;
+        beat(&Client::new(), &mut settings, None, &mut Beat::default()).await;
 
         let request = seen.lock().unwrap()[0].clone();
         assert_eq!(
@@ -277,7 +441,7 @@ mod tests {
         config.revision = None;
         let (_dir, _path, mut settings) = on_disk(config).await;
 
-        beat(&Client::new(), &mut settings, None, &mut false).await;
+        beat(&Client::new(), &mut settings, None, &mut Beat::default()).await;
 
         assert_eq!(
             seen.lock().unwrap()[0]["config"],
@@ -292,7 +456,7 @@ mod tests {
         let before = tokio::fs::read(&path).await.unwrap();
 
         assert_eq!(
-            beat(&Client::new(), &mut settings, None, &mut false).await,
+            beat(&Client::new(), &mut settings, None, &mut Beat::default()).await,
             Outcome::Unchanged
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
@@ -305,7 +469,7 @@ mod tests {
         let before = tokio::fs::read(&path).await.unwrap();
 
         assert_eq!(
-            beat(&Client::new(), &mut settings, None, &mut false).await,
+            beat(&Client::new(), &mut settings, None, &mut Beat::default()).await,
             Outcome::Unchanged
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
@@ -327,7 +491,7 @@ mod tests {
         let before = tokio::fs::read(&path).await.unwrap();
 
         assert_eq!(
-            beat(&Client::new(), &mut settings, None, &mut false).await,
+            beat(&Client::new(), &mut settings, None, &mut Beat::default()).await,
             Outcome::Unchanged
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
@@ -350,19 +514,68 @@ mod tests {
         .await;
         let (_dir, path, mut settings) = agent_at(&old_url).await;
         let client = Client::new();
+        let mut state = Beat::default();
+
+        // Nothing moves until the new address has answered.
+        assert_eq!(
+            beat(&client, &mut settings, None, &mut state).await,
+            Outcome::Trying
+        );
+        assert_eq!(written(&path).await.panel_url, old_url);
 
         assert_eq!(
-            beat(&client, &mut settings, None, &mut false).await,
+            beat(&client, &mut settings, None, &mut state).await,
             Outcome::Applied
         );
         assert_eq!(written(&path).await.panel_url, new_url);
         assert_eq!(written(&path).await.revision.as_deref(), Some("r2"));
         assert!(!previous_path(&path).exists());
 
-        beat(&client, &mut settings, None, &mut false).await;
+        beat(&client, &mut settings, None, &mut state).await;
         assert_eq!(old_seen.lock().unwrap().len(), 1);
-        let request = new_seen.lock().unwrap()[0].clone();
-        assert_eq!(request["config"]["revision"], "r2");
+        let requests = new_seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["config"]["revision"], "r2");
+    }
+
+    #[tokio::test]
+    async fn stays_with_the_panel_when_its_new_address_never_answers() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nowhere = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
+        drop(closed);
+        let (old_url, old_seen) = panel(
+            StatusCode::OK,
+            Some(json!({ "config": { "revision": "r2", "panel_url": nowhere.as_str() } })),
+        )
+        .await;
+        let (_dir, path, mut settings) = agent_at(&old_url).await;
+        let client = Client::new();
+        let mut state = Beat::default();
+
+        assert_eq!(
+            beat(&client, &mut settings, None, &mut state).await,
+            Outcome::Trying
+        );
+        for _ in 1..crate::panel::settings::TRIAL_ATTEMPTS {
+            assert_eq!(
+                beat(&client, &mut settings, None, &mut state).await,
+                Outcome::Trying
+            );
+        }
+        assert_eq!(
+            beat(&client, &mut settings, None, &mut state).await,
+            Outcome::Rejected
+        );
+        assert_eq!(written(&path).await.panel_url, old_url);
+
+        // The old address hears why, and the same revision is not tried again.
+        assert_eq!(
+            beat(&client, &mut settings, None, &mut state).await,
+            Outcome::Unchanged
+        );
+        let requests = old_seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["config"]["error"]["revision"], "r2");
     }
 
     #[tokio::test]
@@ -375,7 +588,7 @@ mod tests {
         let (_dir, path, mut settings) = agent_at(&url).await;
 
         assert_eq!(
-            beat(&Client::new(), &mut settings, None, &mut false).await,
+            beat(&Client::new(), &mut settings, None, &mut Beat::default()).await,
             Outcome::Restart
         );
         assert!(previous_path(&path).exists());
@@ -400,13 +613,14 @@ mod tests {
         config.agent.pve_local_dir = pve.path().display().to_string();
         let (_dir, path, mut settings) = on_disk(config).await;
         let client = Client::new();
+        let mut state = Beat::default();
 
         assert_eq!(
-            beat(&client, &mut settings, None, &mut false).await,
+            beat(&client, &mut settings, None, &mut state).await,
             Outcome::Rejected
         );
         assert_eq!(
-            beat(&client, &mut settings, None, &mut false).await,
+            beat(&client, &mut settings, None, &mut state).await,
             Outcome::Unchanged
         );
 
@@ -439,7 +653,7 @@ mod tests {
         let (url, seen) = panel(StatusCode::NO_CONTENT, None).await;
         let (_pve, mut settings) = agent_with_ca(&url, REAL_CA).await;
 
-        beat(&Client::new(), &mut settings, None, &mut false).await;
+        beat(&Client::new(), &mut settings, None, &mut Beat::default()).await;
 
         let request = seen.lock().unwrap()[0].clone();
         assert_eq!(request["proxmox_ca_fingerprint"], REAL_CA_FINGERPRINT);
@@ -453,11 +667,11 @@ mod tests {
         let (url, seen) = panel(StatusCode::OK, Some(json!({ "send_proxmox_ca": true }))).await;
         let (_pve, mut settings) = agent_with_ca(&url, REAL_CA).await;
         let client = Client::new();
-        let mut send_ca = false;
+        let mut state = Beat::default();
 
-        beat(&client, &mut settings, None, &mut send_ca).await;
-        assert!(send_ca);
-        beat(&client, &mut settings, None, &mut send_ca).await;
+        beat(&client, &mut settings, None, &mut state).await;
+        assert!(state.send_ca);
+        beat(&client, &mut settings, None, &mut state).await;
 
         let seen = seen.lock().unwrap();
         assert!(seen[0].get("proxmox_ca").is_none());
@@ -469,11 +683,14 @@ mod tests {
     async fn an_older_panel_never_asks_for_the_cluster_ca() {
         let (url, _) = panel(StatusCode::NO_CONTENT, None).await;
         let (_pve, mut settings) = agent_with_ca(&url, REAL_CA).await;
-        let mut send_ca = true;
+        let mut state = Beat {
+            send_ca: true,
+            ..Beat::default()
+        };
 
-        beat(&Client::new(), &mut settings, None, &mut send_ca).await;
+        beat(&Client::new(), &mut settings, None, &mut state).await;
 
-        assert!(!send_ca);
+        assert!(!state.send_ca);
     }
 
     #[tokio::test]
@@ -481,7 +698,16 @@ mod tests {
         let (url, seen) = panel(StatusCode::NO_CONTENT, None).await;
         let (_pve, mut settings) = agent_with_ca(&url, "not a certificate").await;
 
-        beat(&Client::new(), &mut settings, None, &mut true).await;
+        beat(
+            &Client::new(),
+            &mut settings,
+            None,
+            &mut Beat {
+                send_ca: true,
+                ..Beat::default()
+            },
+        )
+        .await;
 
         let request = seen.lock().unwrap()[0].clone();
         assert!(request.get("proxmox_ca_fingerprint").is_none());
@@ -495,7 +721,16 @@ mod tests {
         config.panel_url = url.clone();
         let (_dir, _path, mut settings) = on_disk(config).await;
 
-        beat(&Client::new(), &mut settings, None, &mut true).await;
+        beat(
+            &Client::new(),
+            &mut settings,
+            None,
+            &mut Beat {
+                send_ca: true,
+                ..Beat::default()
+            },
+        )
+        .await;
 
         let request = seen.lock().unwrap()[0].clone();
         assert!(request.get("proxmox_ca_fingerprint").is_none());
@@ -509,9 +744,130 @@ mod tests {
         let before = tokio::fs::read(&path).await.unwrap();
 
         assert_eq!(
-            beat(&Client::new(), &mut settings, None, &mut false).await,
+            beat(&Client::new(), &mut settings, None, &mut Beat::default()).await,
             Outcome::Unchanged
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+    }
+
+    /// A panel that answers 401 unless the bearer is one it `accepts`, and
+    /// keeps every bearer it was shown.
+    async fn guarded_panel(accepts: fn(&str) -> bool) -> (Url, Arc<Mutex<Vec<String>>>) {
+        refusing_panel(accepts, StatusCode::UNAUTHORIZED).await
+    }
+
+    /// The same, answering `refusal` to a bearer it does not accept.
+    async fn refusing_panel(
+        accepts: fn(&str) -> bool,
+        refusal: StatusCode,
+    ) -> (Url, Arc<Mutex<Vec<String>>>) {
+        let bearers = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new().route(
+            "/api/anchor/heartbeat",
+            post({
+                let bearers = Arc::clone(&bearers);
+                move |headers: axum::http::HeaderMap| async move {
+                    let bearer = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let accepted = accepts(&bearer);
+                    bearers.lock().unwrap().push(bearer);
+                    if accepted {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        refusal
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        (Url::parse(&format!("http://{address}/")).unwrap(), bearers)
+    }
+
+    fn is_token(bearer: &str) -> bool {
+        bearer.matches('.').count() == 2
+    }
+
+    /// The secret never crosses the wire to a panel that takes tokens.
+    #[tokio::test]
+    async fn signs_the_heartbeat_instead_of_sending_the_secret() {
+        use jsonwebtoken::{DecodingKey, Validation, decode};
+
+        let (url, bearers) = guarded_panel(is_token).await;
+        let (_dir, _path, mut settings) = agent_at(&url).await;
+        let mut state = Beat::default();
+
+        assert_eq!(
+            beat(&Client::new(), &mut settings, None, &mut state).await,
+            Outcome::Unchanged
+        );
+
+        let bearers = bearers.lock().unwrap();
+        assert_eq!(bearers.len(), 1);
+        let secret = &settings.config().secret;
+        assert!(!bearers[0].contains(secret.as_str()));
+
+        let mut validation = Validation::new(jsonwebtoken::Algorithm::HS256);
+        validation.set_audience(&[HEARTBEAT_AUDIENCE]);
+        let claims = decode::<serde_json::Value>(
+            &bearers[0],
+            &DecodingKey::from_secret(secret.as_bytes()),
+            &validation,
+        )
+        .unwrap()
+        .claims;
+        assert_eq!(claims["sub"], "anchor_1");
+        assert_eq!(claims["sha256"].as_str().unwrap().len(), 64);
+        assert!(state.auth.confirmed());
+    }
+
+    /// A panel from before tokens still gets its heartbeat. On PostgreSQL it
+    /// answers the token with a 500, on MySQL with a 401.
+    #[tokio::test]
+    async fn falls_back_to_the_secret_for_an_older_panel() {
+        for refusal in [StatusCode::UNAUTHORIZED, StatusCode::INTERNAL_SERVER_ERROR] {
+            older_panel_gets_the_secret(refusal).await;
+        }
+    }
+
+    async fn older_panel_gets_the_secret(refusal: StatusCode) {
+        let (url, bearers) = refusing_panel(|bearer| !is_token(bearer), refusal).await;
+        let (_dir, _path, mut settings) = agent_at(&url).await;
+        let client = Client::new();
+        let mut state = Beat::default();
+
+        beat(&client, &mut settings, None, &mut state).await;
+        beat(&client, &mut settings, None, &mut state).await;
+
+        let bearers = bearers.lock().unwrap();
+        assert!(is_token(&bearers[0]));
+        assert_eq!(bearers[1], "anchor_1.12345678901234567890123456789012");
+        // Not a token every minute: the secret until the retry is due.
+        assert_eq!(bearers.len(), 3);
+        assert!(!is_token(&bearers[2]));
+    }
+
+    /// Once a panel has taken a token, a 401 is a real refusal, and the
+    /// secret is not offered in its place.
+    #[tokio::test]
+    async fn never_falls_back_once_a_token_was_accepted() {
+        let (url, bearers) = guarded_panel(|_| false).await;
+        let (_dir, _path, mut settings) = agent_at(&url).await;
+        let mut state = Beat {
+            auth: Auth::Token { confirmed: true },
+            ..Beat::default()
+        };
+
+        beat(&Client::new(), &mut settings, None, &mut state).await;
+
+        let bearers = bearers.lock().unwrap();
+        assert_eq!(bearers.len(), 1);
+        assert!(is_token(&bearers[0]));
     }
 }

@@ -1,28 +1,51 @@
-use std::process::Stdio;
+use std::{process::Stdio, time::Duration};
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::Command,
-    sync::Notify,
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
 };
 
+use super::Cancel;
 use crate::{Error, Result};
+
+/// How long a tool has to clean up after SIGTERM before it is killed.
+///
+/// `vzdump` unlocks its guest and stops the QEMU it started for a stopped
+/// one; `qmrestore` frees the volumes it allocated, which on network storage
+/// can take a while. Both do it only if they are let finish.
+pub const TERMINATE_GRACE: Duration = Duration::from_secs(120);
+
+/// How a run is stopped when it is cancelled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
+    /// SIGKILL, and also when the caller stops waiting. For quick,
+    /// request-scoped tools (`pvesm`, `pveum`) that hold nothing to clean up.
+    Kill,
+    /// SIGTERM, then SIGKILL after [`TERMINATE_GRACE`]. Not killed when the
+    /// caller stops waiting. For `vzdump`, `qmrestore` and `qm`, which hold a
+    /// guest lock and leave it behind if killed outright.
+    Terminate,
+}
 
 /// Run a Proxmox CLI tool to completion, feeding each stdout line to `on_line`.
 ///
 /// Shared by the install pipeline (`qmrestore`, `qm`) and the export pipeline
 /// (`vzdump`): both need the same three things out of a child process —
-/// progress read off stdout as it arrives, a cancellation that actually kills
+/// progress read off stdout as it arrives, a cancellation that actually stops
 /// the process, and a non-zero exit that carries the tool's own stderr back to
 /// the admin instead of a bare status code.
 pub async fn run(
     program: &str,
     mut command: Command,
-    cancel: &Notify,
+    cancel: &Cancel,
+    stop: Stop,
     mut on_line: impl FnMut(&str),
 ) -> Result<()> {
+    // A job cancelled between phases never starts its next tool.
+    cancel.check()?;
+
     command
-        .kill_on_drop(true)
+        .kill_on_drop(stop == Stop::Kill)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -44,15 +67,12 @@ pub async fn run(
     });
 
     let mut lines = BufReader::new(stdout).lines();
-    let cancelled = cancel.notified();
-    tokio::pin!(cancelled);
     let mut interrupted = false;
 
     loop {
         let line = tokio::select! {
             biased;
-            () = &mut cancelled => {
-                let _ = child.start_kill();
+            () = cancel.cancelled() => {
                 interrupted = true;
                 break;
             }
@@ -64,14 +84,13 @@ pub async fn run(
     }
 
     if interrupted {
-        // Reap the child, but do not wait on its stderr. Any grandchild it
-        // spawned inherited that pipe, so `read_to_string` sees no EOF until
-        // the last of them exits — and a `vzdump` killed mid-dump readily
-        // leaves one behind. Waiting would hold the job in its running phase
-        // long after the cancel was acknowledged, which is exactly the hang a
-        // cancel is meant to end. A cancelled job's stderr is not wanted.
+        // Do not wait on its stderr. Any grandchild it spawned inherited that
+        // pipe, so `read_to_string` sees no EOF until the last of them exits,
+        // and a `vzdump` readily leaves one behind. Waiting would hold the job
+        // in its running phase long after the cancel was acknowledged. A
+        // cancelled job's stderr is not wanted.
         stderr_task.abort();
-        let _ = child.wait().await;
+        halt(program, &mut child, &mut lines, stop).await;
         return Err(Error::TemplateCancelled);
     }
 
@@ -90,9 +109,56 @@ pub async fn run(
     Ok(())
 }
 
+/// Stop a cancelled child and reap it.
+async fn halt(
+    program: &str,
+    child: &mut Child,
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    stop: Stop,
+) {
+    if stop == Stop::Terminate && terminate(child) {
+        let deadline = tokio::time::sleep(TERMINATE_GRACE);
+        tokio::pin!(deadline);
+        // Keep reading its output while it cleans up: it still logs, and a
+        // full pipe would stall it before it got as far as unlocking.
+        let mut open = true;
+        loop {
+            tokio::select! {
+                _ = child.wait() => return,
+                line = lines.next_line(), if open => {
+                    open = matches!(line, Ok(Some(_)));
+                }
+                () = &mut deadline => {
+                    tracing::warn!(
+                        program,
+                        grace = TERMINATE_GRACE.as_secs(),
+                        "a cancelled tool did not exit after SIGTERM; killing it"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+/// Send SIGTERM. False when there is no process left to send it to.
+fn terminate(child: &Child) -> bool {
+    let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) else {
+        return false;
+    };
+
+    // SAFETY: kill(2) has no memory-safety preconditions. The pid is this
+    // child's and it has not been reaped, so the number cannot have been
+    // handed to another process.
+    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
 
     use super::*;
 
@@ -116,9 +182,13 @@ mod tests {
         let program = script(dir.path(), "echo one\necho two\nexit 0").await;
         let mut lines = Vec::new();
 
-        run(&program, Command::new(&program), &Notify::new(), |line| {
-            lines.push(line.to_owned())
-        })
+        run(
+            &program,
+            Command::new(&program),
+            &Cancel::never(),
+            Stop::Kill,
+            |line| lines.push(line.to_owned()),
+        )
         .await
         .unwrap();
 
@@ -130,9 +200,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "echo 'it went wrong' >&2\nexit 3").await;
 
-        let error = run(&program, Command::new(&program), &Notify::new(), |_| {})
-            .await
-            .unwrap_err();
+        let error = run(
+            &program,
+            Command::new(&program),
+            &Cancel::never(),
+            Stop::Kill,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
 
         assert!(error.to_string().contains("it went wrong"), "{error}");
     }
@@ -144,28 +220,96 @@ mod tests {
     async fn cancelling_returns_even_when_a_grandchild_holds_the_pipe() {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "echo started\nsleep 120\nexit 0").await;
-        let cancel = Arc::new(Notify::new());
+        let cancel = Cancel::new();
 
-        let waiter = Arc::clone(&cancel);
         let task = tokio::spawn({
             let program = program.clone();
-            async move { run(&program, Command::new(&program), &waiter, |_| {}).await }
-        });
-
-        // Keep asking until it lands; `Notify` only wakes waiters already
-        // registered, and the runner registers on its first poll.
-        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                cancel.notify_waiters();
-                if task.is_finished() {
-                    break task.await.unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            let cancel = cancel.clone();
+            async move {
+                run(
+                    &program,
+                    Command::new(&program),
+                    &cancel,
+                    Stop::Terminate,
+                    |_| {},
+                )
+                .await
             }
-        })
-        .await
-        .expect("cancelling must not wait for the grandchild");
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("cancelling must not wait for the grandchild")
+            .unwrap();
 
         assert!(matches!(outcome, Err(Error::TemplateCancelled)));
+    }
+
+    /// A tool is asked to stop with SIGTERM and given the chance to clean up,
+    /// the way `vzdump` unlocks its guest. SIGKILL would skip the trap.
+    #[tokio::test]
+    async fn a_cancelled_tool_gets_sigterm_and_time_to_clean_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("cleaned-up");
+        let program = script(
+            dir.path(),
+            &format!(
+                "trap 'sleep 1; echo done > {}; exit 1' TERM\n\
+                 echo started\n\
+                 while true; do sleep 0.1; done",
+                marker.display()
+            ),
+        )
+        .await;
+        let cancel = Cancel::new();
+
+        let task = tokio::spawn({
+            let program = program.clone();
+            let cancel = cancel.clone();
+            async move {
+                run(
+                    &program,
+                    Command::new(&program),
+                    &cancel,
+                    Stop::Terminate,
+                    |_| {},
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(outcome, Err(Error::TemplateCancelled)));
+        assert!(marker.exists(), "the tool was killed before its trap ran");
+    }
+
+    /// A cancel made before the tool would start means it never starts.
+    #[tokio::test]
+    async fn an_already_cancelled_job_starts_no_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let program = script(dir.path(), &format!("touch {}", marker.display())).await;
+        let cancel = Cancel::new();
+        cancel.cancel();
+
+        let outcome = run(
+            &program,
+            Command::new(&program),
+            &cancel,
+            Stop::Terminate,
+            |_| {},
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(Error::TemplateCancelled)));
+        assert!(!marker.exists());
     }
 }

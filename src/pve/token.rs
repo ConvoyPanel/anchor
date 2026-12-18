@@ -5,19 +5,25 @@
 //! root on that node, so Anchor creates the token with `pveum` and keeps it in
 //! its own configuration. The token never leaves the host.
 //!
-//! Every token Anchor creates is `root@pam!convoy-anchor-<8 hex>`, without
-//! privilege separation. That prefix is also the only thing Anchor ever
-//! removes: a token an admin made for anything else is never touched.
+//! Every token Anchor creates is `root@pam!convoy-anchor-<node>-<8 hex>`,
+//! without privilege separation. Tokens live in `/etc/pve/user.cfg`, which
+//! every node of a cluster shares, so the node's name is in the token's: it is
+//! how one node's enrollment tells its own earlier tokens from the ones the
+//! other nodes' agents are using right now. Only those, and the token the
+//! previous configuration on this host held, are ever removed.
 
 use std::{fmt, time::Duration};
 
 use serde::Deserialize;
-use tokio::{process::Command, sync::Notify};
+use tokio::process::Command;
 
 use crate::{
     config::ProxmoxToken,
     error::{Error, Result},
-    templates::command,
+    templates::{
+        Cancel,
+        command::{self, Stop},
+    },
 };
 
 /// Absolute, like the report's paths: enrollment runs before there is a
@@ -101,11 +107,11 @@ impl Pveum for SystemPveum {
         invocation.args(args);
 
         // Nothing cancels enrollment; the timeout does that job.
-        let never = Notify::new();
+        let never = Cancel::never();
         let mut stdout = String::new();
         let outcome = tokio::time::timeout(
             self.timeout,
-            command::run(program, invocation, &never, |line| {
+            command::run(program, invocation, &never, Stop::Kill, |line| {
                 stdout.push_str(line);
                 stdout.push('\n');
             }),
@@ -127,8 +133,12 @@ impl Pveum for SystemPveum {
 }
 
 /// Creates a new token on `root@pam` for the agent to call the API with.
-pub async fn mint(pveum: &impl Pveum) -> Result<ApiToken> {
-    let name = new_name();
+///
+/// `node` is this node's Proxmox name, put in the token's so that a later
+/// enrollment of this node can find it. Without one the token is named as
+/// before, `convoy-anchor-<8 hex>`.
+pub async fn mint(pveum: &impl Pveum, node: Option<&str>) -> Result<ApiToken> {
+    let name = new_name(node);
     let stdout = pveum
         .run(&[
             "user",
@@ -163,14 +173,29 @@ pub async fn revoke(pveum: &impl Pveum, token: &ApiToken) -> Result<()> {
         .map(drop)
 }
 
-/// Removes every other `convoy-anchor-` token on `root@pam`, once `current` is
-/// in the configuration.
+/// Removes the tokens earlier enrollments of this node left on `root@pam`,
+/// once `current` is in the configuration.
 ///
-/// Those are left over from earlier enrollments of this host, including the
-/// ones older panels held, and `current` replaces them. Returns what could not
-/// be done, for the caller to warn about: none of it undoes an enrollment the
-/// panel accepted.
-pub async fn retire_previous(pveum: &impl Pveum, current: &ApiToken) -> Vec<Error> {
+/// That is the token `earlier` names, the full id the previous configuration
+/// on this host held, and any `convoy-anchor-<node>-<8 hex>` token for this
+/// node. Never another node's: the cluster shares one token list, and every
+/// other node's agent is using its own token from it. A token from an
+/// enrollment that failed before it wrote a configuration, under the old
+/// naming, stays behind; removing it by name would mean guessing whose it is.
+///
+/// Returns what could not be done, for the caller to warn about: none of it
+/// undoes an enrollment the panel accepted.
+pub async fn retire_previous(
+    pveum: &impl Pveum,
+    current: &ApiToken,
+    node: Option<&str>,
+    earlier: Option<&str>,
+) -> Vec<Error> {
+    let earlier = earlier.and_then(earlier_name);
+    if node.is_none() && earlier.is_none() {
+        return Vec::new();
+    }
+
     let listed = match pveum
         .run(&["user", "token", "list", USER, "--output-format", "json"])
         .await
@@ -185,7 +210,7 @@ pub async fn retire_previous(pveum: &impl Pveum, current: &ApiToken) -> Vec<Erro
     };
 
     let mut failures = Vec::new();
-    for name in previous(&listed, current.name()) {
+    for name in previous(&listed, current.name(), node, earlier) {
         if let Err(error) = pveum.run(&["user", "token", "remove", USER, name]).await {
             failures.push(Error::Pveum(format!(
                 "could not remove the API token {USER}!{name} from an earlier enrollment: {error}"
@@ -196,11 +221,50 @@ pub async fn retire_previous(pveum: &impl Pveum, current: &ApiToken) -> Vec<Erro
     failures
 }
 
-/// `convoy-anchor-` and eight random hex digits.
-fn new_name() -> String {
+/// `convoy-anchor-`, this node's name where there is a usable one, and eight
+/// random hex digits.
+fn new_name(node: Option<&str>) -> String {
     let random = uuid::Uuid::new_v4().simple().to_string();
 
-    format!("{NAME_PREFIX}{}", &random[..8])
+    match node.filter(|node| usable_node_name(node)) {
+        Some(node) => format!("{NAME_PREFIX}{node}-{}", &random[..8]),
+        None => format!("{NAME_PREFIX}{}", &random[..8]),
+    }
+}
+
+/// A node name that can go in a token name: Proxmox allows letters, digits,
+/// `.`, `-` and `_` there, and a node name is a host name.
+fn usable_node_name(node: &str) -> bool {
+    !node.is_empty()
+        && node.len() <= 63
+        && node
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+}
+
+/// The short name of the token a previous configuration held, if it is one
+/// of Anchor's on `root@pam`.
+fn earlier_name(id: &str) -> Option<&str> {
+    id.strip_prefix(USER)
+        .and_then(|rest| rest.strip_prefix('!'))
+        .filter(|name| name.starts_with(NAME_PREFIX))
+}
+
+/// Whether `name` is `convoy-anchor-<node>-<8 hex>` for exactly this node.
+///
+/// Exactly eight hex digits after the node's name, so `pve1` does not claim
+/// `pve1-b`'s tokens: what follows `convoy-anchor-pve1-` in one of those is
+/// `b-` and eight more digits.
+fn is_nodes_token(name: &str, node: &str) -> bool {
+    name.strip_prefix(NAME_PREFIX)
+        .and_then(|rest| rest.strip_prefix(node))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|random| {
+            random.len() == 8
+                && random
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'))
+        })
 }
 
 #[derive(Deserialize)]
@@ -246,13 +310,21 @@ fn parse_listed(stdout: &str) -> Result<Vec<String>> {
         .map_err(|error| Error::Pveum(format!("could not read pveum's token list: {error}")))
 }
 
-/// The listed tokens an earlier enrollment created: Anchor's prefix, and not
+/// The listed tokens earlier enrollments of this node created, and never
 /// the one just written to the configuration.
-fn previous<'a>(listed: &'a [String], current: &str) -> Vec<&'a str> {
+fn previous<'a>(
+    listed: &'a [String],
+    current: &str,
+    node: Option<&str>,
+    earlier: Option<&str>,
+) -> Vec<&'a str> {
     listed
         .iter()
         .map(String::as_str)
-        .filter(|name| name.starts_with(NAME_PREFIX) && *name != current)
+        .filter(|name| *name != current)
+        .filter(|name| {
+            Some(*name) == earlier || node.is_some_and(|node| is_nodes_token(name, node))
+        })
         .collect()
 }
 
@@ -366,11 +438,17 @@ mod tests {
     }
 
     #[test]
-    fn only_ever_selects_anchors_own_earlier_tokens() {
+    fn selects_only_this_nodes_tokens_and_the_one_it_held() {
         let listed: Vec<String> = [
             "convoy",
             "convoy-anchor-1a2b3c4d",
             "convoy-anchor-deadbeef",
+            "convoy-anchor-pve1-0a1b2c3d",
+            "convoy-anchor-pve1-b-0a1b2c3d",
+            "convoy-anchor-pve2-0a1b2c3d",
+            "convoy-anchor-pve1-0A1B2C3D",
+            "convoy-anchor-pve1-0a1b2c3d4",
+            "convoy-anchor-pve1-cafef00d",
             "Convoy-Anchor-0badf00d",
             "my-convoy-anchor-token",
             "convoy-anchor",
@@ -380,19 +458,48 @@ mod tests {
         .to_vec();
 
         assert_eq!(
-            previous(&listed, "convoy-anchor-deadbeef"),
-            ["convoy-anchor-1a2b3c4d"]
+            previous(
+                &listed,
+                "convoy-anchor-pve1-cafef00d",
+                Some("pve1"),
+                Some("convoy-anchor-1a2b3c4d")
+            ),
+            ["convoy-anchor-1a2b3c4d", "convoy-anchor-pve1-0a1b2c3d"]
         );
+        // Another node's agent is using `convoy-anchor-deadbeef` right now.
+        assert!(previous(&listed, "convoy-anchor-pve1-cafef00d", None, None).is_empty());
     }
 
     #[test]
-    fn names_a_token_with_the_prefix_and_eight_hex_digits() {
-        let name = new_name();
-        let random = name.strip_prefix(NAME_PREFIX).unwrap();
+    fn only_removes_an_earlier_token_that_is_anchors_on_root() {
+        assert_eq!(
+            earlier_name("root@pam!convoy-anchor-1a2b3c4d"),
+            Some("convoy-anchor-1a2b3c4d")
+        );
+        assert_eq!(earlier_name("root@pam!convoy"), None);
+        assert_eq!(earlier_name("admin@pve!convoy-anchor-1a2b3c4d"), None);
+        assert_eq!(earlier_name("root@pam"), None);
+    }
+
+    #[test]
+    fn names_a_token_with_the_node_and_eight_hex_digits() {
+        let name = new_name(Some("pve1"));
+        let random = name.strip_prefix("convoy-anchor-pve1-").unwrap();
 
         assert_eq!(random.len(), 8);
-        assert!(random.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
-        assert_ne!(new_name(), name);
+        assert!(is_nodes_token(&name, "pve1"), "{name}");
+        assert_ne!(new_name(Some("pve1")), name);
+    }
+
+    #[test]
+    fn leaves_out_a_node_name_a_token_cannot_carry() {
+        for node in [None, Some(""), Some("pve 1"), Some("pve!1")] {
+            let name = new_name(node);
+            let random = name.strip_prefix(NAME_PREFIX).unwrap();
+
+            assert_eq!(random.len(), 8, "{name}");
+            assert!(random.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+        }
     }
 
     #[test]
@@ -414,9 +521,9 @@ mod tests {
     async fn mints_a_token_without_privilege_separation() {
         let pveum = FakePveum::new(|args: &[&str]| Ok(added(args, SECRET)));
 
-        let token = mint(&pveum).await.unwrap();
+        let token = mint(&pveum, Some("pve1")).await.unwrap();
 
-        assert!(token.name().starts_with(NAME_PREFIX));
+        assert!(token.name().starts_with("convoy-anchor-pve1-"));
         assert_eq!(token.id, format!("root@pam!{}", token.name()));
         assert_eq!(token.secret, SECRET);
         assert_eq!(
@@ -435,7 +542,7 @@ mod tests {
             _ => Ok(String::new()),
         });
 
-        assert!(mint(&pveum).await.is_err());
+        assert!(mint(&pveum, None).await.is_err());
 
         let calls = pveum.calls();
         let name = calls[0].split(' ').nth(4).unwrap();
@@ -446,51 +553,104 @@ mod tests {
     async fn does_not_try_to_remove_a_token_pveum_failed_to_add() {
         let pveum = FakePveum::new(|_: &[&str]| Err(Error::Pveum("pveum failed".into())));
 
-        assert!(mint(&pveum).await.is_err());
+        assert!(mint(&pveum, None).await.is_err());
         assert_eq!(pveum.calls().len(), 1);
     }
 
     #[tokio::test]
-    async fn retires_only_the_other_anchor_tokens() {
+    async fn retires_only_the_token_this_host_held_before() {
         let pveum = FakePveum::new(|args: &[&str]| match args[2] {
             "list" => Ok(LISTED.to_owned()),
             _ => Ok(String::new()),
         });
 
-        let failures = retire_previous(&pveum, &token("convoy-anchor-test-fixture1")).await;
+        let failures = retire_previous(
+            &pveum,
+            &token("convoy-anchor-pve1-cafef00d"),
+            Some("pve1"),
+            Some("root@pam!convoy-anchor-test-fixture1"),
+        )
+        .await;
 
         assert!(failures.is_empty());
         assert_eq!(
             pveum.calls(),
             [
                 "user token list root@pam --output-format json",
-                "user token remove root@pam convoy-anchor-test-fixture2",
+                "user token remove root@pam convoy-anchor-test-fixture1",
+            ]
+        );
+    }
+
+    /// The token list is the cluster's. Enrolling one node must not take the
+    /// token another node's agent is using.
+    #[tokio::test]
+    async fn leaves_the_other_nodes_tokens_alone() {
+        let pveum = FakePveum::new(|args: &[&str]| {
+            match args[2] {
+            "list" => Ok(r#"[{"tokenid":"convoy-anchor-pve2-aaaaaaaa"},{"tokenid":"convoy-anchor-bbbbbbbb"},{"tokenid":"convoy-anchor-pve1-cccccccc"}]"#.to_owned()),
+            _ => Ok(String::new()),
+        }
+        });
+
+        let failures = retire_previous(
+            &pveum,
+            &token("convoy-anchor-pve1-dddddddd"),
+            Some("pve1"),
+            None,
+        )
+        .await;
+
+        assert!(failures.is_empty());
+        assert_eq!(
+            pveum.calls(),
+            [
+                "user token list root@pam --output-format json",
+                "user token remove root@pam convoy-anchor-pve1-cccccccc",
             ]
         );
     }
 
     #[tokio::test]
+    async fn asks_nothing_without_a_node_or_an_earlier_token() {
+        let pveum = FakePveum::new(|_: &[&str]| Ok(LISTED.to_owned()));
+
+        let failures = retire_previous(&pveum, &token("convoy-anchor-cccccccc"), None, None).await;
+
+        assert!(failures.is_empty());
+        assert!(pveum.calls().is_empty());
+    }
+
+    #[tokio::test]
     async fn carries_on_past_a_token_it_could_not_remove() {
-        let pveum = FakePveum::new(|args: &[&str]| match (args[2], args[4]) {
+        let pveum = FakePveum::new(|args: &[&str]| {
+            match (args[2], args[4]) {
             ("list", _) => Ok(
-                r#"[{"tokenid":"convoy-anchor-aaaaaaaa"},{"tokenid":"convoy-anchor-bbbbbbbb"}]"#
+                r#"[{"tokenid":"convoy-anchor-pve1-aaaaaaaa"},{"tokenid":"convoy-anchor-pve1-bbbbbbbb"}]"#
                     .to_owned(),
             ),
-            ("remove", "convoy-anchor-aaaaaaaa") => Err(Error::Pveum("no such token".into())),
+            ("remove", "convoy-anchor-pve1-aaaaaaaa") => Err(Error::Pveum("no such token".into())),
             _ => Ok(String::new()),
+        }
         });
 
-        let failures = retire_previous(&pveum, &token("convoy-anchor-cccccccc")).await;
+        let failures = retire_previous(
+            &pveum,
+            &token("convoy-anchor-pve1-cccccccc"),
+            Some("pve1"),
+            None,
+        )
+        .await;
 
         assert_eq!(failures.len(), 1);
         assert!(
             failures[0]
                 .to_string()
-                .contains("root@pam!convoy-anchor-aaaaaaaa")
+                .contains("root@pam!convoy-anchor-pve1-aaaaaaaa")
         );
         assert_eq!(
             pveum.calls().last().unwrap(),
-            "user token remove root@pam convoy-anchor-bbbbbbbb"
+            "user token remove root@pam convoy-anchor-pve1-bbbbbbbb"
         );
     }
 
@@ -498,7 +658,13 @@ mod tests {
     async fn removes_nothing_when_the_list_cannot_be_read() {
         let pveum = FakePveum::new(|_: &[&str]| Err(Error::Pveum("pveum failed".into())));
 
-        let failures = retire_previous(&pveum, &token("convoy-anchor-cccccccc")).await;
+        let failures = retire_previous(
+            &pveum,
+            &token("convoy-anchor-pve1-cccccccc"),
+            Some("pve1"),
+            None,
+        )
+        .await;
 
         assert_eq!(failures.len(), 1);
         assert_eq!(pveum.calls().len(), 1);

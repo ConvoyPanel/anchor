@@ -24,12 +24,15 @@ use std::{
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::{process::Command, sync::Notify};
+use tokio::process::Command;
 
 use crate::{
     config::AgentConfig,
     error::{Error, Result},
-    templates::command,
+    templates::{
+        Cancel,
+        command::{self, Stop},
+    },
 };
 
 /// The largest body a write accepts. Vendor data is a handful of base64
@@ -373,12 +376,13 @@ async fn pvesm(agent: &AgentConfig, args: &[&str]) -> Result<Vec<String>> {
     let mut invocation = Command::new(program);
     invocation.args(args);
 
-    // Nothing cancels a request-scoped call; the timeout does that job.
-    let never = Notify::new();
+    // Nothing cancels a request-scoped call; the timeout does that job, and
+    // dropping the run kills `pvesm`.
+    let never = Cancel::never();
     let mut lines = Vec::new();
     let outcome = tokio::time::timeout(
         PVESM_TIMEOUT,
-        command::run(program, invocation, &never, |line| {
+        command::run(program, invocation, &never, Stop::Kill, |line| {
             lines.push(line.to_owned())
         }),
     )

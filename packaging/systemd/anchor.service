@@ -23,6 +23,20 @@ RestartSec=5s
 User=root
 Group=root
 
+# A stop signals Anchor alone. Anchor then sends SIGTERM to each vzdump and
+# qmrestore it is running, once, and waits up to 150 seconds for them to
+# unlock their guest and free what they allocated before it exits. With the
+# default control-group mode they got SIGTERM from systemd as well, and were
+# then killed outright when Anchor exited a moment later, in the middle of
+# that cleanup: a migrating guest stayed locked. Whatever is still running when
+# Anchor exits is killed, as before.
+KillMode=mixed
+TimeoutStopSec=180
+
+# Anchor holds up to 4096 connections and needs descriptors left over for the
+# files and tools its jobs use. systemd's default soft limit is 1024.
+LimitNOFILE=65536
+
 # ---------------------------------------------------------------------------
 # Hardening
 #

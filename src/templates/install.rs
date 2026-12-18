@@ -1,10 +1,26 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    error::Error as _,
+    io::SeekFrom,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
+use reqwest::{
+    StatusCode,
+    header::{CONTENT_RANGE, ETAG, HeaderValue, IF_RANGE, RANGE},
+};
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncWriteExt, process::Command, sync::Notify};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    process::Command,
+};
 
-use super::{JobStatus, Jobs, command::run as run_command, vmid};
+use super::{
+    Cancel, JobStatus, Jobs,
+    command::{Stop, run as run_command},
+    vmid,
+};
 use crate::{Error, Result, protocol::InstallSpec, tls};
 
 /// How many times a download is re-attempted before the job fails. Artifacts
@@ -12,7 +28,14 @@ use crate::{Error, Result, protocol::InstallSpec, tls};
 /// admin a re-import.
 const DOWNLOAD_ATTEMPTS: u32 = 3;
 
-pub async fn run(jobs: &Jobs, id: &str, spec: &InstallSpec, cancel: &Notify) -> Result<()> {
+/// How long a download may go without receiving a byte before the attempt is
+/// abandoned and retried. A server that keeps the connection open and sends
+/// nothing would otherwise hold the job, and its concurrency permit, forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub async fn run(jobs: &Jobs, id: &str, spec: &InstallSpec, cancel: &Cancel) -> Result<()> {
     validate(spec)?;
 
     // Fail before the download, not after it. A VMID that is already taken is
@@ -45,8 +68,8 @@ async fn install(
     jobs: &Jobs,
     id: &str,
     spec: &InstallSpec,
-    cancel: &Notify,
-    archive: &PathBuf,
+    cancel: &Cancel,
+    archive: &Path,
 ) -> Result<()> {
     jobs.advance(id, JobStatus::Downloading);
     let digest = download(jobs, id, spec, cancel, archive).await?;
@@ -61,10 +84,67 @@ async fn install(
         )));
     }
 
+    cancel.check()?;
     jobs.advance(id, JobStatus::Restoring);
     if spec.overwrite {
         destroy_existing(jobs, spec, cancel).await?;
     }
+    restore(jobs, id, spec, cancel, archive).await
+}
+
+/// Restore the archive and, for an import, make the guest a template.
+///
+/// The VMID is free when this starts: it was checked before the download, or
+/// freed by `destroy_existing`. So a guest there after a step fails is the one
+/// this restore made, and it is removed. A `qmrestore` that fails or is
+/// cancelled leaves a stub config behind, and a cancelled `qm template` a guest
+/// that is not quite a template. Either would hold the VMID against the
+/// panel's next attempt, which may only overwrite a template.
+async fn restore(
+    jobs: &Jobs,
+    id: &str,
+    spec: &InstallSpec,
+    cancel: &Cancel,
+    archive: &Path,
+) -> Result<()> {
+    let guest = Path::new(&jobs.config().agent.qemu_config_dir).join(format!("{}.conf", spec.vmid));
+    let free = !tokio::fs::try_exists(&guest).await.unwrap_or(true);
+
+    let outcome = restore_and_finalize(jobs, id, spec, cancel, archive).await;
+    if let Err(error) = &outcome
+        // Another guest took the VMID in the moment between the check and
+        // `qmrestore`, which refused it. That guest is not ours to remove.
+        && free
+        && !error.to_string().contains("already exists")
+        && tokio::fs::try_exists(&guest).await.unwrap_or(false)
+    {
+        remove_failed_guest(jobs, spec.vmid).await;
+    }
+
+    outcome
+}
+
+async fn remove_failed_guest(jobs: &Jobs, vmid: u32) {
+    tracing::info!(vmid, "removing the guest a failed restore left behind");
+    // Not under the job's cancel: a cancelled job is when this is needed most.
+    let removed = qm(
+        jobs,
+        &["destroy", &vmid.to_string(), "--skiplock", "1"],
+        &Cancel::never(),
+    )
+    .await;
+    if let Err(error) = removed {
+        tracing::warn!(vmid, %error, "could not remove the guest a failed restore left behind");
+    }
+}
+
+async fn restore_and_finalize(
+    jobs: &Jobs,
+    id: &str,
+    spec: &InstallSpec,
+    cancel: &Cancel,
+    archive: &Path,
+) -> Result<()> {
     qmrestore(jobs, id, spec, cancel, archive).await?;
 
     // Cofoundry vzdumps a stopped VM, not a template -- coport's users clone by
@@ -79,6 +159,7 @@ async fn install(
         return Ok(());
     }
 
+    cancel.check()?;
     jobs.advance(id, JobStatus::Finalizing);
     qm(jobs, &["template", &spec.vmid.to_string()], cancel).await
 }
@@ -125,32 +206,66 @@ async fn ensure_vmid_available(jobs: &Jobs, spec: &InstallSpec) -> Result<()> {
     Ok(())
 }
 
+/// What a download has written so far, carried from one attempt to the next
+/// so a retry can pick up where the last one stopped.
+struct Partial {
+    /// Bytes both written to the file and hashed. The file may hold more, from
+    /// a write that failed half way; the next attempt cuts it back to this.
+    received: u64,
+    hasher: Sha256,
+    /// The validator of the representation the bytes came from, sent back as
+    /// `If-Range` so a file that changed in between is fetched again whole
+    /// rather than spliced.
+    etag: Option<HeaderValue>,
+    total: Option<u64>,
+}
+
+impl Partial {
+    fn new() -> Self {
+        Self {
+            received: 0,
+            hasher: Sha256::new(),
+            etag: None,
+            total: None,
+        }
+    }
+}
+
 /// Stream the artifact to disk, hashing as it goes, and return the hex digest.
+///
+/// A retry asks for the rest with `Range` rather than starting again: a
+/// migration moves a whole guest disk, and a dropped connection at 95% should
+/// cost the last 5%, not another full transfer.
 async fn download(
     jobs: &Jobs,
     id: &str,
     spec: &InstallSpec,
-    cancel: &Notify,
-    archive: &PathBuf,
+    cancel: &Cancel,
+    archive: &Path,
 ) -> Result<String> {
     let client = client(spec)?;
+    let mut partial = Partial::new();
     let mut last_error = None;
 
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        match attempt_download(&client, jobs, id, spec, cancel, archive).await {
-            Ok(digest) => return Ok(digest),
+        match attempt_download(&client, jobs, id, spec, cancel, archive, &mut partial).await {
+            Ok(()) => return Ok(hex::encode(partial.hasher.finalize())),
             // A cancelled job must not be retried into life again.
             Err(Error::TemplateCancelled) => return Err(Error::TemplateCancelled),
             Err(error) => {
                 tracing::warn!(
                     job = id,
                     attempt,
+                    received = partial.received,
                     %error,
                     "template download attempt failed"
                 );
                 last_error = Some(error);
                 if attempt < DOWNLOAD_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(Error::TemplateCancelled),
+                        () = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+                    }
                 }
             }
         }
@@ -166,16 +281,19 @@ async fn download(
 /// name that is not the address the panel handed out. A template import names
 /// none and gets the system's roots, as a CDN needs.
 fn client(spec: &InstallSpec) -> Result<reqwest::Client> {
-    let Some(ca) = &spec.ca else {
-        return Ok(reqwest::Client::new());
+    let builder = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT);
+
+    let builder = match &spec.ca {
+        None => builder,
+        Some(ca) => builder
+            .use_preconfigured_tls(tls::cluster_client_config(ca).map_err(|error| {
+                Error::Template(format!("cannot verify the download: {error}"))
+            })?),
     };
 
-    let tls = tls::cluster_client_config(ca)
-        .map_err(|error| Error::Template(format!("cannot verify the download: {error}")))?;
-
-    Ok(reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
-        .build()?)
+    Ok(builder.build()?)
 }
 
 async fn attempt_download(
@@ -183,26 +301,79 @@ async fn attempt_download(
     jobs: &Jobs,
     id: &str,
     spec: &InstallSpec,
-    cancel: &Notify,
-    archive: &PathBuf,
-) -> Result<String> {
-    let response = client.get(&spec.url).send().await?;
-    if !response.status().is_success() {
-        return Err(Error::Template(format!(
-            "HTTP {} fetching {}",
-            response.status(),
-            spec.url
-        )));
+    cancel: &Cancel,
+    archive: &Path,
+    partial: &mut Partial,
+) -> Result<()> {
+    cancel.check()?;
+
+    let mut request = client.get(&spec.url);
+    if partial.received > 0 {
+        request = request.header(RANGE, format!("bytes={}-", partial.received));
+        if let Some(etag) = &partial.etag {
+            request = request.header(IF_RANGE, etag.clone());
+        }
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| download_error(spec, error))?;
+
+    let status = response.status();
+    let resumed = match status {
+        StatusCode::PARTIAL_CONTENT
+            if partial.received > 0
+                && range_start(response.headers().get(CONTENT_RANGE)) == Some(partial.received) =>
+        {
+            true
+        }
+        StatusCode::PARTIAL_CONTENT => {
+            // A range this download did not ask for. Start again from the
+            // first byte next time rather than splice it in.
+            *partial = Partial::new();
+            return Err(Error::Template(format!(
+                "{} answered with a range that does not continue the download",
+                redacted(&spec.url)
+            )));
+        }
+        status if status.is_success() => false,
+        status => {
+            return Err(Error::Template(format!(
+                "HTTP {status} fetching {}",
+                redacted(&spec.url)
+            )));
+        }
+    };
+
+    if resumed {
+        if let Some(total) = range_total(response.headers().get(CONTENT_RANGE)) {
+            partial.total = Some(total);
+        }
+    } else {
+        // The whole file again: from a server that ignores ranges, or because
+        // the file changed since the last attempt.
+        *partial = Partial::new();
+        // The server's own content-length beats whatever the registry
+        // recorded: a redirect or a re-upload can leave the two disagreeing.
+        partial.total = response.content_length().or(spec.size);
+        partial.etag = response
+            .headers()
+            .get(ETAG)
+            .filter(|etag| !etag.as_bytes().starts_with(b"W/"))
+            .cloned();
     }
 
-    // The server's own content-length beats whatever the registry recorded —
-    // a redirect or a re-upload can leave the two disagreeing.
-    let total = response.content_length().or(spec.size);
-    let mut file = tokio::fs::File::create(archive).await?;
-    let mut hasher = Sha256::new();
-    let mut received = 0u64;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(archive)
+        .await?;
+    file.set_len(partial.received).await?;
+    file.seek(SeekFrom::Start(partial.received)).await?;
+
     let mut stream = response.bytes_stream();
-    let cancelled = cancel.notified();
+    let cancelled = cancel.cancelled();
     tokio::pin!(cancelled);
 
     loop {
@@ -213,16 +384,62 @@ async fn attempt_download(
         };
 
         let Some(chunk) = chunk else { break };
-        let chunk = chunk?;
+        let chunk = chunk.map_err(|error| download_error(spec, error))?;
         file.write_all(&chunk).await?;
-        hasher.update(&chunk);
-        received += chunk.len() as u64;
-        jobs.record_download(id, received, total);
+        partial.hasher.update(&chunk);
+        partial.received += chunk.len() as u64;
+        jobs.record_download(id, partial.received, partial.total);
     }
 
     file.flush().await?;
 
-    Ok(hex::encode(hasher.finalize()))
+    Ok(())
+}
+
+/// The first byte a `Content-Range: bytes <first>-<last>/<total>` covers.
+fn range_start(header: Option<&HeaderValue>) -> Option<u64> {
+    let range = header?.to_str().ok()?.strip_prefix("bytes ")?;
+    range.split_once('-')?.0.trim().parse().ok()
+}
+
+/// The full length a `Content-Range` names, when it names one.
+fn range_total(header: Option<&HeaderValue>) -> Option<u64> {
+    let range = header?.to_str().ok()?.strip_prefix("bytes ")?;
+    range.split_once('/')?.1.trim().parse().ok()
+}
+
+/// A download failure in words, without the URL. A migration's URL carries
+/// the token that lets anyone holding it read the guest's whole disk for
+/// hours, and this message goes to the journal and back to the panel.
+fn download_error(spec: &InstallSpec, error: reqwest::Error) -> Error {
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+
+    Error::Template(format!(
+        "could not download from {}: {message}",
+        redacted(&spec.url)
+    ))
+}
+
+/// `url` without its query and fragment, which is where a token goes.
+fn redacted(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => "the download URL".to_owned(),
+    }
 }
 
 /// Clear the way for an overwrite.
@@ -232,7 +449,11 @@ async fn attempt_download(
 /// left behind — so an update would fail on its own last result. Destroying
 /// first is explicit about that, and it fails loudly (rather than silently
 /// corrupting anything) when the template still has linked clones.
-async fn destroy_existing(jobs: &Jobs, spec: &InstallSpec, cancel: &Notify) -> Result<()> {
+///
+/// Only a template is ever destroyed. An overwrite exists to update an
+/// imported template, so a guest that is not one is somebody's server, and a
+/// VMID that pointed at it by mistake must not cost them their disks.
+async fn destroy_existing(jobs: &Jobs, spec: &InstallSpec, cancel: &Cancel) -> Result<()> {
     if !vmid::taken(&jobs.config().agent.pve_dir)
         .await?
         .contains(&spec.vmid)
@@ -240,10 +461,12 @@ async fn destroy_existing(jobs: &Jobs, spec: &InstallSpec, cancel: &Notify) -> R
         return Ok(());
     }
 
+    ensure_template(Path::new(&jobs.config().agent.qemu_config_dir), spec.vmid).await?;
+
     tracing::info!(
         vmid = spec.vmid,
         template = spec.name,
-        "destroying the guest occupying this VMID before restoring over it"
+        "destroying the template occupying this VMID before restoring over it"
     );
 
     qm(
@@ -261,12 +484,50 @@ async fn destroy_existing(jobs: &Jobs, spec: &InstallSpec, cancel: &Notify) -> R
     .await
 }
 
+/// Refuse to overwrite anything but a template on this node.
+async fn ensure_template(qemu_config_dir: &Path, vmid: u32) -> Result<()> {
+    let path = qemu_config_dir.join(format!("{vmid}.conf"));
+    let config = match tokio::fs::read_to_string(&path).await {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Template(format!(
+                "VMID {vmid} is taken by a guest that is not on this node, so it cannot be overwritten here"
+            )));
+        }
+        Err(error) => {
+            return Err(Error::Template(format!(
+                "could not read {} to check VMID {vmid} is a template: {error}",
+                path.display()
+            )));
+        }
+    };
+
+    if !is_template(&config) {
+        return Err(Error::Template(format!(
+            "VMID {vmid} is a guest, not a template, so Anchor will not destroy it to restore over it"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Whether a guest config says `template: 1`. Only the live config counts:
+/// snapshots follow it as `[sections]`.
+fn is_template(config: &str) -> bool {
+    config
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once(':'))
+        .any(|(key, value)| key.trim() == "template" && value.trim() == "1")
+}
+
 async fn qmrestore(
     jobs: &Jobs,
     id: &str,
     spec: &InstallSpec,
-    cancel: &Notify,
-    archive: &PathBuf,
+    cancel: &Cancel,
+    archive: &Path,
 ) -> Result<()> {
     let program = jobs.config().agent.qmrestore_path.clone();
     let mut command = Command::new(&program);
@@ -279,7 +540,7 @@ async fn qmrestore(
         command.arg("-force").arg("1");
     }
 
-    run_command(&program, command, cancel, |line| {
+    run_command(&program, command, cancel, Stop::Terminate, |line| {
         if let Some(percent) = parse_progress(line) {
             jobs.record_progress(id, percent);
         }
@@ -287,12 +548,12 @@ async fn qmrestore(
     .await
 }
 
-async fn qm(jobs: &Jobs, args: &[&str], cancel: &Notify) -> Result<()> {
+async fn qm(jobs: &Jobs, args: &[&str], cancel: &Cancel) -> Result<()> {
     let program = jobs.config().agent.qm_path.clone();
     let mut command = Command::new(&program);
     command.args(args);
 
-    run_command(&program, command, cancel, |_| {}).await
+    run_command(&program, command, cancel, Stop::Terminate, |_| {}).await
 }
 
 /// Pull the percentage out of a `qmrestore` progress line, e.g.
@@ -379,6 +640,7 @@ mod tests {
         let listener = TlsListener::new(
             tcp,
             std::sync::Arc::new(certificates.server_config().unwrap()),
+            crate::server::Gate::new(),
         )
         .unwrap();
         let router =
@@ -411,5 +673,292 @@ mod tests {
         spec.ca = Some("not a certificate".into());
 
         assert!(matches!(client(&spec), Err(Error::Template(_))));
+    }
+
+    /// A migration download that drops part way is picked up with `Range`,
+    /// not started again from the first byte.
+    #[tokio::test]
+    async fn a_retry_resumes_where_the_dropped_download_stopped() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{
+            body::{Body, Bytes},
+            http::{HeaderMap, StatusCode, header},
+            response::Response,
+        };
+
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let half = body.len() / 2;
+        // The `Range` and `If-Range` of each request.
+        type Seen = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+        let seen: Seen = Arc::default();
+
+        let router = axum::Router::new().route(
+            "/a",
+            axum::routing::get({
+                let body = body.clone();
+                let seen = Arc::clone(&seen);
+                move |headers: HeaderMap| {
+                    let body = body.clone();
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let value = |name| {
+                            headers
+                                .get(name)
+                                .and_then(|value: &HeaderValue| value.to_str().ok())
+                                .map(str::to_owned)
+                        };
+                        let range = value(header::RANGE);
+                        seen.lock()
+                            .unwrap()
+                            .push((range.clone(), value(header::IF_RANGE)));
+
+                        let Some(range) = range else {
+                            // Half the body, then the connection drops.
+                            let first = Bytes::from(body[..half].to_vec());
+                            let chunks = futures_util::stream::unfold(0, move |step| {
+                                let first = first.clone();
+                                async move {
+                                    match step {
+                                        0 => Some((Ok::<_, std::io::Error>(first), 1)),
+                                        1 => {
+                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                            Some((Err(std::io::Error::other("dropped")), 2))
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            });
+                            return Response::builder()
+                                .header(header::CONTENT_LENGTH, body.len())
+                                .header(header::ETAG, "\"v1\"")
+                                .body(Body::from_stream(chunks))
+                                .unwrap();
+                        };
+
+                        let start: usize = range
+                            .strip_prefix("bytes=")
+                            .and_then(|range| range.strip_suffix('-'))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{}/{}", body.len() - 1, body.len()),
+                            )
+                            .header(header::ETAG, "\"v1\"")
+                            .body(Body::from(body[start..].to_vec()))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.vma.zst");
+        let jobs = Jobs::new(std::sync::Arc::new(
+            crate::panel::settings::testing::config(crate::config::Mode::Agent),
+        ));
+        let mut spec = spec();
+        spec.url = format!("http://{address}/a?token=secret-token");
+
+        let digest = download(&jobs, "job", &spec, &Cancel::never(), &archive)
+            .await
+            .unwrap();
+
+        assert_eq!(digest, hex::encode(Sha256::digest(&body)));
+        assert_eq!(std::fs::read(&archive).unwrap(), body);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0], (None, None));
+        let (range, if_range) = &seen[1];
+        let resumed_at: usize = range
+            .as_deref()
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.strip_suffix('-'))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(resumed_at > 0, "{seen:?}");
+        assert_eq!(if_range.as_deref(), Some("\"v1\""));
+    }
+
+    /// A migration URL's token reads the guest's whole disk. Errors go to the
+    /// journal and back to the panel, so they must not carry it.
+    #[tokio::test]
+    async fn a_failed_download_does_not_repeat_the_token() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+
+        let mut spec = spec();
+        spec.url = format!("http://{address}/artifacts/x?token=secret-token");
+        let error = client(&spec)
+            .unwrap()
+            .get(&spec.url)
+            .send()
+            .await
+            .map_err(|error| download_error(&spec, error))
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(!message.contains("secret-token"), "{message}");
+        assert!(message.contains("/artifacts/x"), "{message}");
+        assert_eq!(
+            redacted("https://a.example.com/x?token=t#f"),
+            "https://a.example.com/x"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_only_ever_destroys_a_template() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("4001.conf"), "name: debian\ntemplate: 1\n").unwrap();
+        std::fs::write(
+            dir.path().join("4002.conf"),
+            "name: customer\nmemory: 2048\n[snap]\ntemplate: 1\n",
+        )
+        .unwrap();
+
+        assert!(ensure_template(dir.path(), 4001).await.is_ok());
+
+        let error = ensure_template(dir.path(), 4002).await.unwrap_err();
+        assert!(error.to_string().contains("not a template"), "{error}");
+
+        let error = ensure_template(dir.path(), 4003).await.unwrap_err();
+        assert!(error.to_string().contains("not on this node"), "{error}");
+    }
+
+    /// A node with stand-in `qmrestore` and `qm`, and the guest configs they
+    /// work on. `qm` keeps its arguments, and `qm destroy` removes the config.
+    #[cfg(unix)]
+    struct RestoreNode {
+        dir: tempfile::TempDir,
+        jobs: Jobs,
+    }
+
+    #[cfg(unix)]
+    impl RestoreNode {
+        fn new(qmrestore: &str, qm: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let guests = dir.path().join("qemu-server");
+            std::fs::create_dir_all(&guests).unwrap();
+            let tool = |name: &str, body: String| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path.display().to_string()
+            };
+            let guests_dir = guests.display();
+            let calls = dir.path().join("qm.calls").display().to_string();
+            let qmrestore = tool(
+                "qmrestore",
+                qmrestore.replace("$GUESTS", &guests_dir.to_string()),
+            );
+            let qm = tool(
+                "qm",
+                format!(
+                    "echo \"$*\" >> {calls}\n\
+                     if [ \"$1\" = destroy ]; then rm -f {guests_dir}/$2.conf; fi\n{qm}"
+                ),
+            );
+
+            let mut config = crate::panel::settings::testing::config(crate::config::Mode::Agent);
+            config.agent.qmrestore_path = qmrestore;
+            config.agent.qm_path = qm;
+            config.agent.qemu_config_dir = guests_dir.to_string();
+
+            Self {
+                jobs: Jobs::new(std::sync::Arc::new(config)),
+                dir,
+            }
+        }
+
+        async fn restore(&self, finalize_as_template: bool) -> Result<()> {
+            let mut spec = spec();
+            spec.vmid = 9000;
+            spec.finalize_as_template = finalize_as_template;
+            restore(
+                &self.jobs,
+                "job",
+                &spec,
+                &Cancel::never(),
+                &self.dir.path().join("archive.vma.zst"),
+            )
+            .await
+        }
+
+        fn guest_exists(&self) -> bool {
+            self.dir.path().join("qemu-server/9000.conf").exists()
+        }
+
+        fn qm_calls(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("qm.calls")).unwrap_or_default()
+        }
+    }
+
+    /// A failed restore leaves a stub config, which would keep the VMID from
+    /// the panel's next attempt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removes_the_guest_a_failed_restore_left_behind() {
+        let node = RestoreNode::new(
+            "echo 'memory: 128' > $GUESTS/9000.conf\necho 'interrupted by signal' >&2\nexit 1",
+            "",
+        );
+
+        assert!(node.restore(false).await.is_err());
+
+        assert!(!node.guest_exists());
+        assert_eq!(node.qm_calls(), "destroy 9000 --skiplock 1\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removes_a_guest_that_could_not_be_made_a_template() {
+        let node = RestoreNode::new(
+            "echo 'name: debian' > $GUESTS/9000.conf",
+            "if [ \"$1\" = template ]; then echo 'disk busy' >&2; exit 1; fi",
+        );
+
+        assert!(node.restore(true).await.is_err());
+
+        assert!(!node.guest_exists());
+        assert!(node.qm_calls().ends_with("destroy 9000 --skiplock 1\n"));
+    }
+
+    /// Another guest took the VMID after the check, and `qmrestore` refused
+    /// to touch it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaves_a_guest_that_took_the_vmid_first() {
+        let node = RestoreNode::new(
+            "echo 'name: customer' > $GUESTS/9000.conf\n\
+             echo \"unable to restore VM 9000 - VM 9000 already exists on node 'pve1'\" >&2\nexit 1",
+            "",
+        );
+
+        assert!(node.restore(false).await.is_err());
+
+        assert!(node.guest_exists());
+        assert_eq!(node.qm_calls(), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keeps_a_restored_template() {
+        let node = RestoreNode::new("echo 'name: debian' > $GUESTS/9000.conf", "");
+
+        node.restore(true).await.unwrap();
+
+        assert!(node.guest_exists());
+        assert_eq!(node.qm_calls(), "template 9000\n");
     }
 }

@@ -161,22 +161,20 @@ impl Artifacts {
         expired.len()
     }
 
-    /// Clear the export root of anything a previous run left behind.
+    /// Clear the export root of the exports a previous run left behind.
     ///
-    /// Only the root: an export written into an admin's own storage is theirs,
-    /// and a startup that deleted from it would be deleting backups.
+    /// Only the per-artifact directories Anchor created: whatever else is in
+    /// the root is not Anchor's, and an export written into an admin's own
+    /// storage is theirs too. A startup that deleted from either would be
+    /// deleting backups.
     pub async fn clear_root(&self) {
-        match tokio::fs::remove_dir_all(&self.root).await {
-            Ok(()) => tracing::info!(
+        let removed = super::remove_leftovers(&self.root).await;
+        if removed > 0 {
+            tracing::info!(
                 dir = %self.root.display(),
+                removed,
                 "cleared exports left by a previous run"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(
-                dir = %self.root.display(),
-                %error,
-                "could not clear the export directory"
-            ),
+            );
         }
     }
 
@@ -403,18 +401,36 @@ mod tests {
     #[tokio::test]
     async fn clearing_the_root_removes_orphans_from_a_previous_run() {
         let root = tempfile::tempdir().unwrap();
-        let orphan = root.path().join("exports");
-        tokio::fs::create_dir_all(orphan.join("some-id"))
+        let orphan = root.path().join(Artifacts::allocate_id());
+        tokio::fs::create_dir_all(&orphan).await.unwrap();
+        tokio::fs::write(orphan.join("archive.vma.zst"), b"stale")
             .await
             .unwrap();
-        tokio::fs::write(orphan.join("some-id/archive.vma.zst"), b"stale")
-            .await
-            .unwrap();
-        let artifacts = Artifacts::new(&orphan, Duration::from_secs(600));
+        let artifacts = Artifacts::new(root.path(), Duration::from_secs(600));
 
         artifacts.clear_root().await;
 
         assert!(!orphan.exists());
+        assert!(root.path().exists());
+    }
+
+    /// An admin can point `export_dir` at a storage's dump directory. The
+    /// backups in it are not Anchor's to delete.
+    #[tokio::test]
+    async fn clearing_the_root_leaves_what_anchor_did_not_create() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root
+            .path()
+            .join("vzdump-qemu-101-2026_12_01-00_00_00.vma.zst");
+        let folder = root.path().join("keep");
+        tokio::fs::write(&backup, b"backup").await.unwrap();
+        tokio::fs::create_dir_all(&folder).await.unwrap();
+        let artifacts = Artifacts::new(root.path(), Duration::from_secs(600));
+
+        artifacts.clear_root().await;
+
+        assert!(backup.exists());
+        assert!(folder.exists());
     }
 
     #[tokio::test]

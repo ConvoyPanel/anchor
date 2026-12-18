@@ -1,31 +1,62 @@
-use std::{collections::HashMap, io::ErrorKind, path::Path};
+use std::{collections::HashMap, io::ErrorKind, path::Path, time::Duration};
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
+use axum::{
+    body::Bytes,
+    extract::ws::{CloseFrame, Message, WebSocket, close_code},
+};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     process::Command,
+    sync::mpsc,
+    task::JoinHandle,
+    time::Instant,
 };
 
-use super::heartbeat;
+use super::{MAX_SESSION, heartbeat};
 use crate::{
     config::Config,
     error::{Error, Result},
     protocol::ConsoleTarget,
 };
 
+/// What a browser is told when a session reaches [`MAX_SESSION`].
+const SESSION_LIMIT_REASON: &str = "Console sessions end after 12 hours. Reconnect to continue.";
+
+/// How a session that did not fail came to an end.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Normally,
+    /// It reached [`MAX_SESSION`].
+    Expired,
+}
+
 pub async fn serve(mut socket: WebSocket, config: &Config, target: ConsoleTarget) -> Result<()> {
+    // A session's token is checked once, when it opens. The limit is what
+    // makes a session go back to the panel, which checks again whether this
+    // user may still see this server.
+    let deadline = Instant::now() + MAX_SESSION;
     let outcome = match target {
         // VNC keeps going through `qm`, and must: the socket is password
         // protected and only Proxmox can install that password (QMP
         // `set_password`, expiring after 30s). There is no way to answer the
         // prompt without it.
         ConsoleTarget::QemuVnc { vm_id, password } => {
-            serve_qm(&mut socket, config, vm_id, "vncproxy", Some(&password)).await
+            serve_qm(
+                &mut socket,
+                config,
+                vm_id,
+                "vncproxy",
+                Some(&password),
+                deadline,
+            )
+            .await
         }
-        ConsoleTarget::QemuTerminal { vm_id } => serve_terminal(&mut socket, config, vm_id).await,
+        ConsoleTarget::QemuTerminal { vm_id } => {
+            serve_terminal(&mut socket, config, vm_id, deadline).await
+        }
     };
 
     // Every session ends with a close frame, success or failure. A dropped
@@ -33,9 +64,13 @@ pub async fn serve(mut socket: WebSocket, config: &Config, target: ConsoleTarget
     // a network fault, which is precisely the ambiguity that made console
     // failures unreadable.
     let frame = match &outcome {
-        Ok(()) => CloseFrame {
+        Ok(Ended::Normally) => CloseFrame {
             code: close_code::NORMAL,
             reason: "the console session ended".into(),
+        },
+        Ok(Ended::Expired) => CloseFrame {
+            code: close_code::NORMAL,
+            reason: SESSION_LIMIT_REASON.into(),
         },
         Err(error) => CloseFrame {
             code: close_code::ERROR,
@@ -44,7 +79,7 @@ pub async fn serve(mut socket: WebSocket, config: &Config, target: ConsoleTarget
     };
     let _ = socket.send(Message::Close(Some(frame))).await;
 
-    outcome
+    outcome.map(drop)
 }
 
 async fn serve_qm(
@@ -53,7 +88,8 @@ async fn serve_qm(
     vm_id: u32,
     command: &str,
     vnc_password: Option<&str>,
-) -> Result<()> {
+    deadline: Instant,
+) -> Result<Ended> {
     let mut process = Command::new(&config.agent.qm_path);
     process
         .arg(command)
@@ -86,7 +122,7 @@ async fn serve_qm(
         message
     });
 
-    let bridge_end = bridge(socket, stdout, stdin).await;
+    let bridge_end = bridge(socket, stdout, stdin, deadline).await;
 
     // The session is over. Signal the child and reap it for a deterministic exit
     // status instead of racing try_wait() against the process actually exiting.
@@ -113,7 +149,8 @@ async fn serve_qm(
         }
         // Either the process exited cleanly, or the client went away and we tore
         // the process down ourselves; neither is an error.
-        BridgeEnd::ProcessClosed | BridgeEnd::ClientClosed => Ok(()),
+        BridgeEnd::ProcessClosed | BridgeEnd::ClientClosed => Ok(Ended::Normally),
+        BridgeEnd::Expired => Ok(Ended::Expired),
     }
 }
 
@@ -136,7 +173,12 @@ const SERIAL_INTERFACES: [&str; 4] = ["serial0", "serial1", "serial2", "serial3"
 /// Unlike VNC there is nothing to arrange first: no password, no QMP, no state
 /// Proxmox owns. The cost is depending on the config keys and the chardev path,
 /// both mirrored from `qm.pm` below.
-async fn serve_terminal(socket: &mut WebSocket, config: &Config, vm_id: u32) -> Result<()> {
+async fn serve_terminal(
+    socket: &mut WebSocket,
+    config: &Config,
+    vm_id: u32,
+    deadline: Instant,
+) -> Result<Ended> {
     let path = Path::new(&config.agent.qemu_config_dir).join(format!("{vm_id}.conf"));
     let vm_config = fs::read_to_string(&path).await.map_err(|error| {
         Error::Console(match error.kind() {
@@ -167,9 +209,10 @@ async fn serve_terminal(socket: &mut WebSocket, config: &Config, vm_id: u32) -> 
 
     let (reader, writer) = stream.into_split();
 
-    bridge(socket, reader, writer).await?;
-
-    Ok(())
+    Ok(match bridge(socket, reader, writer, deadline).await? {
+        BridgeEnd::Expired => Ended::Expired,
+        BridgeEnd::ProcessClosed | BridgeEnd::ClientClosed => Ended::Normally,
+    })
 }
 
 /// The first serial interface backed by a host socket, matching the selection
@@ -228,51 +271,102 @@ enum BridgeEnd {
     ProcessClosed,
     /// The WebSocket client disconnected or stopped answering keepalives.
     ClientClosed,
+    /// The session reached [`MAX_SESSION`].
+    Expired,
+}
+
+/// How many client frames may wait for the console to take them. A guest that
+/// stops reading its serial port leaves them here, and once this is full the
+/// client's input waits too, while output, keepalives and a close still go
+/// through.
+const INPUT_QUEUE: usize = 64;
+
+/// How long the input already sent gets to reach the console once the client
+/// has gone.
+const INPUT_DRAIN: Duration = Duration::from_secs(1);
+
+/// Aborts the task it holds when dropped.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Pump bytes between a WebSocket client and a console process until one side
 /// hangs up. The socket is taken as a generic [`Stream`]/[`Sink`] (which the
 /// real [`WebSocket`] satisfies) so the keepalive and teardown logic can be
 /// exercised by tests with an in-memory socket.
-async fn bridge<S, R, W>(socket: &mut S, mut reader: R, mut writer: W) -> Result<BridgeEnd>
+///
+/// Input goes to the console from a task of its own. Written inline, one
+/// write to a guest that had stopped reading its serial port blocked this
+/// loop: no output, no keepalive, and a client's close never noticed, for as
+/// long as the guest stayed stuck.
+async fn bridge<S, R, W>(
+    socket: &mut S,
+    mut reader: R,
+    writer: W,
+    deadline: Instant,
+) -> Result<BridgeEnd>
 where
     S: Stream<Item = std::result::Result<Message, axum::Error>>
         + Sink<Message, Error = axum::Error>
         + Unpin,
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
+    let (input, mut queued) = mpsc::channel::<Bytes>(INPUT_QUEUE);
+    let mut writing = AbortOnDrop(tokio::spawn(async move {
+        let mut writer = writer;
+        while let Some(data) = queued.recv().await {
+            writer.write_all(&data).await?;
+        }
+        writer.flush().await
+    }));
+
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut heartbeat = heartbeat();
     // Cleared each time we send a keepalive ping and set again on any inbound
     // frame (including the pong). A full interval with no client traffic means
     // the peer is gone, even if the underlying socket never signalled a close.
     let mut client_responsive = true;
+    let expired = tokio::time::sleep_until(deadline);
+    tokio::pin!(expired);
 
-    loop {
+    let end = loop {
         tokio::select! {
-            message = socket.next() => {
+            message = socket.next(), if input.capacity() > 0 => {
                 let Some(message) = message else {
-                    return Ok(BridgeEnd::ClientClosed);
+                    break BridgeEnd::ClientClosed;
                 };
                 let message = message.map_err(|error| Error::Console(error.to_string()))?;
                 client_responsive = true;
                 match message {
                     Message::Binary(data) => {
                         tracing::trace!(byte_count = data.len(), "forwarding WebSocket bytes to console");
-                        writer.write_all(&data).await?;
+                        let _ = input.try_send(data);
                     }
                     Message::Text(data) => {
                         tracing::trace!(byte_count = data.len(), "forwarding WebSocket text to console");
-                        writer.write_all(data.as_bytes()).await?;
+                        let _ = input.try_send(Bytes::copy_from_slice(data.as_bytes()));
                     }
                     Message::Ping(data) => socket.send(Message::Pong(data)).await?,
                     Message::Pong(_) => {}
-                    Message::Close(_) => return Ok(BridgeEnd::ClientClosed),
+                    Message::Close(_) => break BridgeEnd::ClientClosed,
                 }
             },
+            // The queue is full: wake when the console takes something.
+            _ = input.reserve(), if input.capacity() == 0 => {},
+            written = &mut writing.0 => {
+                return match written {
+                    Ok(Ok(())) => Ok(BridgeEnd::ProcessClosed),
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(error) => Err(Error::Console(error.to_string())),
+                };
+            },
             read = reader.read(&mut buffer) => match read? {
-                0 => return Ok(BridgeEnd::ProcessClosed),
+                0 => break BridgeEnd::ProcessClosed,
                 count => {
                     tracing::trace!(byte_count = count, "forwarding console bytes to WebSocket");
                     socket.send(Message::Binary(buffer[..count].to_vec().into())).await?;
@@ -281,13 +375,24 @@ where
             _ = heartbeat.tick() => {
                 if !client_responsive {
                     tracing::debug!("closing console session: client stopped answering keepalives");
-                    return Ok(BridgeEnd::ClientClosed);
+                    break BridgeEnd::ClientClosed;
                 }
                 client_responsive = false;
                 socket.send(Message::Ping(Vec::new().into())).await?;
             },
+            () = &mut expired => {
+                tracing::info!(limit = MAX_SESSION.as_secs(), "closing console session: it reached the time limit");
+                break BridgeEnd::Expired;
+            },
         }
-    }
+    };
+
+    // Whatever the client typed just before it went still reaches the
+    // console, if the console takes it promptly.
+    drop(input);
+    let _ = tokio::time::timeout(INPUT_DRAIN, &mut writing.0).await;
+
+    Ok(end)
 }
 
 #[cfg(test)]
@@ -362,6 +467,64 @@ mod tests {
         }
     }
 
+    fn far_off() -> Instant {
+        Instant::now() + MAX_SESSION
+    }
+
+    /// A guest that stops reading its serial port must not stop the session
+    /// from noticing that the client has gone.
+    #[tokio::test]
+    async fn a_console_that_stops_reading_does_not_wedge_the_session() {
+        let (inbound, inbound_rx) = unbounded_channel();
+        let (outbound, _outbound_rx) = unbounded_channel();
+        let mut socket = TestSocket {
+            inbound: inbound_rx,
+            outbound,
+        };
+        // Takes 16 bytes and then nothing more, like a full UART.
+        let (_stuck, writer) = duplex(16);
+        let (_idle, reader) = duplex(64);
+
+        for _ in 0..4 {
+            inbound
+                .send(Ok(Message::Binary(vec![b'x'; 1024].into())))
+                .unwrap();
+        }
+        inbound.send(Ok(Message::Close(None))).unwrap();
+
+        let end = timeout(
+            Duration::from_secs(5),
+            bridge(&mut socket, reader, writer, far_off()),
+        )
+        .await
+        .expect("the bridge should notice the close")
+        .unwrap();
+
+        assert!(matches!(end, BridgeEnd::ClientClosed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ends_a_session_at_the_time_limit() {
+        let (_inbound, inbound_rx) = unbounded_channel();
+        let (outbound, _outbound_rx) = unbounded_channel();
+        let mut socket = TestSocket {
+            inbound: inbound_rx,
+            outbound,
+        };
+        let (_process, reader) = duplex(64);
+
+        let end = bridge(
+            &mut socket,
+            reader,
+            sink(),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(end, BridgeEnd::Expired));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disconnects_a_client_that_stops_answering_keepalives() {
         // Hold the inbound sender so the socket never reports a close; the only
@@ -375,7 +538,9 @@ mod tests {
         // A reader that never yields data or EOF (its write half stays open).
         let (_process, reader) = duplex(64);
 
-        let end = bridge(&mut socket, reader, sink()).await.unwrap();
+        let end = bridge(&mut socket, reader, sink(), far_off())
+            .await
+            .unwrap();
 
         assert!(matches!(end, BridgeEnd::ClientClosed));
         let mut pinged = false;
@@ -401,7 +566,9 @@ mod tests {
             .unwrap();
         inbound.send(Ok(Message::Close(None))).unwrap();
 
-        let end = bridge(&mut socket, reader, writer).await.unwrap();
+        let end = bridge(&mut socket, reader, writer, far_off())
+            .await
+            .unwrap();
 
         assert!(matches!(end, BridgeEnd::ClientClosed));
         let mut received = [0_u8; 5];
@@ -799,6 +966,7 @@ mod tests {
         let listener = TlsListener::new(
             tcp,
             std::sync::Arc::new(certificates.server_config().unwrap()),
+            crate::server::Gate::new(),
         )
         .unwrap();
         let router = crate::api::router(config);

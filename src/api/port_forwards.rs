@@ -28,6 +28,7 @@ pub async fn replace(
     if !state.config.agent.port_forwards_enabled {
         return Err(Error::PortForwardsDisabled);
     }
+    state.replay.admit(&claims)?;
 
     let body = read_body(&headers, body, MAX_BODY_BYTES, || {
         Error::PortForwardsTooLarge(MAX_BODY_BYTES)

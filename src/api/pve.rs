@@ -51,6 +51,7 @@ pub async fn forward(
     check_path(path)?;
 
     let proxy = state.pve.as_deref().ok_or(Error::ProxmoxTokenMissing)?;
+    state.replay.admit(&claims)?;
 
     // Read only once the token has checked out, so a caller without one cannot
     // make this node buffer anything.

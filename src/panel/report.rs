@@ -164,6 +164,18 @@ async fn read_trimmed(path: &str) -> Option<String> {
 /// It points at `nodes/<name>`, and that name is what every `qm` path and
 /// cluster message is keyed by -- so it is what the panel's `nodes.name` has to
 /// match exactly.
+/// This node's Proxmox name: where `/etc/pve/local` points, or the short host
+/// name when it points nowhere.
+pub async fn node_name(local: &Path) -> Option<String> {
+    match pve_node_name(local).await {
+        Some(name) => Some(name),
+        None => read_trimmed("/proc/sys/kernel/hostname")
+            .await
+            .as_deref()
+            .and_then(short_hostname),
+    }
+}
+
 async fn pve_node_name(local: &Path) -> Option<String> {
     let target = tokio::fs::read_link(local).await.ok()?;
 

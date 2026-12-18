@@ -22,8 +22,8 @@ use crate::{
     console,
     error::{Error, Result},
     protocol::{
-        PROTOCOL_MAX, PROTOCOL_MIN, SESSION_PROTOCOL_PREFIX, SchemaRequest, TemplateAction,
-        WEBSOCKET_PROTOCOL, decode_schema, decode_session, decode_template,
+        PROTOCOL_MAX, PROTOCOL_MIN, ReplayGuard, SESSION_PROTOCOL_PREFIX, SchemaRequest,
+        TemplateAction, WEBSOCKET_PROTOCOL, decode_schema, decode_session, decode_template,
     },
     pve::{
         proxy::PveProxy,
@@ -38,6 +38,8 @@ pub(crate) struct AppState {
     jobs: Jobs,
     /// `None` on a relay, and on an agent without a Proxmox API token.
     pve: Option<Arc<PveProxy>>,
+    /// The ids of the tokens the routes that change something have taken.
+    replay: Arc<ReplayGuard>,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,7 +146,15 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             if config.agent.snippets_enabled {
                 capabilities.push(SNIPPETS_CAPABILITY);
             }
-            if config.agent.proxmox_token.is_some() {
+            // Only a token a header can carry: the proxy is not built with
+            // any other, and the panel must not be told it can manage a node
+            // whose every call would be refused.
+            if config
+                .agent
+                .proxmox_token
+                .as_ref()
+                .is_some_and(|token| token.usable())
+            {
                 capabilities.push(PVE_PROXY_CAPABILITY);
             }
             if config.agent.port_forwards_enabled {
@@ -223,6 +233,7 @@ pub fn build(config: Arc<Config>) -> (Router, Jobs) {
             config,
             jobs: jobs.clone(),
             pve,
+            replay: Arc::default(),
         })
         .layer(tower_http::request_id::SetRequestIdLayer::new(
             axum::http::HeaderName::from_static("x-request-id"),
@@ -274,6 +285,7 @@ async fn start_install(
     let claims = decode_template(bearer(&headers)?, &state.config)?;
     ensure_agent(&state)?;
 
+    state.replay.admit(&claims)?;
     let TemplateAction::Install(spec) = claims.template else {
         return Err(Error::InvalidSession);
     };
@@ -291,6 +303,7 @@ async fn start_export(
     let claims = decode_template(bearer(&headers)?, &state.config)?;
     ensure_agent(&state)?;
 
+    state.replay.admit(&claims)?;
     let TemplateAction::Export(spec) = claims.template else {
         return Err(Error::InvalidSession);
     };
@@ -331,6 +344,8 @@ fn authorise_job(state: &AppState, headers: &HeaderMap, id: &str, action: JobAct
     let claims = decode_template(bearer(headers)?, &state.config)?;
     ensure_agent(state)?;
 
+    // A status poll changes nothing, so only a cancel is taken once.
+    let cancelling = matches!(action, JobAction::Cancel);
     let job = match (&claims.template, action) {
         (TemplateAction::Status { job }, JobAction::Status) => job,
         (TemplateAction::Cancel { job }, JobAction::Cancel) => job,
@@ -339,6 +354,9 @@ fn authorise_job(state: &AppState, headers: &HeaderMap, id: &str, action: JobAct
 
     if job != id {
         return Err(Error::InvalidSession);
+    }
+    if cancelling {
+        state.replay.admit(&claims)?;
     }
 
     Ok(())
@@ -409,6 +427,8 @@ async fn console_session(
         Mode::Relay if claims.relay.is_none() => return Err(Error::InvalidMode("relay".into())),
         _ => {}
     }
+    // The panel mints a token for each connection it opens.
+    state.replay.admit(&claims)?;
 
     Ok(ws
         .protocols([WEBSOCKET_PROTOCOL])
@@ -493,7 +513,7 @@ mod tests {
             "aud": audience,
             "exp": now() + 60,
             "iat": now(),
-            "jti": "job_1",
+            "jti": uuid::Uuid::new_v4().to_string(),
             "protocol": PROTOCOL_MAX,
             "template": template,
         });
@@ -1463,7 +1483,7 @@ esac
             "aud": audience,
             "exp": now() + 60,
             "iat": now(),
-            "jti": "snippet_1",
+            "jti": uuid::Uuid::new_v4().to_string(),
             "protocol": PROTOCOL_MAX,
             "snippet": snippet,
         });
@@ -2125,7 +2145,7 @@ esac
             "aud": "anchor_1",
             "exp": now() + 60,
             "iat": now(),
-            "jti": "pve_1",
+            "jti": uuid::Uuid::new_v4().to_string(),
             "protocol": PROTOCOL_MAX,
             "pve": {
                 "method": method,
@@ -2389,7 +2409,7 @@ esac
             "aud": audience,
             "exp": now() + 60,
             "iat": now(),
-            "jti": "port_forwards_1",
+            "jti": uuid::Uuid::new_v4().to_string(),
             "protocol": PROTOCOL_MAX,
             "port_forwards": grant,
         });
@@ -2655,5 +2675,19 @@ esac
             "Anchor could not complete this request"
         );
         assert!(!node.nft.state_path().exists());
+    }
+
+    /// A token is for one request. Sent again, the same change is refused.
+    #[tokio::test]
+    async fn refuses_a_token_that_was_already_used() {
+        let node = ForwardNode::new();
+        let token = port_forward_token(digest_of(FORWARDS), "anchor_1");
+
+        let first = node.send(put_forwards(Some(token.clone()), FORWARDS)).await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let again = node.send(put_forwards(Some(token), FORWARDS)).await;
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(node.nft.scripts().len(), 1);
     }
 }

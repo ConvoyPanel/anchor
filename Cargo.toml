@@ -14,9 +14,15 @@ axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 hex = "0.4"
+# kill(2), to ask vzdump and qmrestore to stop with SIGTERM. tokio only sends
+# SIGKILL, which skips their cleanup. Already in the tree through tokio.
+libc = "0.2"
 # Already in the tree through axum and reqwest. Named for `ext::ReasonPhrase`,
 # which carries Proxmox's error messages through the API forwarding.
-hyper = { version = "1", default-features = false, features = ["http1"] }
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+# Also already in the tree through axum. Anchor serves connections with it
+# itself rather than through `axum::serve`, which has no header-read timeout.
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
 jsonwebtoken = "9.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
 # ring only, never the aws-lc-rs default: reqwest and tokio-tungstenite already

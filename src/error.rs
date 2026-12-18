@@ -12,6 +12,8 @@ pub enum Error {
     InvalidSession,
     #[error("session is not valid for this Anchor installation")]
     InvalidAudience,
+    #[error("this token has already been used")]
+    TokenReused,
     #[error("unsupported protocol version {0}")]
     UnsupportedProtocol(u16),
     #[error("this session cannot be handled in {0} mode")]
@@ -28,6 +30,10 @@ pub enum Error {
     UnknownArtifact,
     #[error("the template install was cancelled")]
     TemplateCancelled,
+    /// Anchor is stopping and takes no new jobs. The panel can try again once
+    /// it is back.
+    #[error("Anchor is shutting down and is not starting new jobs")]
+    ShuttingDown,
     /// Carries the operational failures of both pipelines: a taken VMID, a
     /// `qmrestore` that exited non-zero, a `vzdump` that did the same. The
     /// message is written for an admin to read verbatim.
@@ -124,7 +130,9 @@ pub enum Error {
 impl IntoResponse for Error {
     fn into_response(self) -> axum::response::Response {
         let status = match self {
-            Self::InvalidSession | Self::InvalidAudience => StatusCode::UNAUTHORIZED,
+            Self::InvalidSession | Self::InvalidAudience | Self::TokenReused => {
+                StatusCode::UNAUTHORIZED
+            }
             Self::UnsupportedProtocol(_)
             | Self::InvalidMode(_)
             | Self::Template(_)
@@ -145,6 +153,7 @@ impl IntoResponse for Error {
             | Self::ProxmoxBodyTooLarge(_)
             | Self::PortForwardsTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ProxmoxUnreachable(_) => StatusCode::BAD_GATEWAY,
+            Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
 

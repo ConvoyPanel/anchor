@@ -187,6 +187,94 @@ pub async fn replace(agent: &AgentConfig, forwards: &PortForwards, body: &[u8]) 
     })
 }
 
+/// How often Anchor checks that its table is still in the kernel.
+const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Apply the saved set when Anchor starts, then keep it applied.
+///
+/// The table lives only in the kernel, and more than a reboot takes it away:
+/// `nftables.service` starts by flushing the whole ruleset, and so does
+/// anyone running `nft flush ruleset` by hand. The forwards would then stay
+/// gone until the panel next changed them. So every [`CHECK_INTERVAL`] the
+/// table is looked for, and the saved set applied again when it is missing.
+pub async fn keep_applied(config: Arc<Config>) {
+    if config.mode != Mode::Agent || !config.agent.port_forwards_enabled {
+        return;
+    }
+
+    restore(Arc::clone(&config)).await;
+
+    let mut ticker = tokio::time::interval(CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    let mut failing = false;
+    loop {
+        ticker.tick().await;
+        match reconcile(&config.agent).await {
+            Ok(Some(applied)) => {
+                tracing::warn!(
+                    applied,
+                    "the port forward table was gone; applied the saved forwards again"
+                );
+                failing = false;
+            }
+            Ok(None) => failing = false,
+            // Once, not every minute, until it works again.
+            Err(error) if !failing => {
+                tracing::warn!(%error, "could not check the port forwards are still applied");
+                failing = true;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Apply the saved set if the table is missing. `Some` with the number of
+/// forwards when it was applied, `None` when there was nothing to do.
+async fn reconcile(agent: &AgentConfig) -> Result<Option<usize>> {
+    let _applying = APPLYING.lock().await;
+
+    let body = match tokio::fs::read(&agent.port_forwards_state_path).await {
+        Ok(body) => body,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let forwards = PortForwards::parse(&body)?;
+    // An empty set is no table at all.
+    if forwards.count() == 0 || table_present(agent).await? {
+        return Ok(None);
+    }
+
+    apply(agent, &forwards).await?;
+    Ok(Some(forwards.count()))
+}
+
+/// Whether Anchor's table is in the kernel: `nft list table` fails when it
+/// is not.
+async fn table_present(agent: &AgentConfig) -> Result<bool> {
+    let program = agent.nft_path.as_str();
+    let listed = tokio::time::timeout(
+        NFT_TIMEOUT,
+        Command::new(program)
+            .args(["list", "table", "ip", TABLE])
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .map_err(|_| {
+        Error::Nft(format!(
+            "{program} list table did not finish within {} seconds",
+            NFT_TIMEOUT.as_secs()
+        ))
+    })?
+    .map_err(|error| Error::Nft(format!("could not execute {program}: {error}")))?;
+
+    Ok(listed.success())
+}
+
 /// Apply the saved set again, once, when Anchor starts. Failure is logged and
 /// otherwise ignored: the listener is already up, and the panel's next change
 /// replaces the whole set anyway.
@@ -305,10 +393,15 @@ pub(crate) mod testing {
             let dir = tempfile::tempdir().unwrap();
             let nft = dir.path().join("nft");
             let body = body.replace("{dir}", &dir.path().display().to_string());
+            let dir_path = dir.path().display().to_string();
             std::fs::write(
                 &nft,
                 format!(
                     "#!/bin/sh\n\
+                     if [ \"$1\" = \"list\" ]; then\n  \
+                       [ -f '{dir_path}/table' ]\n  \
+                       exit $?\n\
+                     fi\n\
                      if [ \"$#\" -ne 2 ] || [ \"$1\" != \"-f\" ] || [ \"$2\" != \"-\" ]; then\n  \
                        echo \"unexpected arguments: $*\" >&2\n  \
                        exit 2\n\
@@ -737,5 +830,39 @@ mod tests {
 
         restore(agent_config(&nft, Mode::Agent)).await;
         assert_eq!(nft.scripts().len(), 1);
+    }
+
+    fn save(nft: &FakeNft, body: &[u8]) {
+        std::fs::create_dir_all(nft.state_path().parent().unwrap()).unwrap();
+        std::fs::write(nft.state_path(), body).unwrap();
+    }
+
+    /// `nftables.service` flushes the whole ruleset when it starts. The saved
+    /// set goes back without waiting for the panel.
+    #[tokio::test]
+    async fn applies_the_saved_set_again_when_the_table_is_gone() {
+        let nft = FakeNft::recording();
+        save(
+            &nft,
+            br#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#,
+        );
+
+        assert_eq!(reconcile(&nft.agent()).await.unwrap(), Some(1));
+        assert_eq!(nft.scripts().len(), 1);
+
+        // Present: nothing to do.
+        std::fs::write(nft.dir.path().join("table"), b"").unwrap();
+        assert_eq!(reconcile(&nft.agent()).await.unwrap(), None);
+        assert_eq!(nft.scripts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_missing_set_needs_no_table() {
+        let nft = FakeNft::recording();
+        assert_eq!(reconcile(&nft.agent()).await.unwrap(), None);
+
+        save(&nft, br#"{"forwards":[]}"#);
+        assert_eq!(reconcile(&nft.agent()).await.unwrap(), None);
+        assert!(nft.scripts().is_empty());
     }
 }

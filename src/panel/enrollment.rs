@@ -14,7 +14,7 @@ use crate::{
     error::{Error, Result},
     panel::{
         answer::Answering,
-        report::Report,
+        report::{self, Report},
         service::{Service, State, Systemd},
         settings,
     },
@@ -104,14 +104,18 @@ pub struct Host<'a, P, S> {
     /// Where an agent answers the panel's check while it waits for the reply.
     pub answer_on: SocketAddr,
     pub pve_local_dir: PathBuf,
+    /// This node's Proxmox name, which goes in the API token's name.
+    pub node: Option<String>,
 }
 
 pub async fn enroll(panel_url: Url, token: String, mode: Mode, path: PathBuf) -> Result<()> {
+    let pve_local_dir = PathBuf::from(default_pve_local_dir());
     let host = Host {
         pveum: &SystemPveum::default(),
         service: &Systemd,
         answer_on: AGENT_ADDRESS,
-        pve_local_dir: PathBuf::from(default_pve_local_dir()),
+        node: report::node_name(&pve_local_dir).await,
+        pve_local_dir,
     };
     let enrolled = enroll_with(&host, panel_url, token, mode, path).await?;
 
@@ -135,10 +139,15 @@ async fn enroll_with(
         .join("api/anchor/enroll")
         .map_err(|error| Error::Configuration(error.to_string()))?;
 
+    // What this host was enrolled with before, if anything. Its `[agent]`
+    // section is the admin's and is kept, and its token is the one this
+    // enrollment replaces.
+    let existing = read_existing(&path).await;
+
     // A relay is not on a Proxmox node, so it has no token to create. An agent
     // cannot do without one: the panel reaches this node's API only through it.
     let minted = match mode {
-        Mode::Agent => Some(pve_token::mint(host.pveum).await.map_err(|error| {
+        Mode::Agent => Some(pve_token::mint(host.pveum, host.node.as_deref()).await.map_err(|error| {
             Error::Pveum(format!(
                 "could not create the Proxmox API token Anchor calls this node's API with: {error}"
             ))
@@ -175,6 +184,13 @@ async fn enroll_with(
     }
     let saved = match registered {
         Ok(mut response) => {
+            // The panel sends no `[agent]` settings it means to impose, and an
+            // admin who turned exports or port forwards off here must not find
+            // them back on after enrolling again.
+            response.config.agent = existing
+                .as_ref()
+                .map(|existing| existing.agent.clone())
+                .unwrap_or_default();
             response.config.agent.proxmox_token = minted.as_ref().map(ApiToken::credential);
             save(&response.config, &path).await.map(|()| response)
         }
@@ -223,7 +239,13 @@ async fn enroll_with(
     // Only once this host is configured with the new token can the ones from
     // earlier enrollments of this host go.
     if let Some(minted) = &minted {
-        for failure in pve_token::retire_previous(host.pveum, minted).await {
+        let earlier = existing
+            .as_ref()
+            .and_then(|existing| existing.agent.proxmox_token.as_ref())
+            .map(|token| token.id.as_str());
+        for failure in
+            pve_token::retire_previous(host.pveum, minted, host.node.as_deref(), earlier).await
+        {
             eprintln!("warning: {failure}");
         }
     }
@@ -350,6 +372,14 @@ async fn register(endpoint: Url, token: String, mode: Mode) -> Result<Enrollment
     Ok(response.json::<EnrollmentResponse>().await?)
 }
 
+/// The configuration already at `path`, read without validating it: an
+/// enrollment is often how a broken one gets replaced, and all this needs from
+/// it is the `[agent]` section and the token.
+async fn read_existing(path: &Path) -> Option<Config> {
+    let contents = tokio::fs::read_to_string(path).await.ok()?;
+    toml::from_str(&contents).ok()
+}
+
 async fn save(config: &Config, path: &Path) -> Result<()> {
     config.validate()?;
     if path.parent().is_none() {
@@ -401,6 +431,7 @@ mod tests {
             service,
             answer_on: "127.0.0.1:0".parse().unwrap(),
             pve_local_dir: PathBuf::from("/nonexistent/pve/local"),
+            node: Some("pve1".into()),
         }
     }
 
@@ -455,7 +486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keeps_a_new_token_and_retires_the_old_one() {
+    async fn keeps_a_new_token_and_leaves_tokens_it_did_not_hold() {
         let (url, seen) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("anchor.toml");
@@ -490,7 +521,57 @@ mod tests {
                 .unwrap()
                 .contains(&json!("pve.proxy"))
         );
-        // The admin's own `convoy` token is never touched.
+        // The admin's own `convoy` token is never touched, and nor is
+        // `convoy-anchor-0badf00d`: this host's configuration never held it,
+        // so it may be another node's.
+        assert_eq!(
+            pveum.calls()[1..],
+            ["user token list root@pam --output-format json"]
+        );
+    }
+
+    /// Enrolling again replaces the token the configuration held, and keeps
+    /// the admin's `[agent]` settings.
+    #[tokio::test]
+    async fn enrolling_again_retires_the_held_token_and_keeps_agent_settings() {
+        let (url, _) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        tokio::fs::write(
+            &path,
+            "mode = \"agent\"\n\
+             installation_id = \"anchor_0\"\n\
+             secret = \"00000000000000000000000000000000\"\n\
+             panel_url = \"https://old.example.com\"\n\
+             [agent]\n\
+             exports_enabled = false\n\
+             port_forwards_enabled = false\n\
+             [agent.proxmox_token]\n\
+             id = \"root@pam!convoy-anchor-0badf00d\"\n\
+             secret = \"old\"\n",
+        )
+        .await
+        .unwrap();
+        let pveum = FakePveum::new(node);
+
+        enroll_with(
+            &host(&pveum, &FakeService::new(None)),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap();
+
+        let config = Config::load(&path).await.unwrap();
+        assert_eq!(config.installation_id, "anchor_1");
+        assert!(!config.agent.exports_enabled);
+        assert!(!config.agent.port_forwards_enabled);
+        assert_eq!(
+            config.agent.proxmox_token.unwrap().id,
+            format!("root@pam!{}", minted_name(&pveum))
+        );
         assert_eq!(
             pveum.calls()[1..],
             [
@@ -804,6 +885,7 @@ mod tests {
                 service: &service,
                 answer_on: probe,
                 pve_local_dir: pve.path().to_path_buf(),
+                node: Some("pve1".into()),
             },
             url,
             "key".into(),
@@ -845,6 +927,7 @@ mod tests {
                 service: &service,
                 answer_on: probe,
                 pve_local_dir: pve.path().to_path_buf(),
+                node: Some("pve1".into()),
             },
             url,
             "key".into(),

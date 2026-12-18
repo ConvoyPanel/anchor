@@ -20,7 +20,10 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use super::provider;
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    server::{Gate, Gated, pause_after},
+};
 
 /// How often the certificate is read again. An ACME renewal lands well before
 /// the old certificate expires, so the hour this can lag behind costs nothing,
@@ -169,16 +172,27 @@ impl ResolvesServerCert for Certificates {
 /// that stalled mid-handshake would stop every other connection being accepted
 /// behind it.
 pub struct TlsListener {
-    handshaken: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    handshaken: mpsc::Receiver<(TlsStream<Gated<TcpStream>>, SocketAddr)>,
     local_addr: SocketAddr,
     acceptor: JoinHandle<()>,
 }
 
 impl TlsListener {
-    pub fn new(listener: TcpListener, config: Arc<ServerConfig>) -> io::Result<Self> {
+    /// Every connection is admitted through `gate` before its handshake, so
+    /// a flood of half-open handshakes is bounded like everything else.
+    pub fn new(
+        listener: TcpListener,
+        config: Arc<ServerConfig>,
+        gate: Arc<Gate>,
+    ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (sender, handshaken) = mpsc::channel(64);
-        let acceptor = tokio::spawn(accept_loop(listener, TlsAcceptor::from(config), sender));
+        let acceptor = tokio::spawn(accept_loop(
+            listener,
+            TlsAcceptor::from(config),
+            gate,
+            sender,
+        ));
 
         Ok(Self {
             handshaken,
@@ -195,7 +209,7 @@ impl Drop for TlsListener {
 }
 
 impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = TlsStream<Gated<TcpStream>>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -215,26 +229,25 @@ impl axum::serve::Listener for TlsListener {
 async fn accept_loop(
     listener: TcpListener,
     acceptor: TlsAcceptor,
-    handshaken: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    gate: Arc<Gate>,
+    handshaken: mpsc::Sender<(TlsStream<Gated<TcpStream>>, SocketAddr)>,
 ) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
-                // The same policy as axum's own listener: an error about one
-                // connection is that connection's problem, anything else (out
-                // of file descriptors, say) is worth a pause before retrying.
-                if !is_connection_error(&error) {
-                    tracing::error!(%error, "could not accept a connection");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                pause_after(&error).await;
                 continue;
             }
+        };
+        let Some(pass) = gate.admit(peer) else {
+            continue;
         };
 
         let acceptor = acceptor.clone();
         let handshaken = handshaken.clone();
         tokio::spawn(async move {
+            let stream = Gated::new(stream, pass);
             match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                 Ok(Ok(stream)) => {
                     let _ = handshaken.send((stream, peer)).await;
@@ -244,15 +257,6 @@ async fn accept_loop(
             }
         });
     }
-}
-
-fn is_connection_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-    )
 }
 
 #[cfg(test)]
@@ -279,7 +283,7 @@ mod tests {
         let certificates = Certificates::load(dir).await.unwrap();
         let config = Arc::new(certificates.server_config().unwrap());
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listener = TlsListener::new(tcp, config).unwrap();
+        let listener = TlsListener::new(tcp, config, Gate::new()).unwrap();
         let address = axum::serve::Listener::local_addr(&listener).unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 

@@ -1,9 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncReadExt, process::Command, sync::Notify};
+use tokio::{io::AsyncReadExt, process::Command};
 
-use super::{JobStatus, Jobs, artifacts::Artifacts, command::run as run_command};
+use super::{
+    Cancel, JobStatus, Jobs,
+    artifacts::Artifacts,
+    command::{Stop, run as run_command},
+};
 use crate::{Error, Result, protocol::ExportSpec};
 
 /// How much of the archive is held in memory while it is hashed. A migration
@@ -16,7 +20,7 @@ const DIGEST_CHUNK: usize = 1024 * 1024;
 /// template install: a `vzdump` costs the node the same disk and the same I/O
 /// bandwidth as a `qmrestore`, so budgeting them separately would just let the
 /// two of them saturate the dump volume together.
-pub async fn run(jobs: &Jobs, id: &str, spec: &ExportSpec, cancel: &Notify) -> Result<()> {
+pub async fn run(jobs: &Jobs, id: &str, spec: &ExportSpec, cancel: &Cancel) -> Result<()> {
     validate(spec)?;
 
     // Fail before the dump, not after it. `vzdump` against a VMID this node
@@ -24,6 +28,7 @@ pub async fn run(jobs: &Jobs, id: &str, spec: &ExportSpec, cancel: &Notify) -> R
     // work, and its message is about a missing config file rather than about
     // the node the panel picked.
     ensure_guest_is_here(jobs, spec).await?;
+    ensure_stopped(jobs, spec).await?;
 
     let artifact_id = Artifacts::allocate_id();
 
@@ -60,7 +65,7 @@ async fn export(
     jobs: &Jobs,
     id: &str,
     spec: &ExportSpec,
-    cancel: &Notify,
+    cancel: &Cancel,
     artifact_id: &str,
     owned_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -69,6 +74,7 @@ async fn export(
 
     // The destination verifies this digest before it restores anything, so it
     // is computed here rather than trusted from either side's bookkeeping.
+    cancel.check()?;
     jobs.advance(id, JobStatus::Verifying);
     let size = tokio::fs::metadata(&archive).await?.len();
     let sha256 = digest(&archive, cancel).await?;
@@ -145,12 +151,41 @@ async fn ensure_guest_is_here(jobs: &Jobs, spec: &ExportSpec) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a guest that is running.
+///
+/// `--mode stop` shuts a running guest down for the dump and boots it again
+/// afterwards. For a migration that leaves the tenant's machine running here
+/// while the destination restores a copy of it, and every write it makes from
+/// then on is lost at cutover. The panel stops the guest before it asks, so a
+/// running one means that stop did not happen.
+///
+/// Read the way Proxmox itself decides (`PVE::QemuServer::Helpers`): a pid
+/// file whose process is still there.
+async fn ensure_stopped(jobs: &Jobs, spec: &ExportSpec) -> Result<()> {
+    let pidfile = Path::new(&jobs.config().agent.qemu_run_dir).join(format!("{}.pid", spec.vmid));
+    let Ok(contents) = tokio::fs::read_to_string(&pidfile).await else {
+        return Ok(());
+    };
+    let Ok(pid) = contents.trim().parse::<u32>() else {
+        return Ok(());
+    };
+
+    if tokio::fs::metadata(format!("/proc/{pid}")).await.is_ok() {
+        return Err(Error::Template(format!(
+            "VM {} is running. Stop it before exporting it",
+            spec.vmid
+        )));
+    }
+
+    Ok(())
+}
+
 /// Run `vzdump` and return the archive it wrote.
 async fn vzdump(
     jobs: &Jobs,
     id: &str,
     spec: &ExportSpec,
-    cancel: &Notify,
+    cancel: &Cancel,
     dumpdir: Option<&Path>,
 ) -> Result<PathBuf> {
     let program = jobs.config().agent.vzdump_path.clone();
@@ -186,7 +221,7 @@ async fn vzdump(
     }
 
     let mut announced = None;
-    run_command(&program, command, cancel, |line| {
+    run_command(&program, command, cancel, Stop::Terminate, |line| {
         if let Some(path) = parse_archive_path(line) {
             announced = Some(PathBuf::from(path));
         }
@@ -261,11 +296,11 @@ async fn scan(dir: &Path, suffix: &str) -> Option<PathBuf> {
 ///
 /// Never `read_to_end`: this is the file the whole feature exists to move, and
 /// it is measured in gigabytes.
-async fn digest(path: &Path, cancel: &Notify) -> Result<String> {
+async fn digest(path: &Path, cancel: &Cancel) -> Result<String> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; DIGEST_CHUNK];
-    let cancelled = cancel.notified();
+    let cancelled = cancel.cancelled();
     tokio::pin!(cancelled);
 
     loop {
@@ -447,7 +482,7 @@ mod tests {
         let body = vec![7u8; DIGEST_CHUNK + 4096];
         tokio::fs::write(&path, &body).await.unwrap();
 
-        let digest = digest(&path, &Notify::new()).await.unwrap();
+        let digest = digest(&path, &Cancel::never()).await.unwrap();
 
         assert_eq!(digest, hex::encode(Sha256::digest(&body)));
     }
@@ -676,16 +711,15 @@ mod tests {
         .await;
         let job = node.jobs.start_export(spec()).unwrap();
 
-        // Wait for the dump to be under way, then keep asking until it stops.
-        // `Notify` only wakes waiters that are already waiting, so a single
-        // cancel could land in the gap between the phase changing and the
-        // process runner arming its select; repeating is what makes the test
-        // deterministic rather than merely usually right.
+        // Wait for the dump to be under way, cancel once, and wait for it to
+        // stop. The stand-in exits on SIGTERM, as `sleep` does.
         let mut cancelled = None;
+        let mut asked = false;
         for _ in 0..300 {
             let current = node.jobs.get(&job.id).unwrap();
-            if current.status == JobStatus::Dumping {
+            if current.status == JobStatus::Dumping && !asked {
                 node.jobs.cancel(&job.id).unwrap();
+                asked = true;
             }
             if current.status == JobStatus::Cancelled {
                 cancelled = Some(current);
@@ -716,5 +750,32 @@ mod tests {
         node.jobs.cancel(&job.id).unwrap();
 
         assert_eq!(node.jobs.get(&job.id).unwrap().status, JobStatus::Completed);
+    }
+
+    /// `--mode stop` would shut a running guest down and boot it again after
+    /// the dump, leaving it running here while the destination restores it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_to_export_a_running_guest() {
+        let node = Node::new(SUCCEEDS, &[100]).await;
+        let run_dir = tempfile::tempdir().unwrap();
+        // This test's own pid stands in for the guest's QEMU.
+        std::fs::write(
+            run_dir.path().join("100.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        let mut config = node.jobs.config().clone();
+        config.agent.qemu_run_dir = run_dir.path().display().to_string();
+        let node = Node {
+            jobs: Jobs::new(Arc::new(config)),
+            ..node
+        };
+
+        let job = node.jobs.start_export(spec()).unwrap();
+        let job = node.settle(&job.id).await;
+
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(job.error.unwrap().contains("is running"));
     }
 }

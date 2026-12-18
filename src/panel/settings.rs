@@ -74,6 +74,26 @@ pub enum Outcome {
     /// Written to disk. The process has to exit so its supervisor starts it
     /// again with the new file.
     Restart,
+    /// The revision moves the panel. Heartbeats go to the new address until
+    /// it answers, and only then is anything applied.
+    Trying,
+}
+
+/// How many heartbeats in a row the panel's new address may fail before the
+/// revision is refused and the agent stays with the address it had.
+pub const TRIAL_ATTEMPTS: u32 = 3;
+
+/// A revision that moves the panel, waiting for the new address to answer.
+///
+/// A `panel_url` that is wrong would otherwise be the last setting the panel
+/// could ever send: heartbeats are the only way settings arrive, and they
+/// would all go to the wrong place. So the new address has to answer a
+/// heartbeat first, and after [`TRIAL_ATTEMPTS`] failures the revision is
+/// refused and reported to the panel at the old one.
+struct Trial {
+    offer: Offer,
+    url: Url,
+    failures: u32,
 }
 
 /// The settings the heartbeat runs with, and the file they came from.
@@ -86,6 +106,7 @@ pub struct Settings {
     /// The revision last deferred, so the log says so once rather than every
     /// minute until the work it waits for is done.
     deferred: Option<String>,
+    trial: Option<Trial>,
 }
 
 impl Settings {
@@ -97,11 +118,60 @@ impl Settings {
             config,
             rejected,
             deferred: None,
+            trial: None,
         }
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Where the next heartbeat goes: the panel's new address while one is
+    /// being tried, the one in effect otherwise.
+    pub fn endpoint(&self) -> &Url {
+        self.trial
+            .as_ref()
+            .map_or(&self.config.panel_url, |trial| &trial.url)
+    }
+
+    pub fn trialing(&self) -> bool {
+        self.trial.is_some()
+    }
+
+    /// The new address answered a heartbeat: apply the revision that named
+    /// it.
+    pub async fn trial_succeeded(&mut self, busy: Option<String>) -> Outcome {
+        let Some(trial) = self.trial.take() else {
+            return Outcome::Unchanged;
+        };
+        tracing::info!(panel_url = %trial.url, "the panel answers at its new address");
+
+        self.offer(trial.offer, busy, &trial.url).await
+    }
+
+    /// The new address did not answer. After [`TRIAL_ATTEMPTS`] in a row the
+    /// revision is refused, and heartbeats go back to the address in effect.
+    pub async fn trial_failed(&mut self, error: &str) -> Outcome {
+        let Some(trial) = self.trial.as_mut() else {
+            return Outcome::Unchanged;
+        };
+        trial.failures += 1;
+        if trial.failures < TRIAL_ATTEMPTS {
+            tracing::warn!(
+                panel_url = %trial.url,
+                attempt = trial.failures,
+                error,
+                "the panel did not answer at its new address"
+            );
+            return Outcome::Trying;
+        }
+
+        let trial = self.trial.take().expect("a trial is under way");
+        let message = format!(
+            "could not reach the panel at {}: {error}. Anchor kept {}",
+            trial.url, self.config.panel_url
+        );
+        self.reject(trial.offer.revision, message).await
     }
 
     pub fn status(&self) -> Status<'_> {
@@ -114,7 +184,15 @@ impl Settings {
     /// Apply `offer` if it is new, valid, and can be applied now.
     ///
     /// `busy` says what a restart would interrupt right now, if anything.
-    pub async fn offer(&mut self, offer: Offer, busy: Option<String>) -> Outcome {
+    /// `answered_by` is the address whose reply carried the offer: one that
+    /// names any other address for the panel is only applied once that
+    /// address has answered too.
+    pub async fn offer(
+        &mut self,
+        offer: Offer,
+        busy: Option<String>,
+        answered_by: &Url,
+    ) -> Outcome {
         if self.config.revision.as_deref() == Some(offer.revision.as_str()) {
             return Outcome::Unchanged;
         }
@@ -133,6 +211,21 @@ impl Settings {
             Ok(candidate) => candidate,
             Err(message) => return self.reject(offer.revision, message).await,
         };
+
+        if candidate.panel_url != *answered_by {
+            tracing::info!(
+                revision = offer.revision,
+                panel_url = %candidate.panel_url,
+                "checking that the panel answers at its new address before switching to it"
+            );
+            self.trial = Some(Trial {
+                url: candidate.panel_url,
+                offer,
+                failures: 0,
+            });
+            return Outcome::Trying;
+        }
+        self.trial = None;
 
         if candidate.listen_addr == self.config.listen_addr && candidate.tls == self.config.tls {
             if let Err(error) = candidate.save(&self.path).await {
@@ -413,6 +506,14 @@ pub(crate) mod testing {
     pub async fn written(path: &Path) -> Config {
         Config::load(path).await.unwrap()
     }
+
+    impl Settings {
+        /// `offer` as the panel at the address in effect would send it.
+        pub async fn offer_here(&mut self, offer: Offer, busy: Option<String>) -> Outcome {
+            let answered_by = self.config.panel_url.clone();
+            self.offer(offer, busy, &answered_by).await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,7 +531,7 @@ mod tests {
         let mut same = offer("r1");
         same.panel_url = Some("https://elsewhere.example.com/".into());
 
-        assert_eq!(settings.offer(same, None).await, Outcome::Unchanged);
+        assert_eq!(settings.offer_here(same, None).await, Outcome::Unchanged);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
     }
 
@@ -443,7 +544,19 @@ mod tests {
         moved.listen_addr = Some("127.0.0.1:2115".into());
         moved.tls = Some("off".into());
 
-        assert_eq!(settings.offer(moved, None).await, Outcome::Applied);
+        assert_eq!(settings.offer_here(moved, None).await, Outcome::Trying);
+        assert_eq!(
+            settings.endpoint().as_str(),
+            "https://new-panel.example.com/"
+        );
+        // Nothing is written until the new address answers.
+        assert_eq!(settings.status().revision, Some("r1"));
+        assert_eq!(
+            written(&path).await.panel_url.as_str(),
+            "https://panel.example.com/"
+        );
+
+        assert_eq!(settings.trial_succeeded(None).await, Outcome::Applied);
         assert_eq!(
             settings.config().panel_url.as_str(),
             "https://new-panel.example.com/"
@@ -470,7 +583,8 @@ mod tests {
 
         let mut moved = offer("r2");
         moved.panel_url = Some("https://new-panel.example.com/".into());
-        assert_eq!(settings.offer(moved, None).await, Outcome::Applied);
+        assert_eq!(settings.offer_here(moved, None).await, Outcome::Trying);
+        assert_eq!(settings.trial_succeeded(None).await, Outcome::Applied);
 
         assert!(!written(&path).await.agent.templates_enabled);
     }
@@ -483,7 +597,7 @@ mod tests {
         let mut opened = offer("r2");
         opened.listen_addr = Some("0.0.0.0:2115".into());
 
-        assert_eq!(settings.offer(opened, None).await, Outcome::Restart);
+        assert_eq!(settings.offer_here(opened, None).await, Outcome::Restart);
         assert_eq!(tokio::fs::read(previous_path(&path)).await.unwrap(), before);
         assert_eq!(
             std::fs::metadata(previous_path(&path))
@@ -510,7 +624,7 @@ mod tests {
         secured.tls = Some("proxmox".into());
 
         assert_eq!(
-            settings.offer(secured.clone(), None).await,
+            settings.offer_here(secured.clone(), None).await,
             Outcome::Rejected
         );
         let error = settings.status().error.unwrap().clone();
@@ -524,20 +638,23 @@ mod tests {
             .issue(&["pve1"])
             .install(pve.path(), "pve-ssl");
         assert_eq!(
-            settings.offer(secured.clone(), None).await,
+            settings.offer_here(secured.clone(), None).await,
             Outcome::Unchanged
         );
 
         // Nor does a restart, which reads the refusal back from disk.
         let mut restarted = Settings::open(path.clone(), written(&path).await).await;
         assert_eq!(restarted.status().error, Some(&error));
-        assert_eq!(restarted.offer(secured, None).await, Outcome::Unchanged);
+        assert_eq!(
+            restarted.offer_here(secured, None).await,
+            Outcome::Unchanged
+        );
 
         // A new revision is a new attempt.
         let mut again = offer("r3");
         again.listen_addr = Some("0.0.0.0:2115".into());
         again.tls = Some("proxmox".into());
-        assert_eq!(restarted.offer(again, None).await, Outcome::Restart);
+        assert_eq!(restarted.offer_here(again, None).await, Outcome::Restart);
         assert_eq!(written(&path).await.tls, Tls::Proxmox);
     }
 
@@ -558,7 +675,7 @@ mod tests {
                 _ => bad.panel_url = Some(value.into()),
             }
 
-            assert_eq!(settings.offer(bad, None).await, Outcome::Rejected);
+            assert_eq!(settings.offer_here(bad, None).await, Outcome::Rejected);
             let message = &settings.status().error.unwrap().message;
             assert!(message.contains(expected), "{field}={value}: {message}");
             assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
@@ -572,7 +689,7 @@ mod tests {
         let mut secured = offer("r2");
         secured.tls = Some("proxmox".into());
 
-        assert_eq!(settings.offer(secured, None).await, Outcome::Rejected);
+        assert_eq!(settings.offer_here(secured, None).await, Outcome::Rejected);
         assert!(
             settings
                 .status()
@@ -588,12 +705,13 @@ mod tests {
         let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
         let mut bad = offer("r2");
         bad.tls = Some("acme".into());
-        assert_eq!(settings.offer(bad, None).await, Outcome::Rejected);
+        assert_eq!(settings.offer_here(bad, None).await, Outcome::Rejected);
         assert!(rejected_path(&path).exists());
 
         let mut good = offer("r3");
         good.panel_url = Some("https://new-panel.example.com/".into());
-        assert_eq!(settings.offer(good, None).await, Outcome::Applied);
+        assert_eq!(settings.offer_here(good, None).await, Outcome::Trying);
+        assert_eq!(settings.trial_succeeded(None).await, Outcome::Applied);
 
         assert!(settings.status().error.is_none());
         assert!(!rejected_path(&path).exists());
@@ -608,14 +726,14 @@ mod tests {
 
         assert_eq!(
             settings
-                .offer(opened.clone(), Some("1 running job".into()))
+                .offer_here(opened.clone(), Some("1 running job".into()))
                 .await,
             Outcome::Deferred
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
         assert!(!previous_path(&path).exists());
 
-        assert_eq!(settings.offer(opened, None).await, Outcome::Restart);
+        assert_eq!(settings.offer_here(opened, None).await, Outcome::Restart);
     }
 
     /// The new settings could not be served: the previous file goes back, the
@@ -626,7 +744,10 @@ mod tests {
         let before = tokio::fs::read(&path).await.unwrap();
         let mut opened = offer("r2");
         opened.listen_addr = Some("192.0.2.1:2115".into());
-        assert_eq!(settings.offer(opened.clone(), None).await, Outcome::Restart);
+        assert_eq!(
+            settings.offer_here(opened.clone(), None).await,
+            Outcome::Restart
+        );
 
         let failed = written(&path).await;
         let error = roll_back(
@@ -656,7 +777,7 @@ mod tests {
 
         // And the revision that failed is not tried a second time.
         let mut restarted = restarted;
-        assert_eq!(restarted.offer(opened, None).await, Outcome::Unchanged);
+        assert_eq!(restarted.offer_here(opened, None).await, Outcome::Unchanged);
     }
 
     /// Without a previous file there is nothing to go back to, and the start
@@ -683,10 +804,10 @@ mod tests {
         let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
         let mut bad = offer("r2");
         bad.tls = Some("acme".into());
-        settings.offer(bad, None).await;
+        settings.offer_here(bad, None).await;
         let mut opened = offer("r3");
         opened.listen_addr = Some("0.0.0.0:2115".into());
-        assert_eq!(settings.offer(opened, None).await, Outcome::Restart);
+        assert_eq!(settings.offer_here(opened, None).await, Outcome::Restart);
 
         confirm_start(&path).await;
 
@@ -702,10 +823,46 @@ mod tests {
         let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
         let mut bad = offer("r2");
         bad.tls = Some("acme".into());
-        settings.offer(bad, None).await;
+        settings.offer_here(bad, None).await;
 
         confirm_start(&path).await;
 
         assert!(rejected_path(&path).exists());
+    }
+
+    /// A wrong address must not be the last thing the panel can tell the
+    /// agent: after three failed heartbeats it is refused, and heartbeats go
+    /// back to the address in effect, which hears why.
+    #[tokio::test]
+    async fn a_panel_url_that_never_answers_is_refused() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let mut moved = offer("r2");
+        moved.panel_url = Some("https://typo.example.com/".into());
+        assert_eq!(settings.offer_here(moved, None).await, Outcome::Trying);
+
+        for _ in 1..TRIAL_ATTEMPTS {
+            assert_eq!(
+                settings.trial_failed("connection refused").await,
+                Outcome::Trying
+            );
+        }
+        assert_eq!(
+            settings.trial_failed("connection refused").await,
+            Outcome::Rejected
+        );
+
+        assert!(!settings.trialing());
+        assert_eq!(settings.endpoint().as_str(), "https://panel.example.com/");
+        assert_eq!(
+            written(&path).await.panel_url.as_str(),
+            "https://panel.example.com/"
+        );
+        let error = settings.status().error.unwrap();
+        assert_eq!(error.revision, "r2");
+        assert!(
+            error.message.contains("typo.example.com"),
+            "{}",
+            error.message
+        );
     }
 }

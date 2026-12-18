@@ -202,6 +202,11 @@ impl ProxmoxToken {
     pub fn authorization(&self) -> String {
         format!("PVEAPIToken={}={}", self.id, self.secret)
     }
+
+    /// Whether a request header can carry [`Self::authorization`].
+    pub fn usable(&self) -> bool {
+        axum::http::HeaderValue::from_str(&self.authorization()).is_ok()
+    }
 }
 
 /// The configuration derives `Debug`, and the secret must not reach a log

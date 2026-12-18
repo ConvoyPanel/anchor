@@ -108,6 +108,7 @@ fn authorise(
     if !state.config.agent.snippets_enabled {
         return Err(Error::SnippetsDisabled);
     }
+    state.replay.admit(&claims)?;
 
     Ok(claims.snippet)
 }
