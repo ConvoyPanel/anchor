@@ -460,7 +460,7 @@ async fn register(
         .await
         .map_err(|error| match trust.take_refusal() {
             Some(refused) => Error::PanelIdentity(format!(
-                "{refused}. Behind a proxy with its own certificate, add that certificate's SHA-256                  to ANCHOR_VOUCHED_CERTIFICATES on the panel. Nothing was written"
+                "{refused}. Behind a proxy with its own certificate, add that certificate's SHA-256 to ANCHOR_VOUCHED_CERTIFICATES on the panel. Nothing was written"
             )),
             None => Error::Http(error),
         })?;
@@ -468,7 +468,7 @@ async fn register(
     if let Some(key) = key {
         answer.verify(key).map_err(|refusal| {
             Error::PanelIdentity(format!(
-                "refused the panel's reply to enrollment: {refusal}. It has to be signed with the                  pinned key {}. Nothing was written",
+                "refused the panel's reply to enrollment: {refusal}. It has to be signed with the pinned key {}. Nothing was written",
                 key.fingerprint()
             ))
         })?;
