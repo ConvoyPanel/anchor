@@ -7,12 +7,33 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+A panel with an identity key refuses to enroll an Anchor without the `panel.identity` capability, and its enrollment
+commands carry `--panel-key`, which older builds don't accept. Update Anchor on a node before running its enrollment
+command. An enrolled node keeps working after the update, and pins the panel's key by itself if a system CA vouches
+for the panel's certificate.
+
 ### Added
 
-- **Panels on an IP address.** `anchor enroll --panel-tls-sha256 <fingerprint>` trusts the panel certificate with that
-  SHA-256, for enrollment and every heartbeat after it, as well as certificates a system CA vouches for. A panel
-  installed on an IP address serves a self-signed certificate, and enrollment against it failed with
-  `CaUsedAsEndEntity`, so such a panel could manage no node. The panel's enrollment command includes the fingerprint.
+- **The panel's identity key.** `anchor enroll --panel-key sha256:<fingerprint>` pins the panel's Ed25519 key, from
+  the fingerprint in the panel's enrollment command, and Anchor then refuses every reply the key didn't sign:
+  enrollment, heartbeats, and the settings, certificate lists and key rotations they carry. A reply that is unsigned,
+  signed with another key, dated more than 5 minutes from this host's clock or made for another request counts as no
+  answer. Enrollment fetches the panel's identity first and stops before it creates anything if the key doesn't
+  match. Without `--panel-key`, as for a panel from before panel keys, enrollment works as before.
+- **Panels on an IP address.** Anchor accepts a panel certificate that no system CA vouches for when the panel's key
+  lists it, and reports it as `pinned`. A panel installed on an IP address serves a self-signed certificate, and
+  enrollment against it failed with `CaUsedAsEndEntity`, so such a panel could manage no node. When the panel's
+  certificate changes to one Anchor doesn't have, Anchor fetches the panel's signed list again, at most every 5
+  minutes, so a panel that moves from its IP address to a domain is followed without a new enrollment.
+- **`anchor pin-panel-key`.** `anchor pin-panel-key sha256:<fingerprint>` pins the panel's key on an enrolled node,
+  with no token and no new enrollment, and a running Anchor uses it from its next heartbeat. `anchor pin-panel-key
+  first-use` pins the key the panel presents when none is pinned yet, for the bundled relay.
+- **Panel key rotation.** A heartbeat reply can carry a new panel key, signed by the old key and the new one. Anchor
+  checks both signatures, pins the new key and rewrites `anchor.toml`. A rotation that fails a check is ignored and
+  logged.
+- **`anchor enroll --insecure-skip-tls-verify`.** Enrolls without checking the panel's certificate and writes
+  `tls_verify = false`. Anchor logs a warning at every start while it is set and reports it to the panel. Replies
+  still have to be signed with the panel's key.
 - **Directory storages anywhere.** `anchor enroll` writes a drop-in that makes each directory storage in
   `/etc/pve/storage.cfg` outside `/var/lib/vz` and `/mnt/pve` writable to Anchor. Exports from and restores onto such
   a storage failed as a read-only filesystem.
@@ -27,11 +48,21 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 - **The heartbeat no longer sends the installation secret.** Each heartbeat carries a token signed with the secret,
   good for 2 minutes and for that heartbeat's body only. A panel from before this change refuses the token, with a 401
-  or a 500, and Anchor sends the secret to it as before, trying a token again every hour.
+  or a 500, and Anchor sends the secret to it as before, trying a token again every hour. An Anchor with a panel key
+  pinned never sends the secret, whatever the panel answers.
 - **A new panel address has to answer before Anchor moves to it.** A `panel_url` from the panel is tried for 3
-  heartbeats. Anchor only writes it to `anchor.toml` once the new address has answered a heartbeat, and otherwise
-  keeps the old address and reports the revision as refused there. A mistyped address used to cut the node off from
-  the panel.
+  heartbeats. Anchor only writes it to `anchor.toml` once the new address has answered a heartbeat, signed with the
+  pinned key if there is one, and otherwise keeps the old address and reports the revision as refused there. A
+  mistyped address used to cut the node off from the panel.
+- **Enrolled nodes pin the panel's key by themselves.** An Anchor with no panel key pins the one in a signed heartbeat
+  reply, but only over a connection a system CA or the `--panel-tls-sha256` certificate verified, never with
+  `tls_verify = false` or over plain HTTP.
+- **The heartbeat says how it reached the panel.** Each heartbeat reports the pinned key's id as `panel_key`, and
+  `panel_tls`: `ca`, `pinned`, `off` or `plain`, with the SHA-256 of the panel's certificate. Heartbeats, the
+  enrollment report and `/api/v1/info` list the `panel.identity` capability.
+- **`anchor enroll --panel-tls-sha256` is deprecated.** `--panel-key` replaces it. The flag is hidden, prints a warning
+  and will be removed in the next release. A node enrolled with it keeps the certificate in `panel_tls_sha256`, and
+  Anchor accepts it as one the panel vouches for until the node is enrolled again.
 - **Stopping Anchor cancels jobs and gives the tools time to clean up.** On a stop or a restart Anchor takes no new
   jobs, sends `vzdump` and `qmrestore` SIGTERM so they unlock the guest and remove what they allocated, and waits up
   to 2 minutes for each before it kills it. Cancelling a job from the panel does the same. Both used to send the

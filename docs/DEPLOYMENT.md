@@ -31,8 +31,11 @@ After installing the package, enroll it with the one-time command shown by Convo
 ```bash
 anchor enroll \
   --panel-url https://panel.example.com \
-  --token 'one-time-token'
+  --token 'one-time-token' \
+  --panel-key sha256:<64 hex digits>
 ```
+
+`--panel-key` is the fingerprint of the panel's identity key. See [The panel's key](#the-panels-key).
 
 Installing the package doesn't start Anchor or enable it at boot, because there is nothing to start it with until enrollment. `systemctl start anchor` before then fails with `Assertion failed on job for anchor.service`.
 
@@ -47,8 +50,6 @@ Anchor is running.
 If no address answered, it lists each address with the reason it failed, and what to do next. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, `anchor enroll` says so and exits non-zero.
 
 The panel turns away a version of Anchor that can't answer the check, with a message to update Anchor.
-
-A panel reached by IP address, or by a name no public CA issues for, serves a certificate Anchor can't verify. Its enrollment command then adds `--panel-tls-sha256` with the SHA-256 fingerprint of that certificate. Anchor accepts that one certificate, as well as any a system CA vouches for, for enrollment and every heartbeat after it, and keeps the fingerprint in `anchor.toml` as `panel_tls_sha256`. The fingerprint comes from the panel's page, not from the connection, so a machine between the node and the panel can't substitute its own certificate. Compare it with the panel's if you type it by hand: `openssl s_client -connect <panel>:443 </dev/null | openssl x509 -noout -fingerprint -sha256` on a machine you trust.
 
 `anchor enroll` also reads `/etc/pve/storage.cfg` and writes `/etc/systemd/system/anchor.service.d/50-storage-paths.conf`, naming every directory storage outside `/var/lib/vz` and `/mnt/pve`. The unit makes the rest of the filesystem read-only, and `vzdump` and `qmrestore`, which Anchor runs for migrations and template installs, write to these storages. Run `anchor enroll` again after adding a directory storage, or add its path to that file and run `systemctl daemon-reload && systemctl restart anchor`.
 
@@ -74,11 +75,40 @@ anchor-node.example.com {
 
 The URL configured in Convoy is independent of Anchor's local bind address.
 
+## The panel's key
+
+The panel has an Ed25519 identity key and signs every reply to Anchor with it. `--panel-key` is the SHA-256 fingerprint of that key, and `convoy panel-key` prints it on the panel's host. Before it creates anything, `anchor enroll` fetches the panel's identity from `/api/anchor/identity`, checks that the key has this fingerprint and signed the reply, and stops if either check fails. Anchor keeps the key in `anchor.toml` as `panel_key`.
+
+From then on Anchor reads nothing from a reply the key did not sign: no settings, no certificate list, no key rotation. A reply that is unsigned, signed with another key, dated more than 5 minutes from this host's clock, or made for another request counts as no answer, as if the panel were down. The node's clock has to be right within those 5 minutes.
+
+The fingerprint comes from the enrollment command, not from the connection, so a machine between the node and the panel can't substitute its own key. If the command reached you through a browser that showed a certificate warning, compare the fingerprint with the output of `convoy panel-key`, run over SSH.
+
+Anchor accepts the panel's certificate when:
+
+1. a system CA vouches for it for the host in `panel_url`, which Anchor reports as `ca`; or
+2. its SHA-256 is in the list of certificates the panel's key signed, which Anchor reports as `pinned`. The panel sends the list with its identity and with each reply, and Anchor keeps it in `anchor.toml` as `panel_certificates`. A panel on an IP address serves a certificate it made itself, and this is how Anchor verifies it. The panel shows such a node as "Panel certificate not CA-verified".
+
+Anchor refuses any other certificate. It then fetches the panel's identity again, over a connection that accepts any certificate and carries only a nonce and the key id, takes the new list from it if the pinned key signed it, and tries again. It does this at most every 5 minutes. A panel that moves from its IP address to a domain is followed this way without a new enrollment: the domain's certificate is first accepted at the IP address because the key vouches for it, and then the new `panel_url` passes as `ca`.
+
+`anchor enroll --insecure-skip-tls-verify` doesn't check the certificate at all, and writes `tls_verify = false` to `anchor.toml`. Anyone on the network path can then read the enrollment token, the installation secret in the panel's reply, and all later traffic. Replies still have to be signed with the key. Anchor logs a warning at every start, and the panel flags the node, until `tls_verify` is removed from `anchor.toml`.
+
+`--panel-key first-use` pins whatever key the panel presents. Use it only for a link that never leaves the host, such as the bundled relay's `http://web:8081`.
+
+`anchor pin-panel-key sha256:<64 hex digits>` pins the key on a node that is already enrolled, with no token and no new enrollment. It fetches the identity from `panel_url`, checks it against the fingerprint, and writes `panel_key` and `panel_certificates`. A running Anchor uses them from its next heartbeat. `anchor pin-panel-key first-use` pins the key the panel presents, and does nothing if a key is already pinned.
+
+A node enrolled before panels had a key pins the key from a signed heartbeat reply by itself, if a system CA or the certificate `--panel-tls-sha256` pinned verified the connection. It never does this with `tls_verify = false` or over plain HTTP. Run `anchor pin-panel-key` on such a node instead.
+
+`--panel-tls-sha256`, which pinned a single panel certificate, is deprecated and hidden, and will be removed in the next release. A node enrolled with it keeps that certificate in `panel_tls_sha256`, and Anchor accepts it as one the panel vouches for until the node is enrolled again.
+
+When the panel rotates its key, heartbeat replies carry the new key with a statement signed by both the old key and the new one. Anchor checks both signatures, pins the new key and rewrites `anchor.toml`. A rotation that fails a check is ignored and logged. Whoever holds a leaked key can also sign a rotation, so recovering from a leak needs a new key and, on every node, `anchor pin-panel-key` with its fingerprint or a new enrollment.
+
+Each heartbeat reports the pinned key's id as `panel_key`, and how the connection was verified as `panel_tls`: `ca`, `pinned`, `off` or `plain`, with the SHA-256 of the certificate. With a key pinned, the heartbeat never sends the installation secret, only a token signed with it.
+
 ## Settings from the panel
 
 `panel_url`, `listen_addr` and `tls` are edited in the panel, not in `anchor.toml`. The panel returns them in its reply to each heartbeat, with a revision, and Anchor writes them to `anchor.toml` when the revision changes. A hand edit to those three keys lasts until the next revision. Other keys are kept.
 
-- A new `panel_url` is tried on the next heartbeat, without a restart, and written to `anchor.toml` once the new address answers. If it fails to answer 3 heartbeats in a row, Anchor keeps the old address and reports the revision as refused there.
+- A new `panel_url` is tried on the next heartbeat, without a restart, and written to `anchor.toml` once the new address answers. With a key pinned, the answer has to be signed with it. If it fails to answer 3 heartbeats in a row, Anchor keeps the old address and reports the revision as refused there.
 - A new `listen_addr` or `tls` needs a restart. Anchor first checks that the address parses and, for `tls = "proxmox"`, that the certificate and key load. If not, it refuses the revision. Otherwise it copies `anchor.toml` to `anchor.toml.previous`, writes the new file and exits non-zero, and systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) starts it again. It waits until no template or migration job is running and no export is waiting to be fetched, because those do not survive a restart. Open consoles disconnect and can be reopened.
 
 A stop, whether by systemd or for a restart, cancels the jobs that are running. Anchor sends `vzdump` and `qmrestore` SIGTERM so they can unlock the guest and remove what they allocated, and waits up to 2 minutes for each before it kills it. The unit's `KillMode=mixed` makes systemd signal only Anchor, and `TimeoutStopSec=180` leaves time for this.
@@ -103,7 +133,8 @@ Relays do not access Proxmox and run as an unprivileged container user.
 export ANCHOR_DOMAIN=anchor.example.com
 docker compose -f compose.example.yaml run --rm anchor enroll \
   --panel-url https://panel.example.com \
-  --token 'one-time-token'
+  --token 'one-time-token' \
+  --panel-key sha256:<64 hex digits>
 docker compose -f compose.example.yaml up -d
 ```
 

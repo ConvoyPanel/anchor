@@ -8,7 +8,7 @@ use crate::{
     Error, Result, api,
     config::{Config, Mode, Tls},
     panel::{
-        enrollment, heartbeat,
+        enrollment, heartbeat, identity,
         settings::{self, Settings},
     },
     port_forwards,
@@ -46,11 +46,38 @@ enum Command {
         mode: Mode,
         #[arg(short, long, default_value = "/etc/anchor/anchor.toml")]
         config: PathBuf,
-        /// The SHA-256 fingerprint of the panel's certificate, for a panel no
-        /// public CA issued a certificate for, such as one reached by IP
-        /// address. The panel's enrollment command includes it when needed.
+        /// The panel's identity key: `sha256:<64 hex digits>`, as the panel's
+        /// enrollment command and `convoy panel-key` give it. Every reply from
+        /// the panel has to be signed with this key. `first-use` pins the key
+        /// the panel presents, for a link that never leaves the host.
+        #[arg(long, value_name = "sha256:<hex>|first-use")]
+        panel_key: Option<String>,
+        /// Accept any certificate from the panel. Anyone on the network path
+        /// can then read the token, the installation secret in the panel's
+        /// reply, and all later traffic. Replies still have to be signed with
+        /// the panel's key.
         #[arg(long)]
+        insecure_skip_tls_verify: bool,
+        /// Deprecated, replaced by --panel-key: the SHA-256 of a panel
+        /// certificate no public CA issued.
+        #[arg(long, hide = true)]
         panel_tls_sha256: Option<String>,
+    },
+    /// Pin the panel's identity key on an enrolled host, without a token or a
+    /// new enrollment.
+    ///
+    /// Fetches the panel's identity from the configured panel_url, checks it
+    /// against the fingerprint, and writes the key and the certificates the
+    /// panel vouches for to the configuration. A running Anchor uses them from
+    /// its next heartbeat.
+    PinPanelKey {
+        /// `sha256:<64 hex digits>`, as `convoy panel-key` prints it, or
+        /// `first-use` to pin the key the panel presents when none is pinned
+        /// yet.
+        #[arg(value_name = "sha256:<hex>|first-use")]
+        key: String,
+        #[arg(short, long, default_value = "/etc/anchor/anchor.toml")]
+        config: PathBuf,
     },
     /// Validate a configuration file without starting Anchor.
     Validate {
@@ -76,8 +103,24 @@ pub async fn run() -> Result<()> {
             token,
             mode,
             config,
+            panel_key,
+            insecure_skip_tls_verify,
             panel_tls_sha256,
-        } => enrollment::enroll(panel_url, token, mode, config, panel_tls_sha256).await,
+        } => {
+            if panel_tls_sha256.is_some() {
+                eprintln!(
+                    "warning: --panel-tls-sha256 is deprecated and will be removed in the next release. Use \
+                     --panel-key with the fingerprint `convoy panel-key` prints on the panel"
+                );
+            }
+            let trust = enrollment::PanelTrustOptions {
+                panel_key,
+                tls_verify: !insecure_skip_tls_verify,
+                panel_tls_sha256,
+            };
+            enrollment::enroll(panel_url, token, mode, config, trust).await
+        }
+        Command::PinPanelKey { key, config } => identity::pin_panel_key(&config, &key).await,
         Command::Validate { config } => {
             Config::load(&config).await?;
             info!(path = %config.display(), "configuration is valid");
@@ -100,6 +143,18 @@ async fn serve(path: PathBuf) -> Result<()> {
         Err(error) => return Err(settings::roll_back(&path, &config, error).await),
     };
     settings::confirm_start(&path).await;
+    if !config.tls_verify {
+        // Every start, so it is in the journal for as long as it is true.
+        tracing::warn!(
+            panel_url = %config.panel_url,
+            "tls_verify = false: Anchor accepts any certificate from the panel, so anyone on the network path can read its traffic to the panel. {} Remove tls_verify from anchor.toml to check the panel's certificate again",
+            if config.pinned_key().is_some() {
+                "Replies are still checked against the pinned panel key."
+            } else {
+                "No panel key is pinned either, so nothing checks that the replies come from the panel."
+            }
+        );
+    }
     info!(
         mode = %config.mode,
         address = %config.listen_addr,

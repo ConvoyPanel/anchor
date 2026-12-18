@@ -106,6 +106,10 @@ pub const ENROLL_REACHABILITY_CAPABILITY: &str = "enroll.reachability";
 /// Reported for the setting in effect, not the one in the file, which can be
 /// a restart ahead.
 pub const API_TLS_CAPABILITY: &str = "api.tls";
+/// This build checks the panel's signature on every reply and pins the
+/// panel's identity key. Reported by agents and relays, in the enrollment
+/// report and every heartbeat: the panel refuses to enroll a build without it.
+pub const PANEL_IDENTITY_CAPABILITY: &str = "panel.identity";
 /// This relay can verify an agent against the cluster CA a session names.
 pub const RELAY_CA_CAPABILITY: &str = "console.relay.ca";
 /// This agent can verify the source of a migration against the cluster CA the
@@ -128,6 +132,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             let mut capabilities = RELAY_CAPABILITIES.to_vec();
             capabilities.push(RELAY_CA_CAPABILITY);
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
+            capabilities.push(PANEL_IDENTITY_CAPABILITY);
             capabilities
         }
         Mode::Agent => {
@@ -161,6 +166,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
                 capabilities.push(PORT_FORWARDS_CAPABILITY);
             }
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
+            capabilities.push(PANEL_IDENTITY_CAPABILITY);
             if config.tls == Tls::Proxmox {
                 capabilities.push(API_TLS_CAPABILITY);
             }
@@ -500,7 +506,10 @@ mod tests {
             public_url: None,
             tls: Default::default(),
             revision: None,
+            panel_key: None,
+            tls_verify: true,
             panel_tls_sha256: None,
+            panel_certificates: Vec::new(),
             agent: AgentConfig::default(),
         }
     }
@@ -1570,6 +1579,15 @@ esac
             let capabilities = capabilities_of(config(mode)).await;
 
             assert!(capabilities.contains(&json!(CONFIG_REMOTE_CAPABILITY)));
+        }
+    }
+
+    #[tokio::test]
+    async fn both_modes_check_the_panels_signature() {
+        for mode in [Mode::Agent, Mode::Relay] {
+            let capabilities = capabilities_of(config(mode)).await;
+
+            assert!(capabilities.contains(&json!(PANEL_IDENTITY_CAPABILITY)));
         }
     }
 

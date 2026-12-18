@@ -605,7 +605,10 @@ mod tests {
             public_url: None,
             tls: Default::default(),
             revision: None,
+            panel_key: None,
+            tls_verify: true,
             panel_tls_sha256: None,
+            panel_certificates: Vec::new(),
             agent: AgentConfig {
                 qm_path,
                 qemu_config_dir: qemu_config_dir.to_str().unwrap().to_owned(),

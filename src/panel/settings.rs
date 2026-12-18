@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use super::identity::{Identity, PanelKey};
 use crate::{
-    config::{Config, Tls, with_suffix, write_private},
+    config::{Config, PanelCertificate, Tls, with_suffix, write_private},
     error::Error,
     tls,
 };
@@ -27,6 +28,23 @@ pub struct Reply {
     /// fingerprint it was sent doesn't match a CA it holds.
     #[serde(default)]
     pub send_proxmox_ca: bool,
+    /// The panel's key, any pending rotation, and the certificates it vouches
+    /// for. Read apart from the rest, so a malformed one costs only itself.
+    #[serde(default)]
+    pub panel_identity: Option<serde_json::Value>,
+}
+
+impl Reply {
+    pub fn identity(&self) -> Option<Identity> {
+        let value = self.panel_identity.clone()?;
+        match serde_json::from_value(value) {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                tracing::warn!(%error, "could not read the panel_identity in the panel's reply");
+                None
+            }
+        }
+    }
 }
 
 /// One revision of the settings the panel wants this installation to run
@@ -172,6 +190,62 @@ impl Settings {
             trial.url, self.config.panel_url
         );
         self.reject(trial.offer.revision, message).await
+    }
+
+    /// Pin `key` and the certificate list the panel signed: written to the
+    /// file first, and used only once it is there.
+    ///
+    /// Built on the file rather than on what this process runs with, so an
+    /// admin's edit waiting for a restart is kept.
+    pub async fn save_identity(
+        &mut self,
+        key: Option<&PanelKey>,
+        certificates: Vec<PanelCertificate>,
+    ) -> crate::Result<()> {
+        let mut on_disk = match Config::load(&self.path).await {
+            Ok(on_disk) => on_disk,
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "could not read the configuration file back; writing the panel's key to the running one"
+                );
+                self.config.clone()
+            }
+        };
+        on_disk.panel_key = key.copied().map(PanelKey::to_base64);
+        on_disk.panel_certificates = certificates;
+        on_disk.save(&self.path).await?;
+
+        self.config.panel_key = on_disk.panel_key;
+        self.config.panel_certificates = on_disk.panel_certificates;
+        Ok(())
+    }
+
+    /// Take up the panel key and certificates in the file when they differ
+    /// from the ones in use, as after `anchor pin-panel-key`, which writes the
+    /// file while Anchor runs. Returns whether anything changed.
+    pub async fn reload_identity(&mut self) -> bool {
+        let Ok(on_disk) = Config::load(&self.path).await else {
+            return false;
+        };
+        if on_disk.panel_key == self.config.panel_key
+            && on_disk.panel_certificates == self.config.panel_certificates
+            && on_disk.panel_tls_sha256 == self.config.panel_tls_sha256
+        {
+            return false;
+        }
+
+        if on_disk.panel_key != self.config.panel_key {
+            tracing::info!(
+                panel_key = on_disk.pinned_key().map(|key| key.fingerprint()),
+                "using the panel key written to the configuration file"
+            );
+        }
+        self.config.panel_key = on_disk.panel_key;
+        self.config.panel_certificates = on_disk.panel_certificates;
+        self.config.panel_tls_sha256 = on_disk.panel_tls_sha256;
+        true
     }
 
     pub fn status(&self) -> Status<'_> {
@@ -479,7 +553,10 @@ pub(crate) mod testing {
             public_url: None,
             tls: Tls::Off,
             revision: Some("r1".into()),
+            panel_key: None,
+            tls_verify: true,
             panel_tls_sha256: None,
+            panel_certificates: Vec::new(),
             agent: AgentConfig::default(),
         }
     }

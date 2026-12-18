@@ -11,6 +11,9 @@ authors = ["Convoy Panel"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+# Already in the tree through jsonwebtoken. The panel's public key and its
+# signatures travel as base64.
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 hex = "0.4"
@@ -25,12 +28,15 @@ hyper = { version = "1", default-features = false, features = ["http1", "server"
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
 jsonwebtoken = "9.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+# Ed25519, for the panel's identity key. Already in the tree under rustls, so
+# signature checks add no crypto crate.
+ring = "0.17"
 # ring only, never the aws-lc-rs default: reqwest and tokio-tungstenite already
 # build rustls on ring, and rustls 0.23 refuses to pick a provider when both are
 # compiled in.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# The system's CAs, for the panel verifier that also accepts a pinned
-# certificate. Already in the tree through reqwest's native roots.
+# The system's CAs, for the panel verifier's first rule. Already in the tree
+# through reqwest's native roots.
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

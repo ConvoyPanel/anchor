@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    panel::identity::PanelKey,
+};
 
 // `ValueEnum` so `anchor enroll --mode relay` accepts exactly the two values
 // the wire format uses, rather than a free string validated after the request.
@@ -81,10 +84,21 @@ pub struct Config {
     pub installation_id: String,
     pub secret: String,
     pub panel_url: Url,
-    /// SHA-256 of the certificate the panel serves, as 64 hex digits, for a
-    /// panel whose certificate no public CA issued, such as one reached by IP
-    /// address. Anchor then accepts that certificate as well as any a system
-    /// CA vouches for. Set by `anchor enroll --panel-tls-sha256`.
+    /// The panel's Ed25519 public key, standard base64. Every reply from the
+    /// panel has to be signed with it. Written by `anchor enroll --panel-key`
+    /// and `anchor pin-panel-key`, and replaced when the panel rotates its
+    /// key. Absent on an installation enrolled before panels had a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_key: Option<String>,
+    /// Whether the panel's certificate is checked. `false` accepts any
+    /// certificate, and is only written by `anchor enroll
+    /// --insecure-skip-tls-verify`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub tls_verify: bool,
+    /// SHA-256 of a certificate the panel serves, as 64 hex digits, from
+    /// `anchor enroll --panel-tls-sha256`, which `--panel-key` replaced. Read
+    /// as one more certificate the panel vouches for, until the node is
+    /// enrolled again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_tls_sha256: Option<String>,
     #[serde(default)]
@@ -96,8 +110,28 @@ pub struct Config {
     /// Absent in a file nobody but an admin has written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// The certificates the panel's key last vouched for, by SHA-256. Anchor
+    /// accepts one of these from the panel when no system CA vouches for it.
+    /// Anchor rewrites the list whenever the panel sends a new one. A table
+    /// array, so it goes after the plain values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel_certificates: Vec<PanelCertificate>,
     #[serde(default)]
     pub agent: AgentConfig,
+}
+
+/// One certificate in the list the panel's key signed.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PanelCertificate {
+    /// SHA-256 of the certificate's DER, 64 lowercase hex digits.
+    pub sha256: String,
+    /// The certificate's DNS names and IP addresses. For the admin reading the
+    /// file only: a vouched certificate is matched by its hash alone.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// RFC 3339, or absent when the panel doesn't know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -256,6 +290,12 @@ impl Default for AgentConfig {
 }
 
 impl Config {
+    /// The panel key this installation has pinned, if any. Checked when the
+    /// file loads, so a key that doesn't parse is never pinned.
+    pub fn pinned_key(&self) -> Option<PanelKey> {
+        self.panel_key.as_deref().and_then(PanelKey::from_base64)
+    }
+
     pub async fn load(path: &Path) -> Result<Self> {
         let contents =
             tokio::fs::read_to_string(path)
@@ -298,6 +338,23 @@ impl Config {
             return Err(Error::Configuration(
                 "panel_tls_sha256 must be a SHA-256 fingerprint: 64 hex digits".into(),
             ));
+        }
+        if let Some(key) = &self.panel_key
+            && PanelKey::from_base64(key).is_none()
+        {
+            return Err(Error::Configuration(
+                "panel_key must be the panel's 32-byte public key in base64. Run `anchor pin-panel-key` with the fingerprint `convoy panel-key` prints to write it again".into(),
+            ));
+        }
+        if let Some(certificate) = self
+            .panel_certificates
+            .iter()
+            .find(|certificate| crate::tls::parse_sha256(&certificate.sha256).is_none())
+        {
+            return Err(Error::Configuration(format!(
+                "panel_certificates: \"{}\" is not a SHA-256 fingerprint of 64 hex digits",
+                certificate.sha256
+            )));
         }
 
         // The heartbeat joins its endpoint onto this, which only works for a
@@ -510,6 +567,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn default_template_concurrency() -> usize {
     2
 }
@@ -616,6 +677,70 @@ templates_enabled = false
         assert_eq!(read.revision.as_deref(), Some("7f3c2a"));
         assert!(!read.agent.templates_enabled);
         assert!(written.contains("tls = \"proxmox\""), "{written}");
+    }
+
+    #[test]
+    fn keeps_the_panel_key_and_its_certificates() {
+        let mut config: Config = toml::from_str(
+            r#"
+mode = "agent"
+installation_id = "anchor_123"
+secret = "12345678901234567890123456789012"
+panel_url = "https://203.0.113.5"
+
+[agent]
+templates_enabled = false
+"#,
+        )
+        .unwrap();
+        // Absent means verified, and is not written.
+        assert!(config.tls_verify);
+        assert!(
+            !toml::to_string_pretty(&config)
+                .unwrap()
+                .contains("tls_verify")
+        );
+
+        config.panel_key = Some("A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=".into());
+        config.tls_verify = false;
+        config.panel_certificates = vec![PanelCertificate {
+            sha256: "ab".repeat(32),
+            names: vec!["203.0.113.5".into()],
+            not_after: Some("2036-12-18T00:00:00Z".into()),
+        }];
+        let written = toml::to_string_pretty(&config).unwrap();
+        let read: Config = toml::from_str(&written).unwrap();
+
+        assert!(read.validate().is_ok(), "{written}");
+        assert_eq!(read.panel_key, config.panel_key);
+        assert_eq!(read.pinned_key().unwrap().id(), "56475aa75463474c");
+        assert!(!read.tls_verify);
+        assert_eq!(read.panel_certificates, config.panel_certificates);
+        assert!(!read.agent.templates_enabled);
+        assert!(written.contains("[[panel_certificates]]"), "{written}");
+    }
+
+    #[test]
+    fn rejects_a_panel_key_or_certificate_that_does_not_parse() {
+        let base = r#"
+mode = "agent"
+installation_id = "anchor_123"
+secret = "12345678901234567890123456789012"
+panel_url = "https://panel.example.com"
+"#;
+        for extra in [
+            "panel_key = \"not base64\"",
+            // 31 bytes.
+            "panel_key = \"A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMQ==\"",
+            "[[panel_certificates]]\nsha256 = \"abcd\"",
+        ] {
+            let config: Config = toml::from_str(&format!("{base}{extra}\n")).unwrap();
+
+            assert!(
+                matches!(config.validate(), Err(Error::Configuration(_))),
+                "{extra}"
+            );
+        }
     }
 
     #[test]

@@ -606,7 +606,10 @@ mod tests {
             public_url: None,
             tls: Default::default(),
             revision: None,
+            panel_key: None,
+            tls_verify: true,
             panel_tls_sha256: None,
+            panel_certificates: Vec::new(),
             agent: AgentConfig::default(),
         })
     }

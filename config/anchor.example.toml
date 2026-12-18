@@ -13,6 +13,14 @@ listen_addr = "0.0.0.0:2115"
 installation_id = "anchor_example"
 secret = "replace-with-at-least-32-random-characters"
 panel_url = "https://panel.example.com"
+# The panel's Ed25519 public key, base64. Every reply from the panel has to be
+# signed with it. Written by `anchor enroll --panel-key` and `anchor
+# pin-panel-key`, and rewritten when the panel rotates its key.
+# panel_key = "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+# `false` accepts any certificate from the panel, as `anchor enroll
+# --insecure-skip-tls-verify` sets it. Anchor warns at every start while it is
+# set. Leave it out to verify the panel.
+# tls_verify = false
 public_url = "https://anchor.example.com"
 # "proxmox" serves HTTPS with this node's own Proxmox certificate, the one
 # pveproxy serves on port 8006: `pveproxy-ssl.pem` and `pveproxy-ssl.key` in
@@ -24,6 +32,11 @@ public_url = "https://anchor.example.com"
 tls = "proxmox"
 # Anchor also writes `revision = "..."` here: which revision of the panel's
 # settings this file holds. Leave it to Anchor.
+#
+# And a `[[panel_certificates]]` table for each certificate the panel's key
+# vouches for, by SHA-256. Anchor accepts one of these from the panel when no
+# system CA vouches for its certificate, as for a panel on an IP address, and
+# rewrites the list when the panel sends a new one.
 
 [agent]
 # Used for the display console, which needs Proxmox to install a one-time

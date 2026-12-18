@@ -307,7 +307,10 @@ mod tests {
             public_url: None,
             tls: Tls::Proxmox,
             revision: None,
+            panel_key: None,
+            tls_verify: true,
             panel_tls_sha256: None,
+            panel_certificates: Vec::new(),
             agent: AgentConfig::default(),
         })
     }
@@ -333,68 +336,40 @@ mod tests {
         );
     }
 
-    /// The SHA-256 of `pem`'s certificate, as `anchor enroll` takes it.
-    fn fingerprint(pem: &str) -> String {
-        use rustls::pki_types::{CertificateDer, pem::PemObject};
-        use sha2::{Digest, Sha256};
-
-        let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
-        hex::encode(Sha256::digest(der.as_ref()))
-    }
-
     /// A panel installed on an IP address serves a self-signed certificate,
     /// marked as a CA, which webpki refuses as a server certificate whatever
     /// trusts it ("CaUsedAsEndEntity").
     #[tokio::test]
-    async fn a_pinned_panel_certificate_is_trusted_even_where_webpki_refuses_it() {
+    async fn a_vouched_panel_certificate_is_trusted_even_where_webpki_refuses_it() {
+        use crate::tls::{PanelTrust, panel_client, parse_sha256, testing::self_signed};
+
         let dir = tempfile::tempdir().unwrap();
-        let leaf = Ca::new("localhost").issue_with(&["203.0.113.7"], |params| {
-            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        });
+        let leaf = self_signed(&["203.0.113.7"]);
         leaf.install(dir.path(), "pve-ssl");
         let (address, _) = serve_tls(dir.path(), agent_router()).await;
 
-        let pinned = crate::tls::panel_client(Some(&fingerprint(&leaf.cert_pem)))
+        let vouched = PanelTrust::new([parse_sha256(&leaf.sha256()).unwrap()]);
+        let response = panel_client(&vouched, true)
             .unwrap()
             .build()
-            .unwrap();
-        let response = pinned
+            .unwrap()
             .get(format!("https://{address}/health"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-        let unpinned = crate::tls::panel_client(None).unwrap().build().unwrap();
-        assert!(
-            unpinned
-                .get(format!("https://{address}/health"))
-                .send()
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_pin_for_another_certificate_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let ca = Ca::new("localhost");
-        ca.issue(&["203.0.113.7"]).install(dir.path(), "pve-ssl");
-        let (address, _) = serve_tls(dir.path(), agent_router()).await;
-
-        let other = fingerprint(&ca.issue(&["203.0.113.7"]).cert_pem);
-        let client = crate::tls::panel_client(Some(&other))
-            .unwrap()
-            .build()
-            .unwrap();
-
-        assert!(
-            client
-                .get(format!("https://{address}/health"))
-                .send()
-                .await
-                .is_err()
-        );
+        let other = parse_sha256(&self_signed(&["203.0.113.7"]).sha256()).unwrap();
+        for trust in [PanelTrust::default(), PanelTrust::new([other])] {
+            let client = panel_client(&trust, true).unwrap().build().unwrap();
+            assert!(
+                client
+                    .get(format!("https://{address}/health"))
+                    .send()
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     api::{
         AGENT_CAPABILITIES, CONFIG_REMOTE_CAPABILITY, ENROLL_REACHABILITY_CAPABILITY,
-        PVE_PROXY_CAPABILITY, RELAY_CAPABILITIES, TEMPLATE_CAPABILITY,
+        PANEL_IDENTITY_CAPABILITY, PVE_PROXY_CAPABILITY, RELAY_CAPABILITIES, TEMPLATE_CAPABILITY,
     },
     config::Mode,
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
@@ -149,6 +149,9 @@ fn capabilities(mode: Mode) -> Vec<&'static str> {
     // HTTPS itself, so the panel can hand it that configuration instead of
     // the loopback, plain-HTTP one an older build needs.
     capabilities.push(CONFIG_REMOTE_CAPABILITY);
+    // The panel refuses an enrollment without this, before it spends the
+    // token: an Anchor that ignores signatures would take any reply.
+    capabilities.push(PANEL_IDENTITY_CAPABILITY);
     capabilities
 }
 
@@ -315,6 +318,14 @@ pub(crate) mod tests {
         // The rest of the opening claim is unchanged.
         assert!(capabilities(Mode::Agent).contains(&TEMPLATE_CAPABILITY));
         assert!(capabilities(Mode::Relay).contains(&"console.relay"));
+    }
+
+    /// The panel refuses an enrollment report without it.
+    #[test]
+    fn says_at_enrollment_that_it_checks_the_panels_signature() {
+        for mode in [Mode::Agent, Mode::Relay] {
+            assert!(capabilities(mode).contains(&"panel.identity"));
+        }
     }
 
     const TWO_SOCKET: &str = "\

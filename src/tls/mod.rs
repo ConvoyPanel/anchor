@@ -1,5 +1,6 @@
 //! TLS between Anchor installations: the agent serving the certificate Proxmox
-//! already has, and the relay and the migration download verifying it.
+//! already has, and the relay and the migration download verifying it. Also
+//! how Anchor verifies the panel.
 //!
 //! Proxmox signs each node's certificate with a CA it generates per cluster,
 //! which no system trust store knows. The panel holds that CA, so it hands it
@@ -9,8 +10,10 @@
 mod server;
 
 use std::{
+    collections::{HashMap, HashSet},
+    fmt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, RwLock},
 };
 
 use rustls::{
@@ -23,9 +26,15 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 
+use serde::Serialize;
 pub use server::{Certificates, TlsListener, load_proxmox_certificate};
+use sha2::{Digest, Sha256};
+use url::Url;
 
-use crate::error::{Error, Result};
+use crate::{
+    config::Config,
+    error::{Error, Result},
+};
 
 /// The one crypto provider Anchor uses.
 ///
@@ -255,22 +264,212 @@ pub fn parse_sha256(value: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-/// A client config for talking to the panel: any certificate a system CA
-/// vouches for, as before, and also the one certificate `pin` names.
+/// How a connection to the panel was verified, as the heartbeat reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelTlsMode {
+    /// A system CA vouches for the certificate, for the panel URL's host.
+    Ca,
+    /// No system CA does, but the panel's key signed a list that holds it,
+    /// or it is the one `--panel-tls-sha256` pinned.
+    Pinned,
+    /// `tls_verify = false`: any certificate is accepted.
+    Off,
+    /// Plain HTTP, as the bundled relay uses inside the panel's stack.
+    Plain,
+}
+
+impl fmt::Display for PanelTlsMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Ca => "ca",
+            Self::Pinned => "pinned",
+            Self::Off => "off",
+            Self::Plain => "plain",
+        })
+    }
+}
+
+/// The heartbeat's `panel_tls`: how the last connection that answered was
+/// verified, and the certificate it presented.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PanelTls {
+    pub mode: PanelTlsMode,
+    pub certificate_sha256: Option<String>,
+}
+
+/// A certificate the panel verifier turned down.
+#[derive(Clone, Debug)]
+pub struct RefusedCertificate {
+    pub host: String,
+    pub sha256: String,
+    /// Why no system CA vouches for it.
+    pub reason: String,
+}
+
+impl fmt::Display for RefusedCertificate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the panel's certificate for {} (SHA-256 {}) is not valid under the system's CAs ({}) \
+             and is not in the list the panel's key signed",
+            self.host, self.sha256, self.reason
+        )
+    }
+}
+
+/// What the panel verifier trusts besides the system's CAs, and what it saw.
 ///
-/// A panel reached by IP address, or on a private network, has a certificate
-/// no public CA issued. The admin copies its fingerprint into `anchor enroll`
-/// from the panel, so it is checked against something that did not come over
-/// the connection being checked.
-pub fn panel_client_config(pin: [u8; 32]) -> Result<ClientConfig> {
+/// Shared between the verifier, which rustls calls during each handshake, and
+/// the heartbeat, which replaces the list when the panel signs a new one and
+/// reads back which rule let each connection through.
+#[derive(Clone, Debug, Default)]
+pub struct PanelTrust(Arc<TrustState>);
+
+#[derive(Debug, Default)]
+struct TrustState {
+    vouched: RwLock<HashSet<[u8; 32]>>,
+    /// Which rule passed, by host and certificate. By host as well, because
+    /// one certificate can be CA-valid for the panel's domain and only
+    /// vouched for at its IP address.
+    seen: Mutex<HashMap<(String, [u8; 32]), PanelTlsMode>>,
+    refused: Mutex<Option<RefusedCertificate>>,
+}
+
+/// More hosts and certificates than one panel has in a year.
+const SEEN_LIMIT: usize = 64;
+
+impl PanelTrust {
+    pub fn new(vouched: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        let trust = Self::default();
+        trust.vouch(vouched);
+        trust
+    }
+
+    /// Trusting what `config` holds: the signed list, and the certificate
+    /// `--panel-tls-sha256` pinned, if any.
+    pub fn for_config(config: &Config) -> Self {
+        let trust = Self::default();
+        trust.vouch_for(config);
+        trust
+    }
+
+    pub fn vouch_for(&self, config: &Config) {
+        self.vouch(
+            config
+                .panel_certificates
+                .iter()
+                .filter_map(|certificate| parse_sha256(&certificate.sha256))
+                .chain(config.panel_tls_sha256.as_deref().and_then(parse_sha256)),
+        );
+    }
+
+    /// Replace the list of vouched certificates.
+    pub fn vouch(&self, vouched: impl IntoIterator<Item = [u8; 32]>) {
+        *self.0.vouched.write().expect("trust lock") = vouched.into_iter().collect();
+    }
+
+    fn vouches_for(&self, sha256: &[u8; 32]) -> bool {
+        self.0.vouched.read().expect("trust lock").contains(sha256)
+    }
+
+    fn saw(&self, host: String, sha256: [u8; 32], mode: PanelTlsMode) {
+        let mut seen = self.0.seen.lock().expect("trust lock");
+        if seen.len() >= SEEN_LIMIT {
+            seen.clear();
+        }
+        seen.insert((host, sha256), mode);
+    }
+
+    fn refuse(&self, refused: RefusedCertificate) {
+        *self.0.refused.lock().expect("trust lock") = Some(refused);
+    }
+
+    /// The certificate refused since the last call, if any.
+    pub fn take_refusal(&self) -> Option<RefusedCertificate> {
+        self.0.refused.lock().expect("trust lock").take()
+    }
+
+    /// How the connection that answered from `url` and presented `peer`, a
+    /// DER leaf, was verified. None when it can't be told, as through a
+    /// proxy that hides the certificate.
+    pub fn describe(&self, url: &Url, peer: Option<&[u8]>) -> Option<PanelTls> {
+        if url.scheme() == "http" {
+            return Some(PanelTls {
+                mode: PanelTlsMode::Plain,
+                certificate_sha256: None,
+            });
+        }
+        let sha256: [u8; 32] = Sha256::digest(peer?).into();
+        let mode = *self
+            .0
+            .seen
+            .lock()
+            .expect("trust lock")
+            .get(&(url_host(url), sha256))?;
+
+        Some(PanelTls {
+            mode,
+            certificate_sha256: Some(hex::encode(sha256)),
+        })
+    }
+}
+
+/// The host as rustls names it in a handshake, so the two can be matched.
+fn url_host(url: &Url) -> String {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.to_ascii_lowercase(),
+        Some(url::Host::Ipv4(address)) => address.to_string(),
+        Some(url::Host::Ipv6(address)) => address.to_string(),
+        None => String::new(),
+    }
+}
+
+fn server_name_host(name: &ServerName<'_>) -> String {
+    match name {
+        ServerName::DnsName(name) => name.as_ref().to_ascii_lowercase(),
+        ServerName::IpAddress(address) => std::net::IpAddr::from(*address).to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A reqwest client builder for requests to the panel: verified by
+/// [`PanelVerifier`], or by nothing when `tls_verify` is off. Either way it
+/// records in `trust` how each connection was verified.
+pub fn panel_client(trust: &PanelTrust, tls_verify: bool) -> Result<reqwest::ClientBuilder> {
+    let config = if tls_verify {
+        panel_client_config(trust, native_roots())?
+    } else {
+        any_certificate_config(Some(trust))?
+    };
+
+    Ok(reqwest::Client::builder()
+        .use_preconfigured_tls(config)
+        .tls_info(true))
+}
+
+/// A client builder that accepts any certificate, for the identity document
+/// alone: its signature is what is checked.
+pub fn any_certificate_client() -> Result<reqwest::ClientBuilder> {
+    Ok(reqwest::Client::builder().use_preconfigured_tls(any_certificate_config(None)?))
+}
+
+fn native_roots() -> RootCertStore {
     let mut roots = RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for certificate in native.certs {
+    for certificate in rustls_native_certs::load_native_certs().certs {
         // A system store with one unparseable entry is still a store.
         let _ = roots.add(certificate);
     }
+    roots
+}
 
-    // With no system CAs at all, only the pin can verify the panel.
+/// The panel verifier with `roots` for rule 1. The system's CAs, except in
+/// tests.
+pub(crate) fn panel_client_config(
+    trust: &PanelTrust,
+    roots: RootCertStore,
+) -> Result<ClientConfig> {
+    // With no system CAs at all, only the vouched list can verify the panel.
     let webpki = if roots.is_empty() {
         None
     } else {
@@ -286,16 +485,38 @@ pub fn panel_client_config(pin: [u8; 32]) -> Result<ClientConfig> {
         .map_err(|error| Error::Tls(error.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PanelVerifier {
-            pin,
+            trust: trust.clone(),
             webpki,
             provider: provider(),
         }))
         .with_no_client_auth())
 }
 
+fn any_certificate_config(trust: Option<&PanelTrust>) -> Result<ClientConfig> {
+    Ok(ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| Error::Tls(error.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate {
+            trust: trust.cloned(),
+            provider: provider(),
+        }))
+        .with_no_client_auth())
+}
+
+/// The panel's certificate, by the protocol's three rules.
+///
+/// 1. A system CA vouches for it, for the URL's host: `ca`.
+/// 2. Otherwise, its SHA-256 is in the list the panel's key signed, or is the
+///    one `--panel-tls-sha256` pinned: `pinned`. That is an exact match, so no
+///    name, CA or date applies, as none does to an SSH host key. It is what
+///    lets a panel on an IP address, with a certificate it made itself, be
+///    verified at all.
+/// 3. Anything else is refused, and recorded so the heartbeat can fetch a new
+///    list.
 #[derive(Debug)]
 struct PanelVerifier {
-    pin: [u8; 32],
+    trust: PanelTrust,
     webpki: Option<Arc<WebPkiServerVerifier>>,
     provider: Arc<CryptoProvider>,
 }
@@ -309,15 +530,10 @@ impl ServerCertVerifier for PanelVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        use sha2::{Digest, Sha256};
+        let sha256: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        let host = server_name_host(server_name);
 
-        // The exact certificate the admin vouched for: no name, CA or date
-        // check applies to it, as none does to an SSH host key.
-        if Sha256::digest(end_entity.as_ref()).as_slice() == self.pin {
-            return Ok(ServerCertVerified::assertion());
-        }
-
-        match &self.webpki {
+        let webpki = match &self.webpki {
             Some(webpki) => webpki.verify_server_cert(
                 end_entity,
                 intermediates,
@@ -326,12 +542,31 @@ impl ServerCertVerifier for PanelVerifier {
                 now,
             ),
             None => Err(rustls::Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
+                CertificateError::UnknownIssuer,
             )),
+        };
+        let error = match webpki {
+            Ok(verified) => {
+                self.trust.saw(host, sha256, PanelTlsMode::Ca);
+                return Ok(verified);
+            }
+            Err(error) => error,
+        };
+
+        if self.trust.vouches_for(&sha256) {
+            self.trust.saw(host, sha256, PanelTlsMode::Pinned);
+            return Ok(ServerCertVerified::assertion());
         }
+
+        self.trust.refuse(RefusedCertificate {
+            host,
+            sha256: hex::encode(sha256),
+            reason: error.to_string(),
+        });
+        Err(error)
     }
 
-    // As for the local Proxmox pin, these prove the peer holds the pinned
+    // As for the local Proxmox pin, these prove the peer holds the vouched
     // certificate's key, not just a copy of the certificate.
     fn verify_tls12_signature(
         &self,
@@ -368,18 +603,67 @@ impl ServerCertVerifier for PanelVerifier {
     }
 }
 
-/// A reqwest client builder for requests to the panel, trusting `pin` too
-/// when there is one.
-pub fn panel_client(pin: Option<&str>) -> Result<reqwest::ClientBuilder> {
-    let builder = reqwest::Client::builder();
-    let Some(pin) = pin else {
-        return Ok(builder);
-    };
-    let pin = parse_sha256(pin).ok_or_else(|| {
-        Error::Configuration("panel_tls_sha256 must be a SHA-256 fingerprint: 64 hex digits".into())
-    })?;
+/// Accepts any certificate. Used for the identity document, which is checked
+/// by its signature instead, and for `tls_verify = false`, which reports
+/// `off`.
+#[derive(Debug)]
+struct AnyCertificate {
+    trust: Option<PanelTrust>,
+    provider: Arc<CryptoProvider>,
+}
 
-    Ok(builder.use_preconfigured_tls(panel_client_config(pin)?))
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if let Some(trust) = &self.trust {
+            trust.saw(
+                server_name_host(server_name),
+                Sha256::digest(end_entity.as_ref()).into(),
+                PanelTlsMode::Off,
+            );
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// Certificates for the tests: a cluster CA, a node certificate it signed, and
@@ -456,6 +740,68 @@ pub(crate) mod testing {
             std::fs::write(dir.join(format!("{prefix}.pem")), &self.cert_pem).unwrap();
             std::fs::write(dir.join(format!("{prefix}.key")), &self.key_pem).unwrap();
         }
+
+        /// The SHA-256 of the certificate's DER, as the panel lists it.
+        pub fn sha256(&self) -> String {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            use sha2::{Digest, Sha256};
+
+            let der = CertificateDer::from_pem_slice(self.cert_pem.as_bytes()).unwrap();
+            hex::encode(Sha256::digest(der.as_ref()))
+        }
+    }
+
+    impl Ca {
+        /// A root store holding this CA alone, to stand in for the system's.
+        pub fn roots(&self) -> rustls::RootCertStore {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(CertificateDer::from_pem_slice(self.pem.as_bytes()).unwrap())
+                .unwrap();
+            roots
+        }
+    }
+
+    /// A certificate like the one a panel on an IP address makes for itself:
+    /// self-signed and marked as a CA, which webpki refuses as a server
+    /// certificate whatever trusts it ("CaUsedAsEndEntity").
+    pub fn self_signed(names: &[&str]) -> Leaf {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+
+        Leaf {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
+    /// Serve `router` over HTTPS with `leaf`, on a loopback port.
+    pub async fn serve_https(leaf: &Leaf, router: axum::Router) -> std::net::SocketAddr {
+        use std::sync::Arc;
+
+        use super::{Certificates, TlsListener};
+        use crate::server::Gate;
+
+        let dir = tempfile::tempdir().unwrap();
+        leaf.install(dir.path(), "pve-ssl");
+        let certificates = Certificates::load(dir.path()).await.unwrap();
+        let config = Arc::new(certificates.server_config().unwrap());
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TlsListener::new(tcp, config, Gate::new()).unwrap();
+        let address = axum::serve::Listener::local_addr(&listener).unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        address
     }
 }
 
@@ -549,6 +895,104 @@ mod tests {
     fn refuses_a_ca_with_no_certificates() {
         assert!(cluster_client_config("").is_err());
         assert!(cluster_client_config("not a certificate").is_err());
+    }
+
+    fn peer(response: &reqwest::Response) -> Option<&[u8]> {
+        response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(reqwest::tls::TlsInfo::peer_certificate)
+    }
+
+    /// Real handshakes against the three rules, and `off`.
+    #[tokio::test]
+    async fn the_panel_verifier_says_which_rule_let_a_certificate_through() {
+        install_default_provider();
+        let router = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let ca = Ca::new("Test Root CA");
+        let issued = ca.issue(&["127.0.0.1"]);
+        let made = testing::self_signed(&["127.0.0.1"]);
+        let issued_url = Url::parse(&format!(
+            "https://{}/",
+            testing::serve_https(&issued, router.clone()).await
+        ))
+        .unwrap();
+        let made_url = Url::parse(&format!(
+            "https://{}/",
+            testing::serve_https(&made, router).await
+        ))
+        .unwrap();
+        let trust = PanelTrust::default();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(panel_client_config(&trust, ca.roots()).unwrap())
+            .tls_info(true)
+            .build()
+            .unwrap();
+
+        let response = client.get(issued_url.clone()).send().await.unwrap();
+        assert_eq!(
+            trust.describe(&issued_url, peer(&response)),
+            Some(PanelTls {
+                mode: PanelTlsMode::Ca,
+                certificate_sha256: Some(issued.sha256()),
+            })
+        );
+
+        assert!(client.get(made_url.clone()).send().await.is_err());
+        let refused = trust.take_refusal().unwrap();
+        assert_eq!(refused.host, "127.0.0.1");
+        assert_eq!(refused.sha256, made.sha256());
+        assert!(trust.take_refusal().is_none());
+
+        trust.vouch([parse_sha256(&made.sha256()).unwrap()]);
+        let response = client.get(made_url.clone()).send().await.unwrap();
+        assert_eq!(
+            trust.describe(&made_url, peer(&response)),
+            Some(PanelTls {
+                mode: PanelTlsMode::Pinned,
+                certificate_sha256: Some(made.sha256()),
+            })
+        );
+
+        let off = PanelTrust::default();
+        let client = panel_client(&off, false).unwrap().build().unwrap();
+        let response = client.get(made_url.clone()).send().await.unwrap();
+        assert_eq!(
+            off.describe(&made_url, peer(&response)).unwrap().mode,
+            PanelTlsMode::Off
+        );
+    }
+
+    /// The certificate `--panel-tls-sha256` pinned counts as vouched for, as
+    /// does each in the signed list.
+    #[test]
+    fn trusts_the_signed_list_and_the_legacy_pin() {
+        let mut config = crate::panel::settings::testing::config(crate::config::Mode::Agent);
+        config.panel_tls_sha256 = Some("AB:".repeat(31) + "AB");
+        config.panel_certificates = vec![crate::config::PanelCertificate {
+            sha256: "cd".repeat(32),
+            names: Vec::new(),
+            not_after: None,
+        }];
+
+        let trust = PanelTrust::for_config(&config);
+
+        assert!(trust.vouches_for(&[0xab; 32]));
+        assert!(trust.vouches_for(&[0xcd; 32]));
+        assert!(!trust.vouches_for(&[0xef; 32]));
+    }
+
+    #[test]
+    fn a_plain_http_panel_is_plain() {
+        let url = Url::parse("http://web:8081/").unwrap();
+
+        assert_eq!(
+            PanelTrust::default().describe(&url, None),
+            Some(PanelTls {
+                mode: PanelTlsMode::Plain,
+                certificate_sha256: None,
+            })
+        );
     }
 
     fn local(dir: &Path, leaf: &str) -> std::result::Result<(), rustls::Error> {

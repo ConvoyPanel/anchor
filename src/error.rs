@@ -4,6 +4,25 @@ use thiserror::Error as ThisError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// `error` and each of its causes, for a log line or a message an admin
+/// reads. A reqwest error's own text is only "error sending request", and the
+/// reason, such as a refused certificate, is in its causes.
+pub(crate) fn chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+
+    message
+}
+
 #[derive(Debug, ThisError)]
 pub enum Error {
     #[error("configuration error: {0}")]
@@ -107,6 +126,11 @@ pub enum Error {
     /// to look next.
     #[error("{0}")]
     Service(String),
+    /// The panel's identity key could not be fetched or checked, or a reply
+    /// was not signed with it. The message says which, for the admin who ran
+    /// the command.
+    #[error("{0}")]
+    PanelIdentity(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

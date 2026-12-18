@@ -14,12 +14,13 @@ use crate::{
     error::{Error, Result},
     panel::{
         answer::Answering,
+        identity::{self, Expected, Identity, PanelKey, Pin},
         report::{self, Report},
         service::{Service, State, Systemd},
         settings, storage_paths,
     },
     pve::token::{self as pve_token, ApiToken, Pveum, SystemPveum},
-    tls,
+    tls::{self, PanelTrust},
 };
 
 /// Where an agent serves the panel once it is enrolled, and so where the
@@ -45,6 +46,10 @@ struct EnrollmentRequest {
 #[derive(Debug, Deserialize)]
 struct EnrollmentResponse {
     config: Config,
+    /// The panel's key and the certificates it vouches for, signed with the
+    /// rest of the reply. Absent from an older panel.
+    #[serde(default)]
+    panel_identity: Option<serde_json::Value>,
     /// The node's or relay's name in the panel. Absent from an older panel.
     #[serde(default)]
     name: Option<String>,
@@ -106,11 +111,23 @@ pub struct Host<'a, P, S> {
     pub pve_local_dir: PathBuf,
     /// This node's Proxmox name, which goes in the API token's name.
     pub node: Option<String>,
-    /// The panel certificate's SHA-256 the admin gave, for a panel whose
-    /// certificate no public CA issued.
+    /// `--panel-key`: the fingerprint of the panel's identity key, or
+    /// `first-use`. None for a panel from before panels had a key.
+    pub panel_key: Option<String>,
+    /// False for `--insecure-skip-tls-verify`.
+    pub tls_verify: bool,
+    /// `--panel-tls-sha256`, which `--panel-key` replaced: the SHA-256 of a
+    /// panel certificate no public CA issued.
     pub panel_tls_sha256: Option<String>,
     /// Where `anchor.service`'s drop-ins go, or none to write none (tests).
     pub unit_dropin_dir: Option<PathBuf>,
+}
+
+/// What `anchor enroll` was asked to trust.
+pub struct PanelTrustOptions {
+    pub panel_key: Option<String>,
+    pub tls_verify: bool,
+    pub panel_tls_sha256: Option<String>,
 }
 
 pub async fn enroll(
@@ -118,7 +135,7 @@ pub async fn enroll(
     token: String,
     mode: Mode,
     path: PathBuf,
-    panel_tls_sha256: Option<String>,
+    trust: PanelTrustOptions,
 ) -> Result<()> {
     let pve_local_dir = PathBuf::from(default_pve_local_dir());
     let host = Host {
@@ -127,7 +144,9 @@ pub async fn enroll(
         answer_on: AGENT_ADDRESS,
         node: report::node_name(&pve_local_dir).await,
         pve_local_dir,
-        panel_tls_sha256,
+        panel_key: trust.panel_key,
+        tls_verify: trust.tls_verify,
+        panel_tls_sha256: trust.panel_tls_sha256,
         unit_dropin_dir: Some(PathBuf::from("/etc/systemd/system/anchor.service.d")),
     };
     let enrolled = enroll_with(&host, panel_url, token, mode, path).await?;
@@ -152,17 +171,46 @@ async fn enroll_with(
         .join("api/anchor/enroll")
         .map_err(|error| Error::Configuration(error.to_string()))?;
 
-    // Written as Anchor compares it: lowercase hex, no colons. Checked before
-    // anything is created, so a mistyped fingerprint leaves nothing behind.
-    let pin = match &host.panel_tls_sha256 {
-        Some(value) => Some(hex::encode(tls::parse_sha256(value).ok_or_else(|| {
+    // Both checked before anything is created, so a mistyped fingerprint
+    // leaves nothing behind. The certificate one is written as Anchor
+    // compares it: lowercase hex, no colons.
+    let legacy = match &host.panel_tls_sha256 {
+        Some(value) => Some(tls::parse_sha256(value).ok_or_else(|| {
             Error::Configuration(
                 "--panel-tls-sha256 must be the SHA-256 fingerprint the panel shows: 64 hex digits"
                     .into(),
             )
-        })?)),
+        })?),
         None => None,
     };
+    let pin = host
+        .panel_key
+        .as_deref()
+        .map(str::parse::<Pin>)
+        .transpose()
+        .map_err(|error| Error::Configuration(format!("--panel-key: {error}")))?;
+
+    // The panel's key, checked against the pin, and the certificates it
+    // vouches for. A wrong key, or a machine between this node and the panel,
+    // stops enrollment here, before the token is sent.
+    let identity = match &pin {
+        Some(pin) => {
+            let fetched = identity::fetch(&panel_url, Expected::Pin(pin)).await?;
+            Some((fetched.settled_key(), fetched.identity.certificates()))
+        }
+        None => None,
+    };
+    let trust = PanelTrust::new(
+        identity
+            .iter()
+            .flat_map(|(_, certificates)| certificates)
+            .filter_map(|certificate| tls::parse_sha256(&certificate.sha256))
+            .chain(legacy),
+    );
+    let client = tls::panel_client(&trust, host.tls_verify)?
+        .timeout(ENROLL_TIMEOUT)
+        .build()?;
+    let key = identity.as_ref().map(|(key, _)| *key);
 
     // What this host was enrolled with before, if anything. Its `[agent]`
     // section is the admin's and is kept, and its token is the one this
@@ -203,7 +251,7 @@ async fn enroll_with(
 
     // The token never leaves this host, so until it is in the configuration
     // nobody else holds it, and every failure on the way there removes it.
-    let registered = register(endpoint, token, mode, pin.as_deref()).await;
+    let registered = register(&client, &trust, endpoint, token, mode, key.as_ref()).await;
     if let Some(answering) = answering {
         answering.close().await;
     }
@@ -218,8 +266,25 @@ async fn enroll_with(
                 .unwrap_or_default();
             response.config.agent.proxmox_token = minted.as_ref().map(ApiToken::credential);
             // Every later request to the panel, the heartbeat above all, has
-            // to trust the certificate this one did.
-            response.config.panel_tls_sha256 = pin.clone();
+            // to trust what this one did. The list in the reply is the newer,
+            // and was signed with it.
+            let signed = key
+                .and(response.panel_identity.clone())
+                .and_then(|identity| {
+                    serde_json::from_value::<Identity>(identity)
+                        .ok()
+                        .map(|identity| identity.certificates())
+                });
+            response.config.panel_key = key.map(PanelKey::to_base64);
+            response.config.panel_certificates = signed
+                .or_else(|| {
+                    identity
+                        .as_ref()
+                        .map(|(_, certificates)| certificates.clone())
+                })
+                .unwrap_or_default();
+            response.config.tls_verify = host.tls_verify;
+            response.config.panel_tls_sha256 = legacy.map(hex::encode);
             save(&response.config, &path).await.map(|()| response)
         }
         Err(error) => Err(error),
@@ -375,47 +440,51 @@ impl Enrolled {
     }
 }
 
-/// Ask the panel to enroll this host, and hand back its answer.
+/// Ask the panel to enroll this host, and hand back its answer: only if
+/// `key` signed it, when there is a key.
 async fn register(
+    client: &reqwest::Client,
+    trust: &PanelTrust,
     endpoint: Url,
     token: String,
     mode: Mode,
-    pin: Option<&str>,
+    key: Option<&PanelKey>,
 ) -> Result<EnrollmentResponse> {
-    let response = tls::panel_client(pin)?
-        .timeout(ENROLL_TIMEOUT)
-        .build()?
-        .post(endpoint)
-        .json(&EnrollmentRequest {
-            token,
-            mode,
-            report: Report::gather(mode).await,
-        })
-        .send()
-        .await?;
+    let request = client.post(endpoint).json(&EnrollmentRequest {
+        token,
+        mode,
+        report: Report::gather(mode).await,
+    });
+    trust.take_refusal();
+    let answer = identity::exchange(request, key.map(PanelKey::id).as_deref())
+        .await
+        .map_err(|error| match trust.take_refusal() {
+            Some(refused) => Error::PanelIdentity(format!(
+                "{refused}. Behind a proxy with its own certificate, add that certificate's SHA-256                  to ANCHOR_VOUCHED_CERTIFICATES on the panel. Nothing was written"
+            )),
+            None => Error::Http(error),
+        })?;
 
-    if response.status() != StatusCode::OK {
+    if let Some(key) = key {
+        answer.verify(key).map_err(|refusal| {
+            Error::PanelIdentity(format!(
+                "refused the panel's reply to enrollment: {refusal}. It has to be signed with the                  pinned key {}. Nothing was written",
+                key.fingerprint()
+            ))
+        })?;
+    }
+
+    if answer.status != StatusCode::OK {
         // The panel's own words where it has any: "this key does not admit an
         // agent" is the whole answer, and a bare status code sends an operator
         // to the panel's logs to rediscover it.
-        let status = response.status();
-        let detail = response
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|body| {
-                body.get("message")
-                    .and_then(|message| message.as_str())
-                    .map(str::to_owned)
-            });
-
-        return Err(Error::Configuration(match detail {
+        return Err(Error::Configuration(match answer.message() {
             Some(message) => format!("panel rejected enrollment: {message}"),
-            None => format!("panel rejected enrollment with HTTP {status}"),
+            None => format!("panel rejected enrollment with HTTP {}", answer.status),
         }));
     }
 
-    Ok(response.json::<EnrollmentResponse>().await?)
+    Ok(serde_json::from_slice::<EnrollmentResponse>(&answer.body)?)
 }
 
 /// The configuration already at `path`, read without validating it: an
@@ -464,9 +533,13 @@ mod tests {
     use super::*;
     use crate::{
         config::ProxmoxToken,
-        panel::{answer::testing::fetch, service::fake::FakeService},
+        panel::{
+            answer::testing::fetch,
+            identity::testing::{FakePanel, Seen, SigningKey},
+            service::fake::FakeService,
+        },
         pve::token::fake::{FakePveum, added},
-        tls::testing::Ca,
+        tls::testing::{Ca, self_signed},
     };
 
     /// A host with no Proxmox certificate, so an agent's check listener does
@@ -478,6 +551,8 @@ mod tests {
             answer_on: "127.0.0.1:0".parse().unwrap(),
             pve_local_dir: PathBuf::from("/nonexistent/pve/local"),
             node: Some("pve1".into()),
+            panel_key: None,
+            tls_verify: true,
             panel_tls_sha256: None,
             unit_dropin_dir: None,
         }
@@ -576,6 +651,249 @@ mod tests {
         assert!(error.to_string().contains("--panel-tls-sha256"));
         assert!(pveum.calls().is_empty());
         assert!(seen.lock().unwrap().is_none());
+    }
+
+    /// A panel with the old test key that vouches for `certificates` and
+    /// accepts the enrollment.
+    fn keyed_panel(mode: Mode, certificates: Vec<String>) -> FakePanel {
+        let panel = FakePanel::signed_by(Some(SigningKey::old()));
+        panel.set(|panel| {
+            panel.enroll = accepted(mode);
+            panel.certificates = certificates;
+        });
+        panel
+    }
+
+    fn header(seen: &Seen, name: &str) -> Option<String> {
+        seen.headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    #[tokio::test]
+    async fn pins_the_panel_key_it_was_given() {
+        let fake = keyed_panel(Mode::Agent, vec!["ab".repeat(32)]);
+        let url = fake.serve_http().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        let old = SigningKey::old().public();
+        host.panel_key = Some(old.fingerprint());
+
+        enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap();
+
+        let config = Config::load(&path).await.unwrap();
+        assert_eq!(config.pinned_key(), Some(old));
+        assert_eq!(config.panel_certificates[0].sha256, "ab".repeat(32));
+        assert!(config.tls_verify);
+        assert_eq!(config.panel_tls_sha256, None);
+
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        // The identity first, with nothing in it but the nonce and key id.
+        assert_eq!(requests[0].method, axum::http::Method::GET);
+        assert_eq!(requests[0].path, "/api/anchor/identity");
+        assert_eq!(header(&requests[0], "convoy-panel-key"), Some(old.id()));
+        assert!(header(&requests[0], "convoy-nonce").is_some());
+        assert!(header(&requests[0], "authorization").is_none());
+        assert_eq!(requests[0].body, Value::Null);
+        // Then the enrollment, naming the key.
+        assert_eq!(requests[1].path, "/api/anchor/enroll");
+        assert_eq!(header(&requests[1], "convoy-panel-key"), Some(old.id()));
+        assert_eq!(requests[1].body["token"], "key");
+        assert!(
+            requests[1].body["report"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("panel.identity"))
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_panel_with_another_key_before_it_makes_a_token() {
+        let fake = FakePanel::signed_by(Some(SigningKey::next()));
+        fake.set(|panel| panel.enroll = accepted(Mode::Agent));
+        let url = fake.serve_http().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.panel_key = Some(SigningKey::old().public().fingerprint());
+
+        let error = enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains(&SigningKey::next().public().fingerprint()),
+            "{error}"
+        );
+        assert!(pveum.calls().is_empty());
+        assert!(fake.requests_to("/api/anchor/enroll").is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn refuses_an_enrollment_reply_the_key_did_not_sign() {
+        for signer in [None, Some(SigningKey::next())] {
+            let fake = keyed_panel(Mode::Agent, Vec::new());
+            fake.set(|panel| panel.signers = vec![("/api/anchor/enroll", signer)]);
+            let url = fake.serve_http().await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("anchor.toml");
+            let pveum = FakePveum::new(node);
+            let service = FakeService::new(None);
+            let mut host = host(&pveum, &service);
+            host.panel_key = Some(SigningKey::old().public().fingerprint());
+
+            let error = enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+                .await
+                .unwrap_err();
+
+            assert!(error.to_string().contains("Nothing was written"), "{error}");
+            assert!(!path.exists());
+            let name = minted_name(&pveum);
+            assert_eq!(
+                pveum.calls()[1..],
+                [format!("user token remove root@pam {name}")]
+            );
+        }
+    }
+
+    /// The bundled relay's link to the panel never leaves the host, so it
+    /// pins whatever key the panel presents.
+    #[tokio::test]
+    async fn first_use_pins_the_key_the_panel_presents() {
+        let fake = keyed_panel(Mode::Relay, Vec::new());
+        let url = fake.serve_http().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.panel_key = Some("first-use".into());
+
+        enroll_with(&host, url, "key".into(), Mode::Relay, path.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            Config::load(&path).await.unwrap().pinned_key(),
+            Some(SigningKey::old().public())
+        );
+        assert!(header(&fake.requests()[0], "convoy-panel-key").is_none());
+    }
+
+    #[tokio::test]
+    async fn trusts_a_certificate_the_panels_key_vouches_for() {
+        tls::install_default_provider();
+        let leaf = self_signed(&["127.0.0.1"]);
+        let fake = keyed_panel(Mode::Agent, vec![leaf.sha256()]);
+        let url = fake.serve_https(&leaf, "127.0.0.1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.panel_key = Some(SigningKey::old().public().fingerprint());
+
+        enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            Config::load(&path).await.unwrap().panel_certificates[0].sha256,
+            leaf.sha256()
+        );
+    }
+
+    /// The token is only sent over a connection the panel's key vouched for.
+    #[tokio::test]
+    async fn refuses_a_certificate_the_panels_key_does_not_vouch_for() {
+        tls::install_default_provider();
+        let leaf = self_signed(&["127.0.0.1"]);
+        let fake = keyed_panel(Mode::Agent, vec!["ab".repeat(32)]);
+        let url = fake.serve_https(&leaf, "127.0.0.1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.panel_key = Some(SigningKey::old().public().fingerprint());
+
+        let error = enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("ANCHOR_VOUCHED_CERTIFICATES"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&leaf.sha256()), "{error}");
+        assert!(fake.requests_to("/api/anchor/enroll").is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn insecure_skip_tls_verify_takes_any_certificate_and_writes_it_down() {
+        tls::install_default_provider();
+        let leaf = self_signed(&["127.0.0.1"]);
+        let fake = keyed_panel(Mode::Agent, Vec::new());
+        let url = fake.serve_https(&leaf, "127.0.0.1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.panel_key = Some(SigningKey::old().public().fingerprint());
+        host.tls_verify = false;
+
+        enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+            .await
+            .unwrap();
+
+        let config = Config::load(&path).await.unwrap();
+        assert!(!config.tls_verify);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("tls_verify = false")
+        );
+        assert_eq!(config.pinned_key(), Some(SigningKey::old().public()));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_mistyped_panel_key_before_it_makes_a_token() {
+        let fake = keyed_panel(Mode::Agent, Vec::new());
+        let url = fake.serve_http().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        // The fingerprint without its `sha256:`, as a certificate pin was.
+        host.panel_key = Some(hex::encode(SigningKey::old().public().digest()));
+
+        let error = enroll_with(
+            &host,
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("--panel-key"), "{error}");
+        assert!(pveum.calls().is_empty());
+        assert!(fake.requests().is_empty());
     }
 
     #[tokio::test]
@@ -979,6 +1297,8 @@ mod tests {
                 answer_on: probe,
                 pve_local_dir: pve.path().to_path_buf(),
                 node: Some("pve1".into()),
+                panel_key: None,
+                tls_verify: true,
                 panel_tls_sha256: None,
                 unit_dropin_dir: None,
             },
@@ -1023,6 +1343,8 @@ mod tests {
                 answer_on: probe,
                 pve_local_dir: pve.path().to_path_buf(),
                 node: Some("pve1".into()),
+                panel_key: None,
+                tls_verify: true,
                 panel_tls_sha256: None,
                 unit_dropin_dir: None,
             },
