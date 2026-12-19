@@ -7,6 +7,12 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+### Fixed
+
+- **`anchor enroll` names what it can't read in the panel's reply.** It said only `invalid type: null, expected a
+  string at line 1 column 123`. It now names the field, such as `config.installation_id`, and Anchor's version, and
+  when the reply isn't JSON at all it names the address and says to check `--panel-url`.
+
 ## v0.1.0-alpha.4
 
 Convoy v6.0.0-alpha.5 and later refuse to enroll a node running an older Anchor, and their enrollment commands carry

@@ -450,6 +450,7 @@ async fn register(
     mode: Mode,
     key: Option<&PanelKey>,
 ) -> Result<EnrollmentResponse> {
+    let address = endpoint.clone();
     let request = client.post(endpoint).json(&EnrollmentRequest {
         token,
         mode,
@@ -484,7 +485,28 @@ async fn register(
         }));
     }
 
-    Ok(serde_json::from_slice::<EnrollmentResponse>(&answer.body)?)
+    read_reply(&answer.body, &address)
+}
+
+/// The panel's answer to an enrollment it accepted. serde's own error says
+/// only "invalid type: null, expected a string at line 1 column 123", which
+/// names neither the panel nor the field, so this says which.
+fn read_reply(body: &[u8], address: &Url) -> Result<EnrollmentResponse> {
+    let mut reply = serde_json::Deserializer::from_slice(body);
+    serde_path_to_error::deserialize(&mut reply).map_err(|error| {
+        let path = error.path().to_string();
+        let inner = error.into_inner();
+        Error::PanelReply(if inner.is_data() && path != "." {
+            format!(
+                "the panel accepted the enrollment, but its reply has a {path} this Anchor ({}) can't read: {inner}. If the panel and Anchor are on matching releases, report this to the Convoy team with this message. Nothing was written",
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            format!(
+                "the panel accepted the enrollment, but its reply from {address} isn't the JSON Anchor expects: {inner}. Check that --panel-url is the panel's address. Nothing was written"
+            )
+        })
+    })
 }
 
 /// The configuration already at `path`, read without validating it: an
@@ -1024,6 +1046,54 @@ mod tests {
             pveum.calls()[1..],
             [format!("user token remove root@pam {name}")]
         );
+    }
+
+    #[tokio::test]
+    async fn names_the_field_it_cannot_read_in_the_panels_reply() {
+        let mut reply = accepted(Mode::Agent);
+        reply["config"]["installation_id"] = Value::Null;
+        let (url, _) = panel(StatusCode::OK, reply).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let pveum = FakePveum::new(node);
+
+        let error = enroll_with(
+            &host(&pveum, &FakeService::new(None)),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("config.installation_id"), "{error}");
+        assert!(error.contains("invalid type: null"), "{error}");
+        assert!(error.contains(env!("CARGO_PKG_VERSION")), "{error}");
+        assert!(error.ends_with("Nothing was written"), "{error}");
+        assert!(!path.exists());
+        let name = minted_name(&pveum);
+        assert_eq!(
+            pveum.calls()[1..],
+            [format!("user token remove root@pam {name}")]
+        );
+    }
+
+    #[test]
+    fn says_a_reply_that_is_not_json_may_be_the_wrong_address() {
+        let address = Url::parse("https://panel.example.com/api/anchor/enroll").unwrap();
+
+        let error = read_reply(b"<!doctype html><title>Welcome</title>", &address)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("https://panel.example.com/api/anchor/enroll"),
+            "{error}"
+        );
+        assert!(error.contains("--panel-url"), "{error}");
+        assert!(!error.contains("matching releases"), "{error}");
     }
 
     #[tokio::test]

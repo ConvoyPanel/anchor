@@ -131,6 +131,10 @@ pub enum Error {
     /// the command.
     #[error("{0}")]
     PanelIdentity(String),
+    /// The panel accepted, but its reply isn't one this build can read. The
+    /// message names the field, or says the reply wasn't JSON at all.
+    #[error("{0}")]
+    PanelReply(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
