@@ -7,6 +7,10 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+## v0.1.0-alpha.5
+
+Goes with Convoy v6.0.0-alpha.6. Nothing changes for a node that is already enrolled.
+
 ### Fixed
 
 - **`anchor enroll` names what it can't read in the panel's reply.** It said only `invalid type: null, expected a

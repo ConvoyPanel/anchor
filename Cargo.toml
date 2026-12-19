@@ -1,6 +1,6 @@
 [package]
 name = "anchor"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 edition = "2024"
 license-file = "LICENSE.md"
 # Proprietary, so never published to crates.io.
