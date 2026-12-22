@@ -37,6 +37,8 @@ anchor enroll \
 
 `--panel-key` is the fingerprint of the panel's identity key. See [The panel's key](#the-panels-key).
 
+To keep the agent off the node's public interface, add `--bind-address`. See [Listening on one address](#listening-on-one-address).
+
 Installing the package doesn't start Anchor or enable it at boot, because there is nothing to start it with until enrollment. `systemctl start anchor` before then fails with `Assertion failed on job for anchor.service`.
 
 While the panel handles the enrollment, it checks which address reaches the agent. `anchor enroll` answers that check itself on port 2115, with the node's Proxmox certificate, and closes the port before it goes on. If Anchor is already running, the running service answers instead. The panel tries the node's hostname, then the address the enrollment came from, and keeps the first that answers as the node's address. Then `anchor enroll` enables `anchor.service` and starts it, or restarts it if it was running, so that it uses the new configuration. It prints the result:
@@ -47,7 +49,7 @@ Convoy reaches this node at 203.0.113.7 (pm didn't resolve).
 Anchor is running.
 ```
 
-If no address answered, it lists each address with the reason it failed, and what to do next. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, `anchor enroll` says so and exits non-zero.
+If no address answered, it lists each address with the reason it failed, and the panel's advice on what to do next. A node the panel reaches only over Tailscale or a private network usually fails this check, because the panel tries the node's hostname and the address the enrollment came from. Open the node's Settings page in Convoy and set its FQDN to the node's Tailscale or private IP address. Don't use the agent URL override on the Connectivity card for this: it is for a proxy with a public certificate, and the panel then stops accepting the node's Proxmox certificate. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, `anchor enroll` says so and exits non-zero.
 
 The panel turns away a version of Anchor that can't answer the check, with a message to update Anchor.
 
@@ -74,6 +76,30 @@ anchor-node.example.com {
 ```
 
 The URL configured in Convoy is independent of Anchor's local bind address.
+
+### Listening on one address
+
+An agent listens on every address of the node by default. On a node the panel reaches over Tailscale or a private network, have it listen on that address only:
+
+```bash
+anchor enroll --bind-address 100.64.0.7 \
+  --panel-url https://panel.example.com \
+  --token 'one-time-token' \
+  --panel-key sha256:<64 hex digits>
+```
+
+On a node that is already enrolled, set it in `/etc/anchor/anchor.toml` and run `systemctl restart anchor`:
+
+```toml
+[agent]
+bind_address = "100.64.0.7"
+```
+
+`bind_address` is an IP address without a port. It replaces the address in `listen_addr`, which the panel sets, and keeps its port. The panel never changes it, and enrolling again keeps it unless `--bind-address` names another. Then set the node's FQDN in Convoy to an address or name that leads there. The panel, its relays, and the destination of a migration from this node all connect to it.
+
+If the address isn't there yet when the node boots, as when Tailscale starts after Anchor, Anchor exits and systemd starts it again every 5 seconds until it is.
+
+This keeps connections from the internet out, but not ones from the node's own guests, whose traffic to any address of the node arrives over their bridge. Use the Proxmox firewall or an input rule on that bridge for those.
 
 ## The panel's key
 
@@ -109,6 +135,7 @@ Each heartbeat reports the pinned key's id as `panel_key`, and how the connectio
 `panel_url`, `listen_addr` and `tls` are edited in the panel, not in `anchor.toml`. The panel returns them in its reply to each heartbeat, with a revision, and Anchor writes them to `anchor.toml` when the revision changes. A hand edit to those three keys lasts until the next revision. Other keys are kept.
 
 - A new `panel_url` is tried on the next heartbeat, without a restart, and written to `anchor.toml` once the new address answers. With a key pinned, the answer has to be signed with it. If it fails to answer 3 heartbeats in a row, Anchor keeps the old address and reports the revision as refused there.
+- Anchor refuses a revision that would serve plain HTTP where the admin didn't set it up: one that turns `tls` off for an address other than loopback, or that moves a plain HTTP listener to another address. It also refuses port 0.
 - A new `listen_addr` or `tls` needs a restart. Anchor first checks that the address parses and, for `tls = "proxmox"`, that the certificate and key load. If not, it refuses the revision. Otherwise it copies `anchor.toml` to `anchor.toml.previous`, writes the new file and exits non-zero, and systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) starts it again. It waits until no template or migration job is running and no export is waiting to be fetched, because those do not survive a restart. Open consoles disconnect and can be reopened.
 
 A stop, whether by systemd or for a restart, cancels the jobs that are running. Anchor sends `vzdump` and `qmrestore` SIGTERM so they can unlock the guest and remove what they allocated, and waits up to 2 minutes for each before it kills it. The unit's `KillMode=mixed` makes systemd signal only Anchor, and `TimeoutStopSec=180` leaves time for this.
@@ -121,9 +148,23 @@ The systemd unit allows writes to `/etc/anchor` for this. A unit override that m
 
 The panel sends each node its list of port forwards, and the agent applies them as DNAT rules in the nftables table `ip convoy_port_forwards`. Anchor replaces only that table and never changes other tables, including the Proxmox firewall's. It adds no filter or source NAT rules, so forwarded traffic still has to be allowed and routed by the node's existing setup.
 
+Some forwards are left out, and the rest of the list is applied:
+
+- on Anchor's own port, or one of the ports Proxmox uses: 22, 111, 2115, 3128, 5900 to 5999, 8006 and 60000 to 60050;
+- on a port a service on the node already listens on, for the same protocol and on an address other than loopback. A forward that was in place before the service started stays;
+- to a loopback, link-local or multicast address, or one of the node's own addresses.
+
+Anchor logs each one with the reason, and names them in its reply to the panel. A port left out because of a service is tried again the next time the panel sends the list.
+
+A forward answers on every address of the node, unless the panel names the address it is for. If that address isn't on the node, as behind a 1:1 NAT, the forward answers on every address.
+
 The rules live in the kernel and are lost on reboot. Anchor saves the last list to `/etc/anchor/port-forwards.json` and applies it again when it starts. If that fails, Anchor logs the error and starts anyway.
 
 The rules need the `nft_chain_nat`, `nft_nat` and `nft_fib_ipv4` kernel modules. The systemd unit loads them with `modprobe` before Anchor starts. To turn port forwards off, set `port_forwards_enabled = false` under `[agent]` in `anchor.toml`.
+
+## Consoles
+
+A console's token is checked when the console opens. The panel tells the agent to close consoles when a user signs out or loses access to a server, and Anchor ends them at once, including ones opened through a relay. Every console ends after 12 hours, which is also the limit when the panel is too old to send this or can't reach the agent.
 
 ## Relay with Docker Compose
 
@@ -164,3 +205,9 @@ docker compose up -d anchor
 ```
 
 Anchor never silently updates itself. Convoy reads `/api/v1/info` and reports compatibility before an update becomes mandatory.
+
+## Removing Anchor
+
+`apt remove anchor` stops the agent and leaves its configuration, its Proxmox API token and the port forwards in place, so installing it again brings the node back as it was.
+
+`apt purge anchor` also deletes `/etc/anchor`, the `convoy-anchor-` API token named in `anchor.toml`, the `ip convoy_port_forwards` table, and the systemd drop-in enrollment wrote. If `pveum` can't remove the token, as in a cluster without quorum, the purge still finishes and prints the command to run later. Remove the node in Convoy as well.

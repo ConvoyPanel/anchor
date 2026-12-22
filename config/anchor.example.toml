@@ -8,7 +8,8 @@
 # file back and reports the failure to the panel.
 mode = "agent"
 # An agent enrolled by a current panel listens on every address. The default,
-# when the line is absent, is 127.0.0.1:2115 for a proxy on the same host.
+# when the line is absent, is 127.0.0.1:2115 for a proxy on the same host. To
+# keep the agent off the public interface, set `agent.bind_address` below.
 listen_addr = "0.0.0.0:2115"
 installation_id = "anchor_example"
 secret = "replace-with-at-least-32-random-characters"
@@ -39,6 +40,12 @@ tls = "proxmox"
 # rewrites the list when the panel sends a new one.
 
 [agent]
+# Listen on this address of the node only, whatever address `listen_addr` has;
+# the port still comes from there. For an agent the panel reaches over
+# Tailscale or a private network. The panel never changes it, and `anchor
+# enroll --bind-address` writes it.
+# bind_address = "100.64.0.7"
+
 # Used for the display console, which needs Proxmox to install a one-time
 # VNC password. The serial console attaches to the guest's chardev socket
 # directly and does not go through `qm`.
@@ -97,7 +104,8 @@ pvesm_path = "/usr/sbin/pvesm"
 # Port forwards: DNAT rules that send a port on this node's own addresses to a
 # guest address and port. The panel sends the node's complete list, and Anchor
 # replaces the nftables table `ip convoy_port_forwards` with it through
-# `nft -f -`. No other table is touched. Set `port_forwards_enabled = false`
+# `nft -f -`. No other table is touched. A forward on a port this node's own
+# services use, or to one of its own addresses, is left out. Set `port_forwards_enabled = false`
 # and the `networking.port_forwards` capability disappears.
 port_forwards_enabled = true
 nft_path = "/usr/sbin/nft"
