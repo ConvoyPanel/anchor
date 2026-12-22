@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, Subcommand};
 use tokio::{net::TcpListener, sync::watch};
@@ -62,6 +62,12 @@ enum Command {
         /// certificate no public CA issued.
         #[arg(long, hide = true)]
         panel_tls_sha256: Option<String>,
+        /// Listen only on this address of the node, such as its Tailscale
+        /// address, instead of on every address. The panel has to reach the
+        /// node there. Written as `agent.bind_address`, which the panel never
+        /// changes and enrolling again keeps.
+        #[arg(long, value_name = "IP")]
+        bind_address: Option<IpAddr>,
     },
     /// Pin the panel's identity key on an enrolled host, without a token or a
     /// new enrollment.
@@ -106,6 +112,7 @@ pub async fn run() -> Result<()> {
             panel_key,
             insecure_skip_tls_verify,
             panel_tls_sha256,
+            bind_address,
         } => {
             if panel_tls_sha256.is_some() {
                 eprintln!(
@@ -118,7 +125,7 @@ pub async fn run() -> Result<()> {
                 tls_verify: !insecure_skip_tls_verify,
                 panel_tls_sha256,
             };
-            enrollment::enroll(panel_url, token, mode, config, trust).await
+            enrollment::enroll(panel_url, token, mode, config, trust, bind_address).await
         }
         Command::PinPanelKey { key, config } => identity::pin_panel_key(&config, &key).await,
         Command::Validate { config } => {
@@ -157,7 +164,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     }
     info!(
         mode = %config.mode,
-        address = %config.listen_addr,
+        address = %config.listener(),
         tls = %config.tls,
         "Anchor is ready"
     );
@@ -278,13 +285,13 @@ async fn bind(config: &Config) -> Result<Bound> {
     let gate = Gate::new();
     match config.tls {
         Tls::Off => Ok(Bound::Plain(PlainListener::new(
-            TcpListener::bind(config.listen_addr).await?,
+            TcpListener::bind(config.listener()).await?,
             gate,
         ))),
         Tls::Proxmox => {
             let certificates = Certificates::load(&config.agent.pve_local_dir).await?;
             let server_config = Arc::new(certificates.server_config()?);
-            let listener = TcpListener::bind(config.listen_addr).await?;
+            let listener = TcpListener::bind(config.listener()).await?;
             Ok(Bound::Tls(
                 TlsListener::new(listener, server_config, gate)?,
                 certificates,

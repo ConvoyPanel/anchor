@@ -1,6 +1,6 @@
 use std::{
     fmt::Write as _,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -108,6 +108,9 @@ pub struct Host<'a, P, S> {
     pub service: &'a S,
     /// Where an agent answers the panel's check while it waits for the reply.
     pub answer_on: SocketAddr,
+    /// `--bind-address`: the one address the agent listens on, here and once
+    /// it runs. None keeps what the existing configuration says.
+    pub bind_address: Option<IpAddr>,
     pub pve_local_dir: PathBuf,
     /// This node's Proxmox name, which goes in the API token's name.
     pub node: Option<String>,
@@ -136,12 +139,14 @@ pub async fn enroll(
     mode: Mode,
     path: PathBuf,
     trust: PanelTrustOptions,
+    bind_address: Option<IpAddr>,
 ) -> Result<()> {
     let pve_local_dir = PathBuf::from(default_pve_local_dir());
     let host = Host {
         pveum: &SystemPveum::default(),
         service: &Systemd,
         answer_on: AGENT_ADDRESS,
+        bind_address,
         node: report::node_name(&pve_local_dir).await,
         pve_local_dir,
         panel_key: trust.panel_key,
@@ -167,6 +172,11 @@ async fn enroll_with(
     mode: Mode,
     path: PathBuf,
 ) -> Result<Enrolled> {
+    if mode == Mode::Relay && host.bind_address.is_some() {
+        return Err(Error::Configuration(
+            "--bind-address is only for an agent. A relay listens on listen_addr".into(),
+        ));
+    }
     let endpoint = panel_url
         .join("api/anchor/enroll")
         .map_err(|error| Error::Configuration(error.to_string()))?;
@@ -217,6 +227,17 @@ async fn enroll_with(
     // enrollment replaces.
     let existing = read_existing(&path).await;
 
+    // An agent kept off the public interface stays off it while it enrolls.
+    let bind_address = host.bind_address.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|existing| existing.agent.bind_address)
+    });
+    let answer_on = match bind_address {
+        Some(address) => SocketAddr::new(address, host.answer_on.port()),
+        None => host.answer_on,
+    };
+
     // A relay is not on a Proxmox node, so it has no token to create. An agent
     // cannot do without one: the panel reaches this node's API only through it.
     let minted = match mode {
@@ -235,13 +256,10 @@ async fn enroll_with(
     let stopped = state == Some(State::Activating) && host.service.stop().await.is_ok();
     let answering = match mode {
         Mode::Agent if state != Some(State::Active) => {
-            match Answering::start(host.answer_on, &host.pve_local_dir).await {
+            match Answering::start(answer_on, &host.pve_local_dir).await {
                 Ok(answering) => Some(answering),
                 Err(error) => {
-                    eprintln!(
-                        "warning: could not answer Convoy's check on port {}: {error}",
-                        host.answer_on.port()
-                    );
+                    eprintln!("warning: could not answer Convoy's check on {answer_on}: {error}");
                     None
                 }
             }
@@ -264,6 +282,7 @@ async fn enroll_with(
                 .as_ref()
                 .map(|existing| existing.agent.clone())
                 .unwrap_or_default();
+            response.config.agent.bind_address = bind_address;
             response.config.agent.proxmox_token = minted.as_ref().map(ApiToken::credential);
             // Every later request to the panel, the heartbeat above all, has
             // to trust what this one did. The list in the reply is the newer,
@@ -571,6 +590,7 @@ mod tests {
             pveum,
             service,
             answer_on: "127.0.0.1:0".parse().unwrap(),
+            bind_address: None,
             pve_local_dir: PathBuf::from("/nonexistent/pve/local"),
             node: Some("pve1".into()),
             panel_key: None,
@@ -1365,6 +1385,7 @@ mod tests {
                 pveum: &pveum,
                 service: &service,
                 answer_on: probe,
+                bind_address: None,
                 pve_local_dir: pve.path().to_path_buf(),
                 node: Some("pve1".into()),
                 panel_key: None,
@@ -1392,6 +1413,62 @@ mod tests {
         );
     }
 
+    /// With `--bind-address` nothing listens anywhere else, not even while
+    /// the panel checks, and enrolling again without the flag keeps it.
+    #[tokio::test]
+    async fn an_agent_kept_to_one_address_stays_on_it() {
+        tls::install_default_provider();
+        let pve = tempfile::tempdir().unwrap();
+        let ca = Ca::new("PVE Cluster Manager CA");
+        ca.issue(&["pve1"]).install(pve.path(), "pve-ssl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        let address: IpAddr = "127.0.0.2".parse().unwrap();
+
+        for flag in [Some(address), None] {
+            let elsewhere = free_port();
+            let probe = SocketAddr::new(address, elsewhere.port());
+            let (url, checked) = checking_panel(probe, ca.pem.clone(), reached(Mode::Agent)).await;
+            let service = FakeService::new(Some(State::Inactive));
+            let pveum = FakePveum::new(node);
+            let mut host = host(&pveum, &service);
+            host.answer_on = elsewhere;
+            host.bind_address = flag;
+            host.pve_local_dir = pve.path().to_path_buf();
+
+            enroll_with(&host, url, "key".into(), Mode::Agent, path.clone())
+                .await
+                .unwrap();
+
+            let checked = checked.lock().unwrap().take().unwrap();
+            assert!(checked.starts_with("HTTP/1.1 200 OK"), "{checked}");
+            let written = Config::load(&path).await.unwrap();
+            assert_eq!(written.agent.bind_address, Some(address));
+            assert_eq!(written.listener().ip(), address);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_takes_no_bind_address() {
+        let service = FakeService::new(None);
+        let pveum = FakePveum::new(node);
+        let mut host = host(&pveum, &service);
+        host.bind_address = Some("127.0.0.2".parse().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+
+        let error = enroll_with(
+            &host,
+            Url::parse("http://127.0.0.1:9/").unwrap(),
+            "key".into(),
+            Mode::Relay,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("--bind-address"), "{error}");
+    }
+
     /// The running service holds the port and answers for itself, and is
     /// restarted so that it stops using the old secret.
     #[tokio::test]
@@ -1411,6 +1488,7 @@ mod tests {
                 pveum: &pveum,
                 service: &service,
                 answer_on: probe,
+                bind_address: None,
                 pve_local_dir: pve.path().to_path_buf(),
                 node: Some("pve1".into()),
                 panel_key: None,

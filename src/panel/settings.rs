@@ -348,7 +348,7 @@ impl Settings {
 
         tracing::warn!(
             revision = offer.revision,
-            listen_addr = %candidate.listen_addr,
+            listen_addr = %candidate.listener(),
             tls = %candidate.tls,
             "restarting to apply the panel's new settings"
         );
@@ -373,6 +373,7 @@ impl Settings {
             }
         };
 
+        let before = candidate.clone();
         candidate.revision = Some(offer.revision.clone());
         if let Some(panel_url) = &offer.panel_url {
             candidate.panel_url = Url::parse(panel_url)
@@ -387,6 +388,7 @@ impl Settings {
             candidate.tls = tls.parse()?;
         }
         candidate.validate().map_err(|error| error.to_string())?;
+        check_listener(&before, &candidate)?;
 
         Ok(candidate)
     }
@@ -428,6 +430,33 @@ impl Settings {
     }
 }
 
+/// Refuse a listener the panel has no reason to ask for, and that would put
+/// this node's tokens on the wire in clear or leave the panel no way back.
+///
+/// Port 0 is whichever port is free, which the panel could never find. Plain
+/// HTTP is for a proxy on this host, or one the admin put in front of it, so
+/// only the admin's own edit turns it on: the panel may neither switch HTTPS
+/// off nor move a plain HTTP listener to another address, except to loopback.
+fn check_listener(before: &Config, after: &Config) -> Result<(), String> {
+    let address = after.listener();
+    if address.port() == 0 {
+        return Err(format!(
+            "listen_addr \"{}\" has no fixed port",
+            after.listen_addr
+        ));
+    }
+    if after.tls != Tls::Off || address.ip().is_loopback() {
+        return Ok(());
+    }
+    if before.tls != Tls::Off || address.ip() != before.listener().ip() {
+        return Err(format!(
+            "tls = \"off\" would serve plain HTTP on {address}. Only an admin can set that, in anchor.toml on this host"
+        ));
+    }
+
+    Ok(())
+}
+
 /// Called once the listener is up.
 ///
 /// If `anchor.toml.previous` exists, this start is the restart that applied new
@@ -464,7 +493,8 @@ pub async fn roll_back(path: &Path, config: &Config, error: Error) -> Error {
         revision: config.revision.clone().unwrap_or_default(),
         message: format!(
             "could not start with listen_addr {} and tls = \"{}\": {error}",
-            config.listen_addr, config.tls
+            config.listener(),
+            config.tls
         ),
     };
 
@@ -673,7 +703,7 @@ mod tests {
         let before = tokio::fs::read(&path).await.unwrap();
 
         let mut opened = offer("r2");
-        opened.listen_addr = Some("0.0.0.0:2115".into());
+        opened.listen_addr = Some("127.0.0.1:2116".into());
 
         assert_eq!(settings.offer_here(opened, None).await, Outcome::Restart);
         assert_eq!(tokio::fs::read(previous_path(&path)).await.unwrap(), before);
@@ -686,8 +716,126 @@ mod tests {
             0o600
         );
         let written = written(&path).await;
-        assert_eq!(written.listen_addr, "0.0.0.0:2115".parse().unwrap());
+        assert_eq!(written.listen_addr, "127.0.0.1:2116".parse().unwrap());
         assert_eq!(written.revision.as_deref(), Some("r2"));
+    }
+
+    /// (tls, listen_addr) in the file, then in the panel's revision.
+    #[tokio::test]
+    async fn refuses_plain_http_the_admin_did_not_set_and_port_0() {
+        let pve = tempfile::tempdir().unwrap();
+        Ca::new("PVE Cluster Manager CA")
+            .issue(&["pve1"])
+            .install(pve.path(), "pve-ssl");
+
+        for (tls, listen_addr, offered_tls, offered_addr, expected) in [
+            // Turning HTTPS off, in place or on another address.
+            (
+                Tls::Proxmox,
+                "0.0.0.0:2115",
+                Some("off"),
+                None,
+                Some("plain HTTP"),
+            ),
+            (
+                Tls::Proxmox,
+                "0.0.0.0:2115",
+                Some("off"),
+                Some("198.51.100.7:2115"),
+                Some("plain HTTP"),
+            ),
+            // Moving plain HTTP off loopback, or to another address.
+            (
+                Tls::Off,
+                "127.0.0.1:2115",
+                None,
+                Some("0.0.0.0:2115"),
+                Some("plain HTTP"),
+            ),
+            (
+                Tls::Off,
+                "10.0.0.2:2115",
+                Some("off"),
+                Some("198.51.100.7:2115"),
+                Some("plain HTTP"),
+            ),
+            (
+                Tls::Off,
+                "127.0.0.1:2115",
+                None,
+                Some("127.0.0.1:0"),
+                Some("no fixed port"),
+            ),
+            (
+                Tls::Proxmox,
+                "0.0.0.0:2115",
+                None,
+                Some("0.0.0.0:0"),
+                Some("no fixed port"),
+            ),
+            // What the admin set stays allowed, and so does loopback.
+            (
+                Tls::Off,
+                "10.0.0.2:2115",
+                Some("off"),
+                Some("10.0.0.2:2116"),
+                None,
+            ),
+            (
+                Tls::Proxmox,
+                "0.0.0.0:2115",
+                Some("off"),
+                Some("127.0.0.1:2115"),
+                None,
+            ),
+            // What the panel sends to an agent at the node's own address.
+            (
+                Tls::Off,
+                "127.0.0.1:2115",
+                Some("proxmox"),
+                Some("0.0.0.0:2115"),
+                None,
+            ),
+        ] {
+            let mut config = config(Mode::Agent);
+            config.tls = tls;
+            config.listen_addr = listen_addr.parse().unwrap();
+            config.agent.pve_local_dir = pve.path().display().to_string();
+            let (_dir, path, mut settings) = on_disk(config).await;
+            let mut revision = offer("r2");
+            revision.tls = offered_tls.map(str::to_owned);
+            revision.listen_addr = offered_addr.map(str::to_owned);
+
+            let outcome = settings.offer_here(revision, None).await;
+
+            let case = format!("{tls} {listen_addr} -> {offered_tls:?} {offered_addr:?}");
+            match expected {
+                Some(expected) => {
+                    assert_eq!(outcome, Outcome::Rejected, "{case}");
+                    let message = &settings.status().error.unwrap().message;
+                    assert!(message.contains(expected), "{case}: {message}");
+                    assert_eq!(written(&path).await.tls, tls, "{case}");
+                }
+                None => assert_eq!(outcome, Outcome::Restart, "{case}"),
+            }
+        }
+    }
+
+    /// An admin who pinned the listener to one address keeps it whatever the
+    /// panel asks for, and a plain HTTP one there is the admin's choice.
+    #[tokio::test]
+    async fn the_admins_bind_address_outlives_a_revision() {
+        let mut config = config(Mode::Agent);
+        config.agent.bind_address = Some("100.64.0.7".parse().unwrap());
+        let (_dir, path, mut settings) = on_disk(config).await;
+        let mut opened = offer("r2");
+        opened.listen_addr = Some("0.0.0.0:2116".into());
+
+        assert_eq!(settings.offer_here(opened, None).await, Outcome::Restart);
+        assert_eq!(
+            written(&path).await.listener(),
+            "100.64.0.7:2116".parse().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -800,7 +948,7 @@ mod tests {
         let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
         let before = tokio::fs::read(&path).await.unwrap();
         let mut opened = offer("r2");
-        opened.listen_addr = Some("0.0.0.0:2115".into());
+        opened.listen_addr = Some("127.0.0.1:2116".into());
 
         assert_eq!(
             settings
@@ -821,7 +969,7 @@ mod tests {
         let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
         let before = tokio::fs::read(&path).await.unwrap();
         let mut opened = offer("r2");
-        opened.listen_addr = Some("192.0.2.1:2115".into());
+        opened.listen_addr = Some("127.0.0.1:2116".into());
         assert_eq!(
             settings.offer_here(opened.clone(), None).await,
             Outcome::Restart
@@ -884,7 +1032,7 @@ mod tests {
         bad.tls = Some("acme".into());
         settings.offer_here(bad, None).await;
         let mut opened = offer("r3");
-        opened.listen_addr = Some("0.0.0.0:2115".into());
+        opened.listen_addr = Some("127.0.0.1:2116".into());
         assert_eq!(settings.offer_here(opened, None).await, Outcome::Restart);
 
         confirm_start(&path).await;

@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     str::FromStr,
@@ -136,6 +136,12 @@ pub struct PanelCertificate {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AgentConfig {
+    /// The one address the listener uses, in place of the one in
+    /// `listen_addr`, which the panel sets. Never sent by the panel, and here
+    /// rather than beside `listen_addr` because enrolling again keeps this
+    /// section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_address: Option<IpAddr>,
     /// Still used for VNC, which needs Proxmox to install a one-time password.
     #[serde(default = "default_qm_path")]
     pub qm_path: String,
@@ -264,6 +270,7 @@ impl fmt::Debug for ProxmoxToken {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            bind_address: None,
             qm_path: default_qm_path(),
             qemu_config_dir: default_qemu_config_dir(),
             qemu_run_dir: default_qemu_run_dir(),
@@ -290,6 +297,15 @@ impl Default for AgentConfig {
 }
 
 impl Config {
+    /// Where Anchor listens: `listen_addr`, or its port on
+    /// `agent.bind_address` when an admin set one.
+    pub fn listener(&self) -> SocketAddr {
+        match (self.mode, self.agent.bind_address) {
+            (Mode::Agent, Some(address)) => SocketAddr::new(address, self.listen_addr.port()),
+            _ => self.listen_addr,
+        }
+    }
+
     /// The panel key this installation has pinned, if any. Checked when the
     /// file loads, so a key that doesn't parse is never pinned.
     pub fn pinned_key(&self) -> Option<PanelKey> {
