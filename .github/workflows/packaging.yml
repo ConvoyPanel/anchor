@@ -18,7 +18,10 @@ jobs:
       # The maintainer scripts run as root on every node at each upgrade, and
       # the repository script publishes what every node installs.
       - name: shellcheck
-        run: shellcheck packaging/apt/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm
+        run: shellcheck packaging/*.sh packaging/apt/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm
+
+      - name: Purge
+        run: packaging/test-postrm.sh
 
       - name: Install apt-ftparchive
         run: command -v apt-ftparchive || (sudo apt-get update && sudo apt-get install -y apt-utils)

@@ -5,3 +5,33 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
 fi
 
+# `apt purge anchor`, unlike `apt remove`, takes away what enrollment and the
+# panel put on this host. Anchor's binary is gone by now, so this can't ask it.
+if [ "$1" = "purge" ]; then
+    config="${DPKG_ROOT:-}/etc/anchor"
+
+    # Only tokens enrollment created, by the name it gives them. An admin's own
+    # token in anchor.toml is left alone. They go before the file that names
+    # them does.
+    if [ -f "$config/anchor.toml" ]; then
+        tokens=$(sed 's/^[[:space:]]*#.*//' "$config/anchor.toml" |
+            grep -o 'root@pam!convoy-anchor-[A-Za-z0-9._-]*' | sort -u || true)
+        for token in $tokens; do
+            name=${token#root@pam!}
+            if ! timeout 30 pveum user token remove root@pam "$name" >/dev/null 2>&1; then
+                echo "Could not remove the Proxmox API token $token. If it still exists, remove it with: pveum user token remove root@pam $name" >&2
+            fi
+        done
+    fi
+
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table ip convoy_port_forwards >/dev/null 2>&1 || true
+    fi
+
+    rm -rf "$config"
+
+    # Written by `anchor enroll`, for directory storages.
+    dropins="${DPKG_ROOT:-}/etc/systemd/system/anchor.service.d"
+    rm -f "$dropins/50-storage-paths.conf"
+    rmdir "$dropins" 2>/dev/null || true
+fi
