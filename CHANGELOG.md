@@ -7,6 +7,41 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+### Added
+
+- **Consoles close when the panel says so.** A console's token is checked only when the console opens, so one stayed
+  open for up to 12 hours after its user signed out, was suspended or was removed from the server. The panel can now
+  tell the agent to close the consoles of a user, of one sign-in or of a server, directly or through a relay, and
+  Anchor also refuses tokens the panel gave out before that and nobody has used yet. This needs a panel that sends it;
+  with an older one, consoles still end after 12 hours. The capability is `console.close`.
+- **`anchor enroll --bind-address`.** Keeps the agent on one address of the node, such as its Tailscale address, from
+  enrollment on. It is stored as `bind_address` under `[agent]`, which the panel never changes. Until now the panel's
+  next settings put the listener back on every address, and only a firewall kept port 2115 off the internet.
+- **Port forwards for one address.** A forward can name the node's public address it is for, and then doesn't answer
+  on the node's other addresses, its Tailscale one for example. This needs a panel that sends the address. The
+  capability is `networking.port_forwards.address`.
+
+### Changed
+
+- **Port forwards can't take the node's own ports or point back at it.** Anchor leaves out a forward on its own port,
+  on SSH, on the ports Proxmox uses or on a port another service on the node listens on, and one to a loopback or
+  link-local address or to one of the node's own addresses. The rest of the list is applied, and Anchor logs each one
+  it left out and names it in its reply to the panel. A forward that was already in place stays when a service later
+  starts on its port.
+- **`apt purge anchor` removes what Anchor set up.** It deletes `/etc/anchor` with the installation secret, the
+  `convoy-anchor-` Proxmox API token, the port forwards and enrollment's systemd drop-in. All of them used to stay,
+  and installing Anchor again brought the node back without an enrollment. `apt remove` still keeps them.
+
+### Fixed
+
+- **Settings from the panel can't turn on plain HTTP or port 0.** Anchor refuses a revision that turns HTTPS off,
+  except on loopback, that moves a plain HTTP listener to an address the admin didn't set, or that moves the panel's
+  address from HTTPS to HTTP, and reports why to the panel.
+- **Backslashes in a Proxmox path.** A path with a backslash could leave `/api2/json/` and reach the rest of Proxmox's
+  web server. Anchor refuses it. It needed a token the panel signed for that path.
+- **Heartbeats go on when `/etc/pve` hangs.** Each heartbeat reads the cluster CA from there, and one read that never
+  returned stopped every later heartbeat and all settings from the panel. Anchor now gives up on it after 5 seconds.
+
 ## v0.1.0-alpha.5
 
 Goes with Convoy v6.0.0-alpha.6. Nothing changes for a node that is already enrolled.
@@ -73,9 +108,9 @@ panel's certificate.
   enrollment report and `/api/v1/info` list the `panel.identity` capability.
 - **Stopping Anchor cancels jobs and gives the tools time to clean up.** On a stop or a restart Anchor takes no new
   jobs, sends `vzdump` and `qmrestore` SIGTERM so they unlock the guest and remove what they allocated, and waits up
-  to 2 minutes for each before it kills it. Cancelling a job from the panel does the same. Both used to send the
+  to 2 minutes for each before it kills it. Canceling a job from the panel does the same. Both used to send the
   tools SIGKILL. The unit now has `KillMode=mixed` and `TimeoutStopSec=180`, so systemd signals Anchor alone and
-  waits for this, instead of signalling every process Anchor started.
+  waits for this, instead of signaling every process Anchor started.
 - **Console sessions end after 12 hours.** The browser is told why and can reconnect. The panel checks the user's
   access when a session opens, so a user who lost access to a server could keep a console open indefinitely.
 - **Tokens are used once.** Anchor refuses a token from the panel it has already accepted, on every route that changes
@@ -99,14 +134,14 @@ panel's certificate.
 - **Startup cleans up only what Anchor created.** At startup Anchor removes leftover job directories and exports from
   `template_temp_dir` and `export_dir`. It used to delete everything in both, including files an admin kept there.
   Now only entries named with a job id go, and links are never followed.
-- **A failed or cancelled install leaves no guest behind.** `qmrestore` leaves a stub config when it fails or is
-  cancelled, which kept the VMID taken. Anchor now removes the guest its own restore created, as it does when making
+- **A failed or canceled install leaves no guest behind.** `qmrestore` leaves a stub config when it fails or is
+  canceled, which kept the VMID taken. Anchor now removes the guest its own restore created, as it does when making
   the guest a template fails.
 - **Overwriting a template only replaces a template.** An install with overwrite on refuses a VMID that is not a
   template on this node, instead of destroying the guest.
 - **An export refuses a running guest.** `vzdump --mode stop` would shut it down and start it again after the dump,
   so it ran here while the destination restored it.
-- **Cancelling a queued job.** A job cancelled while it waited for its turn could start anyway once a slot opened.
+- **Canceling a queued job.** A job canceled while it waited for its turn could start anyway once a slot opened.
 - **A console that stops reading no longer hangs its session.** A guest that stopped reading its serial port blocked
   the session, so the browser's input, keepalives and close went unanswered.
 - **Download errors no longer include the URL's token.** Errors from a failed download, in the log and in the job's
