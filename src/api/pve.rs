@@ -70,7 +70,8 @@ pub async fn forward(
 /// Keep the call inside the JSON API. The panel signs the exact path, so this
 /// guards against a panel bug rather than an attacker, but a `..` would
 /// otherwise walk out of `/api2/json/` once the URL is normalized. `%2e` counts
-/// as a dot there, so it does here.
+/// as a dot there, so it does here. A `\` counts as a `/` there, and no
+/// Proxmox path has one, so any is refused.
 fn check_path(path: &str) -> Result<()> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let escapes = route.split('/').any(|segment| {
@@ -78,7 +79,7 @@ fn check_path(path: &str) -> Result<()> {
         segment == "." || segment == ".."
     });
 
-    if !route.starts_with(API_ROOT) || escapes {
+    if !route.starts_with(API_ROOT) || escapes || route.contains('\\') {
         return Err(Error::InvalidProxmoxRequest(format!(
             "only paths under {API_ROOT} are forwarded to Proxmox"
         )));
@@ -105,11 +106,16 @@ mod tests {
         assert!(check_path("/api2/json/../extjs/nodes").is_err());
         assert!(check_path("/api2/json/%2E%2E/extjs/nodes").is_err());
         assert!(check_path("/api2/json/./nodes").is_err());
+        // The URL parser reads these as `/api2/extjs/version` and `/`.
+        assert!(check_path(r"/api2/json/x\..\..\extjs\version").is_err());
+        assert!(check_path(r"/api2/json/x\%2e%2e\..\..\").is_err());
+        assert!(check_path(r"/api2/json/nodes\pve1").is_err());
     }
 
     /// A query is not part of the route, so a `..` in it is just a value.
     #[test]
     fn a_dot_dot_in_the_query_is_a_value() {
         assert!(check_path("/api2/json/nodes/pve1/tasks?path=../x").is_ok());
+        assert!(check_path(r"/api2/json/nodes/pve1/tasks?path=..\x").is_ok());
     }
 }
