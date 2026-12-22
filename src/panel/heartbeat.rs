@@ -32,6 +32,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most reading the cluster CA may take. /etc/pve is a FUSE mount, and a
+/// read from it hangs for as long as pmxcfs does.
+const CA_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Who a heartbeat token is for. The panel accepts no other audience on its
 /// heartbeat endpoint, so the token cannot be used anywhere else.
 pub const HEARTBEAT_AUDIENCE: &str = "anchor.heartbeat";
@@ -93,13 +97,13 @@ impl Panel {
         let trust = PanelTrust::for_config(config);
         let builder = tls::panel_client(&trust, config.tls_verify)
             .expect("the panel client's TLS configuration builds");
-        Self::build(builder, trust)
+        Self::build(builder, trust, REQUEST_TIMEOUT)
     }
 
-    fn build(builder: reqwest::ClientBuilder, trust: PanelTrust) -> Self {
+    fn build(builder: reqwest::ClientBuilder, trust: PanelTrust, timeout: Duration) -> Self {
         Self {
             client: builder
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(timeout)
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .expect("the heartbeat client builds"),
@@ -250,7 +254,12 @@ async fn beat(
 
     // Read on every beat: the point is to notice when the file changes.
     let ca = match settings.config().mode {
-        Mode::Agent => report::cluster_ca(Path::new(&settings.config().agent.pve_dir)).await,
+        Mode::Agent => tokio::time::timeout(
+            CA_TIMEOUT,
+            report::cluster_ca(Path::new(&settings.config().agent.pve_dir)),
+        )
+        .await
+        .unwrap_or_default(),
         Mode::Relay => None,
     };
 
@@ -785,6 +794,49 @@ mod tests {
         );
     }
 
+    /// A panel, or a proxy in front of one, that takes the request and never
+    /// answers costs one heartbeat. The next one goes out and is read.
+    #[tokio::test]
+    async fn a_panel_that_never_answers_does_not_stop_the_next_heartbeat() {
+        let hung = Arc::new(Mutex::new(false));
+        let router = Router::new().route(
+            "/api/anchor/heartbeat",
+            post(move || async move {
+                let first = !std::mem::replace(&mut *hung.lock().unwrap(), true);
+                if first {
+                    std::future::pending::<()>().await;
+                }
+                Json(json!({ "config": { "revision": "r2" } }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (_dir, _path, mut settings) = agent_at(&url).await;
+        let trust = PanelTrust::for_config(settings.config());
+        let panel = Panel::build(
+            tls::panel_client(&trust, true).unwrap(),
+            trust,
+            Duration::from_millis(500),
+        );
+        let mut state = Beat::default();
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(10),
+            beat(&panel, &mut settings, None, &mut state),
+        )
+        .await
+        .expect("the heartbeat gives up on a panel that never answers");
+        assert_eq!(first, Outcome::Unchanged);
+        assert_eq!(settings.status().revision, Some("r1"));
+
+        assert_eq!(
+            beat(&panel, &mut settings, None, &mut state).await,
+            Outcome::Applied
+        );
+        assert_eq!(settings.status().revision, Some("r2"));
+    }
+
     #[tokio::test]
     async fn an_older_panels_empty_reply_changes_nothing() {
         let (url, _) = panel(StatusCode::NO_CONTENT, None).await;
@@ -918,7 +970,7 @@ mod tests {
     async fn a_new_listener_asks_for_a_restart() {
         let (url, _) = panel(
             StatusCode::OK,
-            Some(json!({ "config": { "revision": "r2", "listen_addr": "0.0.0.0:2115" } })),
+            Some(json!({ "config": { "revision": "r2", "listen_addr": "127.0.0.1:2116" } })),
         )
         .await;
         let (_dir, path, mut settings) = agent_at(&url).await;
@@ -930,7 +982,7 @@ mod tests {
         assert!(previous_path(&path).exists());
         assert_eq!(
             written(&path).await.listen_addr,
-            "0.0.0.0:2115".parse().unwrap()
+            "127.0.0.1:2116".parse().unwrap()
         );
     }
 
@@ -1213,7 +1265,7 @@ mod tests {
         let builder = reqwest::Client::builder()
             .use_preconfigured_tls(tls::panel_client_config(&trust, roots).unwrap())
             .tls_info(true);
-        Panel::build(builder, trust)
+        Panel::build(builder, trust, REQUEST_TIMEOUT)
     }
 
     const IDENTITY: &str = "/api/anchor/identity";
