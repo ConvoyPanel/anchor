@@ -388,6 +388,12 @@ impl Settings {
             candidate.tls = tls.parse()?;
         }
         candidate.validate().map_err(|error| error.to_string())?;
+        if before.panel_url.scheme() == "https" && candidate.panel_url.scheme() == "http" {
+            return Err(format!(
+                "panel_url \"{}\" is plain HTTP. Only an admin can set that, in anchor.toml on this host",
+                candidate.panel_url
+            ));
+        }
         check_listener(&before, &candidate)?;
 
         Ok(candidate)
@@ -891,6 +897,8 @@ mod tests {
             ("tls", "acme", "tls must be"),
             ("panel_url", "not a url", "panel_url"),
             ("panel_url", "ftp://panel.example.com/", "http or https"),
+            // The one in the file is HTTPS.
+            ("panel_url", "http://panel.example.com/", "plain HTTP"),
         ] {
             let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
             let before = tokio::fs::read(&path).await.unwrap();
