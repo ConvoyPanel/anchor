@@ -9,11 +9,14 @@
 //! nftables rules live in the kernel and are gone after a reboot, so the last
 //! set applied is kept on disk and applied again when Anchor starts.
 
+mod host;
+
 use std::{
-    fmt::Write as _, io, net::Ipv4Addr, path::Path, process::Stdio, sync::Arc, time::Duration,
+    collections::HashSet, fmt::Write as _, io, net::Ipv4Addr, path::Path, process::Stdio,
+    sync::Arc, time::Duration,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
 
@@ -21,6 +24,9 @@ use crate::{
     config::{AgentConfig, Config, Mode, write_private},
     error::{Error, Result},
 };
+
+use host::Host;
+pub use host::Refused;
 
 /// The nftables table Anchor owns. Nothing outside it is touched.
 pub const TABLE: &str = "convoy_port_forwards";
@@ -41,7 +47,7 @@ const NFT_TIMEOUT: Duration = Duration::from_secs(30);
 /// file another.
 static APPLYING: Mutex<()> = Mutex::const_new(());
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Tcp,
@@ -58,17 +64,22 @@ impl Protocol {
 }
 
 /// One forward: `port` on this node to `destination:destination_port`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
     pub protocol: Protocol,
     pub port: u16,
+    /// The public address the forward is for. Traffic to the node's other
+    /// addresses on this port is left alone. Absent, as from a panel that
+    /// doesn't send it, the forward is on every address of the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Ipv4Addr>,
     pub destination: Ipv4Addr,
     pub destination_port: u16,
 }
 
-/// The request body as it arrives.
-#[derive(Debug, Deserialize)]
+/// The request body as it arrives, and the saved set.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     forwards: Vec<Forward>,
@@ -125,6 +136,22 @@ impl PortForwards {
         self.0.len()
     }
 
+    /// The protocol and port of each forward.
+    fn ports(&self) -> HashSet<(Protocol, u16)> {
+        self.0
+            .iter()
+            .map(|forward| (forward.protocol, forward.port))
+            .collect()
+    }
+
+    /// The set as a request body, which is the form it is saved in.
+    fn to_body(&self) -> Vec<u8> {
+        serde_json::to_vec(&Request {
+            forwards: self.0.clone(),
+        })
+        .expect("port forwards serialize")
+    }
+
     /// The `nft -f` script that replaces Anchor's table with this set.
     ///
     /// `add table` first so that `delete table` has something to delete on a
@@ -141,9 +168,13 @@ impl PortForwards {
              priority dstnat; policy accept;\n"
         ));
         for forward in &self.0 {
+            let on = match forward.address {
+                Some(address) => format!("ip daddr {address}"),
+                None => "fib daddr type local".to_owned(),
+            };
             let _ = writeln!(
                 script,
-                "        fib daddr type local {} dport {} dnat to {}:{}",
+                "        {on} {} dport {} dnat to {}:{}",
                 forward.protocol.nft(),
                 forward.port,
                 forward.destination,
@@ -168,23 +199,73 @@ pub fn verify(sha256: &str, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Apply `forwards`, then save `body` so the same set comes back after a
-/// restart. Nothing is saved when `nft` refuses the set.
-pub async fn replace(agent: &AgentConfig, forwards: &PortForwards, body: &[u8]) -> Result<()> {
-    let _applying = APPLYING.lock().await;
+/// What became of a set the panel sent.
+#[derive(Debug, Serialize)]
+pub struct Applied {
+    pub applied: usize,
+    /// Left out when empty, which is what a panel that doesn't know of it
+    /// expects.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
+}
 
-    apply(agent, forwards).await.inspect_err(|error| {
-        tracing::warn!(%error, "could not apply port forwards");
-    })?;
+/// Apply the `forwards` this node allows, then save them so the same set comes
+/// back after a restart. Nothing is saved when `nft` refuses the set.
+pub async fn replace(config: &Config, forwards: PortForwards, body: &[u8]) -> Result<Applied> {
+    let _applying = APPLYING.lock().await;
+    let agent = &config.agent;
+
+    let existing = match saved(agent).await {
+        Ok(Some(saved)) => saved.ports(),
+        // Unreadable is as good as none: this set replaces it.
+        Ok(None) | Err(_) => HashSet::new(),
+    };
+    let host = Host::read(config).await;
+    let (forwards, refused) = host.check(forwards, &existing);
+    let body = if refused.is_empty() {
+        body.to_vec()
+    } else {
+        forwards.to_body()
+    };
+
+    let applied = forwards.count();
+    apply(agent, &host.resolve(forwards))
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(%error, "could not apply port forwards");
+        })?;
 
     let path = Path::new(&agent.port_forwards_state_path);
-    write_private(path, body).await.inspect_err(|error| {
+    write_private(path, &body).await.inspect_err(|error| {
         tracing::warn!(
             path = %path.display(),
             %error,
             "applied port forwards but could not save them"
         );
-    })
+    })?;
+
+    Ok(Applied { applied, refused })
+}
+
+/// The last set applied, or `None` when nothing has been saved yet.
+async fn saved(agent: &AgentConfig) -> Result<Option<PortForwards>> {
+    match tokio::fs::read(&agent.port_forwards_state_path).await {
+        Ok(body) => PortForwards::parse(&body).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Apply a saved set, leaving out what this node refuses: a build before it
+/// checked saved whatever it was sent. Returns how many were applied.
+async fn apply_saved(config: &Config, forwards: PortForwards) -> Result<usize> {
+    let host = Host::read(config).await;
+    let existing = forwards.ports();
+    let (forwards, _) = host.check(forwards, &existing);
+    let applied = forwards.count();
+    apply(&config.agent, &host.resolve(forwards)).await?;
+
+    Ok(applied)
 }
 
 /// How often Anchor checks that its table is still in the kernel.
@@ -210,7 +291,7 @@ pub async fn keep_applied(config: Arc<Config>) {
     let mut failing = false;
     loop {
         ticker.tick().await;
-        match reconcile(&config.agent).await {
+        match reconcile(&config).await {
             Ok(Some(applied)) => {
                 tracing::warn!(
                     applied,
@@ -231,22 +312,18 @@ pub async fn keep_applied(config: Arc<Config>) {
 
 /// Apply the saved set if the table is missing. `Some` with the number of
 /// forwards when it was applied, `None` when there was nothing to do.
-async fn reconcile(agent: &AgentConfig) -> Result<Option<usize>> {
+async fn reconcile(config: &Config) -> Result<Option<usize>> {
     let _applying = APPLYING.lock().await;
 
-    let body = match tokio::fs::read(&agent.port_forwards_state_path).await {
-        Ok(body) => body,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(forwards) = saved(&config.agent).await? else {
+        return Ok(None);
     };
-    let forwards = PortForwards::parse(&body)?;
     // An empty set is no table at all.
-    if forwards.count() == 0 || table_present(agent).await? {
+    if forwards.count() == 0 || table_present(&config.agent).await? {
         return Ok(None);
     }
 
-    apply(agent, &forwards).await?;
-    Ok(Some(forwards.count()))
+    apply_saved(config, forwards).await.map(Some)
 }
 
 /// Whether Anchor's table is in the kernel: `nft list table` fails when it
@@ -283,7 +360,7 @@ pub async fn restore(config: Arc<Config>) {
         return;
     }
 
-    match try_restore(&config.agent).await {
+    match try_restore(&config).await {
         Ok(Some(applied)) => tracing::info!(applied, "restored port forwards"),
         Ok(None) => {}
         Err(error) => tracing::warn!(
@@ -295,18 +372,13 @@ pub async fn restore(config: Arc<Config>) {
 }
 
 /// `None` when nothing has been saved yet.
-async fn try_restore(agent: &AgentConfig) -> Result<Option<usize>> {
+async fn try_restore(config: &Config) -> Result<Option<usize>> {
     let _applying = APPLYING.lock().await;
 
-    let body = match tokio::fs::read(&agent.port_forwards_state_path).await {
-        Ok(body) => body,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let forwards = PortForwards::parse(&body)?;
-    apply(agent, &forwards).await?;
-
-    Ok(Some(forwards.count()))
+    match saved(&config.agent).await? {
+        Some(forwards) => apply_saved(config, forwards).await.map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Pipe the rendered script to `nft -f -`.
@@ -362,7 +434,7 @@ async fn apply(agent: &AgentConfig, forwards: &PortForwards) -> Result<()> {
 pub(crate) mod testing {
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
-    use crate::config::AgentConfig;
+    use crate::config::{AgentConfig, Config, Mode};
 
     /// A stand-in `nft` in a scratch directory that keeps every script it is
     /// given, and an agent configured to use it with its state file beside it.
@@ -420,10 +492,10 @@ pub(crate) mod testing {
             agent.port_forwards_state_path = self.state_path().display().to_string();
         }
 
-        pub fn agent(&self) -> AgentConfig {
-            let mut agent = AgentConfig::default();
-            self.configure(&mut agent);
-            agent
+        pub fn config(&self) -> Config {
+            let mut config = crate::panel::settings::testing::config(Mode::Agent);
+            self.configure(&mut config.agent);
+            config
         }
 
         pub fn state_path(&self) -> PathBuf {
@@ -542,6 +614,27 @@ mod tests {
         .unwrap();
 
         assert_eq!(one.render(), other.render());
+    }
+
+    /// Only the bridge's public address, when the panel says which it is.
+    #[test]
+    fn a_forward_with_an_address_matches_only_that_address() {
+        let mut one = forward("tcp", 20022, "10.98.0.5", 22);
+        one["address"] = json!("203.0.113.7");
+        let forwards = parse(json!({ "forwards": [one] })).unwrap();
+
+        let script = forwards.render();
+
+        assert!(
+            script.contains("        ip daddr 203.0.113.7 tcp dport 20022 dnat to 10.98.0.5:22\n")
+        );
+        assert!(!script.contains("fib daddr"));
+
+        for address in ["203.0.113.7/32", "node.example.com", "2001:db8::1"] {
+            let mut bad = forward("tcp", 20022, "10.98.0.5", 22);
+            bad["address"] = json!(address);
+            refused(json!({ "forwards": [bad] }));
+        }
     }
 
     #[test]
@@ -709,13 +802,14 @@ mod tests {
     #[tokio::test]
     async fn pipes_the_script_to_nft_and_saves_the_exact_body() {
         let nft = FakeNft::recording();
-        let agent = nft.agent();
         let body = br#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#;
-        let forwards = PortForwards::parse(body).unwrap();
+        let script = PortForwards::parse(body).unwrap().render();
 
-        replace(&agent, &forwards, body).await.unwrap();
+        replace(&nft.config(), PortForwards::parse(body).unwrap(), body)
+            .await
+            .unwrap();
 
-        assert_eq!(nft.scripts(), [forwards.render()]);
+        assert_eq!(nft.scripts(), [script]);
         assert_eq!(std::fs::read(nft.state_path()).unwrap(), body);
         assert_eq!(
             std::fs::metadata(nft.state_path())
@@ -732,15 +826,55 @@ mod tests {
         assert_eq!(left, ["port-forwards.json"]);
     }
 
+    /// Loopback and SSH stand for everything `host` refuses. The rest of the
+    /// set is applied, and only that is saved, so a restart brings back no
+    /// more.
+    #[tokio::test]
+    async fn leaves_out_what_the_node_refuses() {
+        let nft = FakeNft::recording();
+        let body = br#"{"forwards":[{"protocol":"tcp","port":22,"destination":"10.98.0.5","destination_port":22},{"protocol":"tcp","port":39997,"destination":"127.0.0.1","destination_port":2115},{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#;
+
+        let outcome = replace(&nft.config(), PortForwards::parse(body).unwrap(), body)
+            .await
+            .unwrap();
+
+        let outcome = serde_json::to_value(outcome).unwrap();
+        assert_eq!(outcome["applied"], 1);
+        assert_eq!(
+            outcome["refused"],
+            json!([
+                { "protocol": "tcp", "port": 22, "reason": "port 22 is reserved for this node's services" },
+                { "protocol": "tcp", "port": 39997, "reason": "127.0.0.1 is not an address a guest can have" },
+            ])
+        );
+        assert_eq!(nft.scripts()[0].matches("dnat to").count(), 1);
+        assert_eq!(
+            std::fs::read(nft.state_path()).unwrap(),
+            br#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#
+        );
+    }
+
+    /// Saved by a build that applied whatever it was sent.
+    #[tokio::test]
+    async fn restoring_leaves_out_what_the_node_refuses() {
+        let nft = FakeNft::recording();
+        save(
+            &nft,
+            br#"{"forwards":[{"protocol":"tcp","port":8006,"destination":"10.98.0.5","destination_port":22},{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#,
+        );
+
+        assert_eq!(try_restore(&nft.config()).await.unwrap(), Some(1));
+        assert!(!nft.scripts()[0].contains("8006"));
+    }
+
     #[tokio::test]
     async fn a_refused_ruleset_saves_nothing_and_keeps_nfts_stderr() {
         let nft = FakeNft::failing();
-        let agent = nft.agent();
         std::fs::create_dir_all(nft.state_path().parent().unwrap()).unwrap();
         std::fs::write(nft.state_path(), br#"{"forwards":[]}"#).unwrap();
         let body = br#"{"forwards":[{"protocol":"udp","port":20053,"destination":"10.98.0.5","destination_port":53}]}"#;
 
-        let error = replace(&agent, &PortForwards::parse(body).unwrap(), body)
+        let error = replace(&nft.config(), PortForwards::parse(body).unwrap(), body)
             .await
             .unwrap_err();
 
@@ -758,7 +892,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_nft_is_an_nft_error() {
         let nft = FakeNft::recording();
-        let mut agent = nft.agent();
+        let mut agent = nft.config().agent;
         agent.nft_path = nft.dir.path().join("absent").display().to_string();
 
         let error = apply(&agent, &PortForwards(Vec::new())).await.unwrap_err();
@@ -769,12 +903,11 @@ mod tests {
     #[tokio::test]
     async fn restoring_applies_the_saved_set() {
         let nft = FakeNft::recording();
-        let agent = nft.agent();
         let body = br#"{"forwards":[{"protocol":"tcp","port":20080,"destination":"10.98.0.6","destination_port":80}]}"#;
         std::fs::create_dir_all(nft.state_path().parent().unwrap()).unwrap();
         std::fs::write(nft.state_path(), body).unwrap();
 
-        assert_eq!(try_restore(&agent).await.unwrap(), Some(1));
+        assert_eq!(try_restore(&nft.config()).await.unwrap(), Some(1));
         assert_eq!(nft.scripts(), [PortForwards::parse(body).unwrap().render()]);
         // Restoring does not rewrite what it read.
         assert_eq!(std::fs::read(nft.state_path()).unwrap(), body);
@@ -784,7 +917,7 @@ mod tests {
     async fn restoring_with_nothing_saved_runs_nothing() {
         let nft = FakeNft::recording();
 
-        assert_eq!(try_restore(&nft.agent()).await.unwrap(), None);
+        assert_eq!(try_restore(&nft.config()).await.unwrap(), None);
         assert!(nft.scripts().is_empty());
     }
 
@@ -795,7 +928,7 @@ mod tests {
         std::fs::write(nft.state_path(), b"{\"forwards\": [").unwrap();
 
         assert!(matches!(
-            try_restore(&nft.agent()).await,
+            try_restore(&nft.config()).await,
             Err(Error::InvalidPortForwards(_))
         ));
         assert!(nft.scripts().is_empty());
@@ -847,22 +980,22 @@ mod tests {
             br#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#,
         );
 
-        assert_eq!(reconcile(&nft.agent()).await.unwrap(), Some(1));
+        assert_eq!(reconcile(&nft.config()).await.unwrap(), Some(1));
         assert_eq!(nft.scripts().len(), 1);
 
         // Present: nothing to do.
         std::fs::write(nft.dir.path().join("table"), b"").unwrap();
-        assert_eq!(reconcile(&nft.agent()).await.unwrap(), None);
+        assert_eq!(reconcile(&nft.config()).await.unwrap(), None);
         assert_eq!(nft.scripts().len(), 1);
     }
 
     #[tokio::test]
     async fn an_empty_or_missing_set_needs_no_table() {
         let nft = FakeNft::recording();
-        assert_eq!(reconcile(&nft.agent()).await.unwrap(), None);
+        assert_eq!(reconcile(&nft.config()).await.unwrap(), None);
 
         save(&nft, br#"{"forwards":[]}"#);
-        assert_eq!(reconcile(&nft.agent()).await.unwrap(), None);
+        assert_eq!(reconcile(&nft.config()).await.unwrap(), None);
         assert!(nft.scripts().is_empty());
     }
 }

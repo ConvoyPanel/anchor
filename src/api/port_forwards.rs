@@ -1,19 +1,14 @@
 use axum::{Json, body::Body, extract::State, http::HeaderMap};
-use serde::Serialize;
 
 use super::{AppState, bearer, ensure_agent, read_body};
 use crate::{
     error::{Error, Result},
-    port_forwards::{self, MAX_BODY_BYTES, PortForwards},
+    port_forwards::{self, Applied, MAX_BODY_BYTES, PortForwards},
     protocol::decode_port_forwards,
 };
 
-#[derive(Debug, Serialize)]
-pub struct Applied {
-    applied: usize,
-}
-
-/// Replace every port forward on this node with the list in the body.
+/// Replace every port forward on this node with the list in the body, less the
+/// ones this node refuses, which the reply names.
 ///
 /// The body is read only once the token has been checked, and must hash to the
 /// token's `sha256` before it is parsed.
@@ -37,10 +32,12 @@ pub async fn replace(
     port_forwards::verify(&claims.port_forwards.sha256, &body)?;
     let forwards = PortForwards::parse(&body)?;
 
-    port_forwards::replace(&state.config.agent, &forwards, &body).await?;
+    let outcome = port_forwards::replace(&state.config, forwards, &body).await?;
+    tracing::info!(
+        applied = outcome.applied,
+        refused = outcome.refused.len(),
+        "port forwards applied"
+    );
 
-    let applied = forwards.count();
-    tracing::info!(applied, "port forwards applied");
-
-    Ok(Json(Applied { applied }))
+    Ok(Json(outcome))
 }

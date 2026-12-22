@@ -96,6 +96,10 @@ pub const PVE_PROXY_CAPABILITY: &str = "pve.proxy";
 /// This node applies the port forwards the panel sends, as DNAT rules in an
 /// nftables table of Anchor's own.
 pub const PORT_FORWARDS_CAPABILITY: &str = "networking.port_forwards";
+/// A forward may name the one address of the node it is for. The panel may send
+/// `address` only to an agent that reports this: an older one refuses the
+/// whole list over a field it doesn't know.
+pub const PORT_FORWARD_ADDRESS_CAPABILITY: &str = "networking.port_forwards.address";
 pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// This build applies the settings the panel sends in its heartbeat reply, so
 /// the panel is free to send them. Reported by agents and relays alike, and in
@@ -170,6 +174,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             }
             if config.agent.port_forwards_enabled {
                 capabilities.push(PORT_FORWARDS_CAPABILITY);
+                capabilities.push(PORT_FORWARD_ADDRESS_CAPABILITY);
             }
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
             capabilities.push(PANEL_IDENTITY_CAPABILITY);
