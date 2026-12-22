@@ -201,7 +201,7 @@ async fn serve(path: PathBuf) -> Result<()> {
             let _ = stopping.send(true);
         }
     };
-    // Jobs are cancelled the moment a stop begins, alongside the requests in
+    // Jobs are canceled the moment a stop begins, alongside the requests in
     // flight rather than after them, so vzdump and qmrestore have the whole
     // of their grace to unlock and clean up inside the unit's TimeoutStopSec.
     let closing = {
@@ -244,7 +244,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     sweeper.abort();
     forwards.abort();
 
-    // Jobs outlive the listener. Their cancelling is what lets vzdump and
+    // Jobs outlive the listener. Their canceling is what lets vzdump and
     // qmrestore unlock and clean up before the process goes.
     let _ = closing.await;
 
@@ -259,7 +259,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// How long a stop waits for cancelled jobs to clean up. Past
+/// How long a stop waits for canceled jobs to clean up. Past
 /// `TERMINATE_GRACE`, so a tool that ignores SIGTERM is killed before this
 /// runs out, and inside the unit's `TimeoutStopSec`.
 const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(150);

@@ -521,7 +521,7 @@ async fn read_rejection(path: &Path) -> Option<Rejection> {
 /// long as this process runs, and still reported.
 async fn write_rejection(config_path: &Path, rejection: &Rejection) {
     let path = rejected_path(config_path);
-    let contents = serde_json::to_vec(rejection).expect("a rejection serialises");
+    let contents = serde_json::to_vec(rejection).expect("a rejection serializes");
     if let Err(error) = write_private(&path, &contents).await {
         tracing::warn!(path = %path.display(), %error, "could not record the refused settings");
     }

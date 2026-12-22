@@ -295,14 +295,14 @@ async fn send(
         .join("api/anchor/heartbeat")
         .expect("validated panel URL accepts a relative endpoint");
     let pinned = settings.config().pinned_key();
-    // Serialised here, not by reqwest, because the token signs these bytes.
+    // Serialized here, not by reqwest, because the token signs these bytes.
     let body = serde_json::to_vec(&heartbeat(
         settings,
         ca,
         state.send_ca,
         state.tls_for(endpoint),
     ))
-    .expect("a heartbeat serialises");
+    .expect("a heartbeat serializes");
 
     let token = pinned.is_some() || state.auth.use_token();
     let request = post(&panel.client, &url, settings.config(), &body, token);
@@ -661,7 +661,7 @@ mod tests {
         },
         config::{Config, PanelCertificate, Tls},
         panel::{
-            identity::testing::{Behaviour, FakePanel, Seen, SigningKey},
+            identity::testing::{Behavior, FakePanel, Seen, SigningKey},
             report::tests::{REAL_CA, REAL_CA_FINGERPRINT},
             settings::{
                 previous_path,
@@ -1303,7 +1303,7 @@ mod tests {
     /// panel is treated as unreachable, and nothing in the reply is read.
     #[tokio::test]
     async fn reads_nothing_from_a_reply_the_pinned_key_did_not_sign() {
-        type Change = fn(&mut Behaviour);
+        type Change = fn(&mut Behavior);
         let cases: [(&str, Change); 5] = [
             ("another key", |panel| panel.key = Some(SigningKey::next())),
             ("no signature", |panel| panel.key = None),

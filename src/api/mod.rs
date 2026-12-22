@@ -140,7 +140,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             capabilities.push(SCHEMA_CAPABILITY);
             if config.agent.templates_enabled {
                 capabilities.push(TEMPLATE_CAPABILITY);
-                // Same pipeline, but only an agent that honours
+                // Same pipeline, but only an agent that honors
                 // `finalize_as_template` may receive a migration.
                 capabilities.push(MIGRATION_INSTALL_CAPABILITY);
                 capabilities.push(MIGRATION_INSTALL_CA_CAPABILITY);
@@ -337,7 +337,7 @@ async fn job_status(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Job>> {
-    authorise_job(&state, &headers, &id, JobAction::Status)?;
+    authorize_job(&state, &headers, &id, JobAction::Status)?;
 
     Ok(Json(state.jobs.get(&id)?))
 }
@@ -347,7 +347,7 @@ async fn cancel_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Job>> {
-    authorise_job(&state, &headers, &id, JobAction::Cancel)?;
+    authorize_job(&state, &headers, &id, JobAction::Cancel)?;
 
     Ok(Json(state.jobs.cancel(&id)?))
 }
@@ -359,12 +359,12 @@ enum JobAction {
 
 /// A job token names the job it may touch, so one minted to poll install A
 /// cannot be replayed to cancel install B.
-fn authorise_job(state: &AppState, headers: &HeaderMap, id: &str, action: JobAction) -> Result<()> {
+fn authorize_job(state: &AppState, headers: &HeaderMap, id: &str, action: JobAction) -> Result<()> {
     let claims = decode_template(bearer(headers)?, &state.config)?;
     ensure_agent(state)?;
 
     // A status poll changes nothing, so only a cancel is taken once.
-    let cancelling = matches!(action, JobAction::Cancel);
+    let canceling = matches!(action, JobAction::Cancel);
     let job = match (&claims.template, action) {
         (TemplateAction::Status { job }, JobAction::Status) => job,
         (TemplateAction::Cancel { job }, JobAction::Cancel) => job,
@@ -374,7 +374,7 @@ fn authorise_job(state: &AppState, headers: &HeaderMap, id: &str, action: JobAct
     if job != id {
         return Err(Error::InvalidSession);
     }
-    if cancelling {
+    if canceling {
         state.replay.admit(&claims)?;
     }
 
@@ -972,7 +972,7 @@ mod tests {
     /// `Status` and `Cancel` are one pair of commands over both kinds of job,
     /// so the shared route answers for either.
     #[tokio::test]
-    async fn the_shared_job_route_authorises_the_same_way() {
+    async fn the_shared_job_route_authorizes_the_same_way() {
         let router = router(config(Mode::Agent));
 
         let status = status_of(
@@ -1064,7 +1064,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
-    /// A token authorises one artifact, not the dump directory.
+    /// A token authorizes one artifact, not the dump directory.
     #[tokio::test]
     async fn a_token_for_one_artifact_cannot_fetch_another() {
         let (router, _dir, id, _) = node_with_artifact(b"payload").await;
@@ -1300,7 +1300,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ignores_a_range_header_it_cannot_honour_and_serves_everything() {
+    async fn ignores_a_range_header_it_cannot_honor_and_serves_everything() {
         let payload = b"a-migration-artifact";
         let (router, _dir, id, _) = node_with_artifact(payload).await;
 

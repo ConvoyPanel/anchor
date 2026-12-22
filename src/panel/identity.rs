@@ -699,7 +699,7 @@ pub(crate) mod testing {
 
     /// How the fake panel answers. Changed between requests with
     /// [`FakePanel::set`].
-    pub struct Behaviour {
+    pub struct Behavior {
         /// The key it signs with. None answers unsigned, as a panel from
         /// before keys does, and has no identity document.
         pub key: Option<SigningKey>,
@@ -721,11 +721,11 @@ pub(crate) mod testing {
     }
 
     #[derive(Clone)]
-    pub struct FakePanel(Arc<Mutex<Behaviour>>);
+    pub struct FakePanel(Arc<Mutex<Behavior>>);
 
     impl FakePanel {
         pub fn signed_by(key: Option<SigningKey>) -> Self {
-            Self(Arc::new(Mutex::new(Behaviour {
+            Self(Arc::new(Mutex::new(Behavior {
                 key,
                 skew: 0,
                 nonce: None,
@@ -740,7 +740,7 @@ pub(crate) mod testing {
             })))
         }
 
-        pub fn set(&self, change: impl FnOnce(&mut Behaviour)) {
+        pub fn set(&self, change: impl FnOnce(&mut Behavior)) {
             change(&mut self.0.lock().unwrap());
         }
 
@@ -777,7 +777,7 @@ pub(crate) mod testing {
         }
     }
 
-    impl Behaviour {
+    impl Behavior {
         pub fn identity(&self) -> Value {
             let key = self.key.as_ref().expect("a panel with a key");
             json!({
@@ -800,26 +800,26 @@ pub(crate) mod testing {
         headers: HeaderMap,
         body: Bytes,
     ) -> Response {
-        let mut behaviour = panel.0.lock().unwrap();
-        behaviour.requests.push(Seen {
+        let mut behavior = panel.0.lock().unwrap();
+        behavior.requests.push(Seen {
             method: method.clone(),
             path: uri.path().to_owned(),
             headers: headers.clone(),
             body: serde_json::from_slice(&body).unwrap_or(Value::Null),
         });
 
-        let (status, body) = match (uri.path(), behaviour.key.is_some()) {
-            ("/api/anchor/identity", true) => (StatusCode::OK, Some(behaviour.identity())),
+        let (status, body) = match (uri.path(), behavior.key.is_some()) {
+            ("/api/anchor/identity", true) => (StatusCode::OK, Some(behavior.identity())),
             ("/api/anchor/heartbeat", _) => (
-                behaviour.heartbeat_status,
-                behaviour
+                behavior.heartbeat_status,
+                behavior
                     .heartbeat
                     .clone()
-                    .map(|body| with_identity(&behaviour, body)),
+                    .map(|body| with_identity(&behavior, body)),
             ),
             ("/api/anchor/enroll", _) => (
-                behaviour.enroll_status,
-                Some(with_identity(&behaviour, behaviour.enroll.clone())),
+                behavior.enroll_status,
+                Some(with_identity(&behavior, behavior.enroll.clone())),
             ),
             _ => (
                 StatusCode::NOT_FOUND,
@@ -833,13 +833,13 @@ pub(crate) mod testing {
             axum::http::header::CONTENT_TYPE,
             "application/json".parse().unwrap(),
         );
-        let signer = behaviour
+        let signer = behavior
             .signers
             .iter()
             .find(|(path, _)| *path == uri.path())
-            .map_or_else(|| behaviour.key.clone(), |(_, signer)| signer.clone());
+            .map_or_else(|| behavior.key.clone(), |(_, signer)| signer.clone());
         if let Some(key) = &signer {
-            let nonce = behaviour.nonce.clone().unwrap_or_else(|| {
+            let nonce = behavior.nonce.clone().unwrap_or_else(|| {
                 headers
                     .get(NONCE_HEADER)
                     .and_then(|value| value.to_str().ok())
@@ -849,7 +849,7 @@ pub(crate) mod testing {
             let header = key.header(
                 status.as_u16(),
                 &nonce,
-                now() + behaviour.skew,
+                now() + behavior.skew,
                 body.as_bytes(),
             );
             response
@@ -862,11 +862,11 @@ pub(crate) mod testing {
 
     /// A JSON object reply with `panel_identity` added, when the panel has a
     /// key and the reply is a success.
-    fn with_identity(behaviour: &Behaviour, mut body: Value) -> Value {
-        if behaviour.key.is_some()
+    fn with_identity(behavior: &Behavior, mut body: Value) -> Value {
+        if behavior.key.is_some()
             && let Some(object) = body.as_object_mut()
         {
-            object.insert("panel_identity".into(), behaviour.identity());
+            object.insert("panel_identity".into(), behavior.identity());
         }
         body
     }

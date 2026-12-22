@@ -97,7 +97,7 @@ async fn install(
 /// The VMID is free when this starts: it was checked before the download, or
 /// freed by `destroy_existing`. So a guest there after a step fails is the one
 /// this restore made, and it is removed. A `qmrestore` that fails or is
-/// cancelled leaves a stub config behind, and a cancelled `qm template` a guest
+/// canceled leaves a stub config behind, and a canceled `qm template` a guest
 /// that is not quite a template. Either would hold the VMID against the
 /// panel's next attempt, which may only overwrite a template.
 async fn restore(
@@ -126,7 +126,7 @@ async fn restore(
 
 async fn remove_failed_guest(jobs: &Jobs, vmid: u32) {
     tracing::info!(vmid, "removing the guest a failed restore left behind");
-    // Not under the job's cancel: a cancelled job is when this is needed most.
+    // Not under the job's cancel: a canceled job is when this is needed most.
     let removed = qm(
         jobs,
         &["destroy", &vmid.to_string(), "--skiplock", "1"],
@@ -250,8 +250,8 @@ async fn download(
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         match attempt_download(&client, jobs, id, spec, cancel, archive, &mut partial).await {
             Ok(()) => return Ok(hex::encode(partial.hasher.finalize())),
-            // A cancelled job must not be retried into life again.
-            Err(Error::TemplateCancelled) => return Err(Error::TemplateCancelled),
+            // A canceled job must not be retried into life again.
+            Err(Error::TemplateCanceled) => return Err(Error::TemplateCanceled),
             Err(error) => {
                 tracing::warn!(
                     job = id,
@@ -263,7 +263,7 @@ async fn download(
                 last_error = Some(error);
                 if attempt < DOWNLOAD_ATTEMPTS {
                     tokio::select! {
-                        () = cancel.cancelled() => return Err(Error::TemplateCancelled),
+                        () = cancel.canceled() => return Err(Error::TemplateCanceled),
                         () = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
                     }
                 }
@@ -373,13 +373,13 @@ async fn attempt_download(
     file.seek(SeekFrom::Start(partial.received)).await?;
 
     let mut stream = response.bytes_stream();
-    let cancelled = cancel.cancelled();
-    tokio::pin!(cancelled);
+    let canceled = cancel.canceled();
+    tokio::pin!(canceled);
 
     loop {
         let chunk = tokio::select! {
             biased;
-            () = &mut cancelled => return Err(Error::TemplateCancelled),
+            () = &mut canceled => return Err(Error::TemplateCanceled),
             chunk = stream.next() => chunk,
         };
 

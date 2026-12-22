@@ -29,7 +29,7 @@ const CHUNK: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Requested {
     /// The whole representation: no `Range`, or one this server will not
-    /// honour. RFC 9110 lets a server ignore a `Range` it does not understand,
+    /// honor. RFC 9110 lets a server ignore a `Range` it does not understand,
     /// and answering 200 with the full body is always correct.
     Full,
     /// A satisfiable range, inclusive at both ends the way HTTP counts.
@@ -38,7 +38,7 @@ enum Requested {
     Unsatisfiable,
 }
 
-/// Stream one artifact, honouring `Range`.
+/// Stream one artifact, honoring `Range`.
 ///
 /// Resumption is not a nicety here. The install side on the destination retries
 /// a dropped download three times, and without `Range` each retry starts the
@@ -50,7 +50,7 @@ pub async fn download(
     Query(query): Query<TokenQuery>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let artifact = authorise(&state, &headers, query.token.as_deref(), &id, Access::Fetch)?;
+    let artifact = authorize(&state, &headers, query.token.as_deref(), &id, Access::Fetch)?;
 
     let mut file = tokio::fs::File::open(&artifact.path)
         .await
@@ -108,7 +108,7 @@ pub async fn discard(
     Query(query): Query<TokenQuery>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
-    let artifact = authorise(
+    let artifact = authorize(
         &state,
         &headers,
         query.token.as_deref(),
@@ -153,7 +153,7 @@ pub struct TokenQuery {
 /// download artifact A cannot be replayed against artifact B, and a `Fetch`
 /// token cannot delete anything. Neither is a bearer token for the dump
 /// directory: an id that is not in the registry resolves to nothing at all.
-fn authorise(
+fn authorize(
     state: &AppState,
     headers: &HeaderMap,
     query_token: Option<&str>,
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_a_range_header_it_cannot_honour() {
+    fn ignores_a_range_header_it_cannot_honor() {
         for header in [
             "items=0-10",
             "bytes=abc-def",

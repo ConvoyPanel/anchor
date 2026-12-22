@@ -41,12 +41,14 @@ pub enum JobStatus {
     Finalizing,
     Completed,
     Failed,
-    Cancelled,
+    /// `cancelled` on the wire, which is what the panel reads.
+    #[serde(rename = "cancelled")]
+    Canceled,
 }
 
 impl JobStatus {
     fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Completed | Self::Failed | Self::Canceled)
     }
 }
 
@@ -140,7 +142,7 @@ struct Entry {
 ///
 /// A flag rather than a notification: a job checks it between phases and
 /// while it waits for its turn, so a cancel that arrives while nothing is
-/// listening is not lost. Every future from [`Cancel::cancelled`] sees one
+/// listening is not lost. Every future from [`Cancel::canceled`] sees one
 /// made before it existed.
 #[derive(Clone, Debug)]
 pub struct Cancel(Arc<watch::Sender<bool>>);
@@ -159,23 +161,23 @@ impl Cancel {
         self.0.send_replace(true);
     }
 
-    pub fn is_cancelled(&self) -> bool {
+    pub fn is_canceled(&self) -> bool {
         *self.0.borrow()
     }
 
-    /// Resolves once the job has been cancelled, at once if it already was.
-    pub async fn cancelled(&self) {
+    /// Resolves once the job has been canceled, at once if it already was.
+    pub async fn canceled(&self) {
         let mut receiver = self.0.subscribe();
         // The sender lives as long as `self`, so this only returns once the
         // flag is set.
-        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+        let _ = receiver.wait_for(|canceled| *canceled).await;
     }
 
-    /// `Err(TemplateCancelled)` once the job has been cancelled, for the
+    /// `Err(TemplateCanceled)` once the job has been canceled, for the
     /// checks between phases.
     pub fn check(&self) -> Result<()> {
-        if self.is_cancelled() {
-            return Err(Error::TemplateCancelled);
+        if self.is_canceled() {
+            return Err(Error::TemplateCanceled);
         }
 
         Ok(())
@@ -258,7 +260,7 @@ impl Jobs {
         let jobs = self.clone();
         tokio::spawn(async move {
             let Some(permit) = jobs.wait_for_turn(&cancel).await else {
-                jobs.finish(&id, Err(Error::TemplateCancelled));
+                jobs.finish(&id, Err(Error::TemplateCanceled));
                 return;
             };
             let outcome = install::run(&jobs, &id, &spec, &cancel).await;
@@ -288,7 +290,7 @@ impl Jobs {
         let jobs = self.clone();
         tokio::spawn(async move {
             let Some(permit) = jobs.wait_for_turn(&cancel).await else {
-                jobs.finish(&id, Err(Error::TemplateCancelled));
+                jobs.finish(&id, Err(Error::TemplateCanceled));
                 return;
             };
             let outcome = export::run(&jobs, &id, &spec, &cancel).await;
@@ -299,12 +301,12 @@ impl Jobs {
         Ok(job)
     }
 
-    /// Wait for a concurrency permit, or `None` if the job is cancelled while
+    /// Wait for a concurrency permit, or `None` if the job is canceled while
     /// it waits: a queued job can sit here for hours behind a large one.
     async fn wait_for_turn(&self, cancel: &Cancel) -> Option<tokio::sync::OwnedSemaphorePermit> {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => None,
+            () = cancel.canceled() => None,
             permit = Arc::clone(&self.permits).acquire_owned() => {
                 Some(permit.expect("semaphore is not closed"))
             }
@@ -355,7 +357,7 @@ impl Jobs {
             .ok_or(Error::UnknownJob)
     }
 
-    /// Ask a running job to stop. Terminal jobs are left alone — cancelling an
+    /// Ask a running job to stop. Terminal jobs are left alone — canceling an
     /// install that already finished must not rewrite its outcome.
     pub fn cancel(&self, id: &str) -> Result<Job> {
         let entries = self.entries.lock().expect("jobs lock");
@@ -377,12 +379,12 @@ impl Jobs {
     /// Cancel every job still running and wait for them to finish, for up to
     /// `grace`.
     ///
-    /// Cancelling is what lets `vzdump` and `qmrestore` clean up: each is sent
+    /// Canceling is what lets `vzdump` and `qmrestore` clean up: each is sent
     /// SIGTERM, unlocks its guest and frees what it allocated, and only then
     /// exits. Leaving them to be killed with the process would leave a
     /// migrating guest locked and a half-restored one behind. The unit's
     /// `KillMode=mixed` sends the shutdown signal to Anchor alone, so each
-    /// tool is signalled once, from here.
+    /// tool is signaled once, from here.
     pub async fn close(&self, grace: Duration) {
         self.refuse_new();
 
@@ -400,7 +402,7 @@ impl Jobs {
 
         tracing::warn!(
             jobs = running.len(),
-            "cancelling running jobs before Anchor stops"
+            "canceling running jobs before Anchor stops"
         );
         for cancel in &running {
             cancel.cancel();
@@ -507,7 +509,7 @@ impl Jobs {
                     job.status = JobStatus::Completed;
                     job.progress = 100;
                 }
-                Err(Error::TemplateCancelled) => job.status = JobStatus::Cancelled,
+                Err(Error::TemplateCanceled) => job.status = JobStatus::Canceled,
                 Err(error) => {
                     job.status = JobStatus::Failed;
                     job.error = Some(error.to_string());
@@ -516,7 +518,7 @@ impl Jobs {
         });
 
         if let Err(error) = &outcome
-            && !matches!(error, Error::TemplateCancelled)
+            && !matches!(error, Error::TemplateCanceled)
         {
             tracing::warn!(job = id, %error, "job failed");
         }
@@ -754,7 +756,7 @@ mod tests {
 
     /// The install side's status body must not gain keys it never had.
     #[tokio::test]
-    async fn an_install_job_serialises_no_export_fields() {
+    async fn an_install_job_serializes_no_export_fields() {
         let jobs = Jobs::new(config());
         let (job, _cancel) = jobs.register(Job::for_install(new_id(), &spec()));
 
@@ -777,10 +779,18 @@ mod tests {
         assert!(job.error.unwrap().contains("boom"));
     }
 
+    #[test]
+    fn a_canceled_job_keeps_the_status_the_panel_reads() {
+        assert_eq!(
+            serde_json::to_value(JobStatus::Canceled).unwrap(),
+            "cancelled"
+        );
+    }
+
     /// A cancel that arrives while the job waits for its turn is kept, and
     /// the job never starts.
     #[tokio::test]
-    async fn a_queued_job_can_be_cancelled() {
+    async fn a_queued_job_can_be_canceled() {
         let mut config = (*config()).clone();
         config.agent.template_concurrency = 1;
         let jobs = Jobs::new(Arc::new(config));
@@ -794,7 +804,7 @@ mod tests {
         jobs.cancel(&job.id).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Cancelled);
+        assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Canceled);
     }
 
     #[tokio::test]
@@ -807,7 +817,7 @@ mod tests {
 
         jobs.close(Duration::from_secs(5)).await;
 
-        assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Cancelled);
+        assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Canceled);
         assert!(matches!(jobs.start(spec()), Err(Error::ShuttingDown)));
     }
 

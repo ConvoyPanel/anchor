@@ -450,10 +450,10 @@ mod tests {
             .path()
             .join("vzdump-qemu-100-2026_09_20-12_00_00.vma.zst");
         let log = dump.path().join("vzdump-qemu-100-2026_09_20-12_00_00.log");
-        let neighbour = dump
+        let neighbor = dump
             .path()
             .join("vzdump-qemu-999-2020_01_01-00_00_00.vma.zst");
-        for path in [&archive, &log, &neighbour] {
+        for path in [&archive, &log, &neighbor] {
             tokio::fs::write(path, b"x").await.unwrap();
         }
         let artifact = artifacts.register(
@@ -468,7 +468,7 @@ mod tests {
 
         assert!(!archive.exists());
         assert!(!log.exists());
-        assert!(neighbour.exists(), "another backup must not be touched");
+        assert!(neighbor.exists(), "another backup must not be touched");
         assert!(dump.path().exists());
     }
 

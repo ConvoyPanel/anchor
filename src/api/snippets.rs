@@ -30,7 +30,7 @@ pub async fn write(
 ) -> Result<Json<Written>> {
     let SnippetAction::Write {
         storage, sha256, ..
-    } = authorise(&state, &headers, &name, Access::Write)?
+    } = authorize(&state, &headers, &name, Access::Write)?
     else {
         return Err(Error::InvalidSession);
     };
@@ -62,7 +62,7 @@ pub async fn delete(
     UrlPath(name): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<Json<Deleted>> {
-    let SnippetAction::Delete { storage, .. } = authorise(&state, &headers, &name, Access::Delete)?
+    let SnippetAction::Delete { storage, .. } = authorize(&state, &headers, &name, Access::Delete)?
     else {
         return Err(Error::InvalidSession);
     };
@@ -86,7 +86,7 @@ enum Access {
 /// The token names one file and one action. A `Delete` minted for cleanup
 /// cannot write, and a token for one server's snippet cannot be replayed at
 /// another's: the name in the path has to be the name in the claim.
-fn authorise(
+fn authorize(
     state: &AppState,
     headers: &HeaderMap,
     name: &str,

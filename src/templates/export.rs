@@ -48,7 +48,7 @@ pub async fn run(jobs: &Jobs, id: &str, spec: &ExportSpec, cancel: &Cancel) -> R
 
     let outcome = export(jobs, id, spec, cancel, &artifact_id, owned_dir.clone()).await;
 
-    // A failed or cancelled export leaves a partial multi-gigabyte archive that
+    // A failed or canceled export leaves a partial multi-gigabyte archive that
     // nothing will ever ask for again.
     if outcome.is_err()
         && let Some(dir) = &owned_dir
@@ -300,13 +300,13 @@ async fn digest(path: &Path, cancel: &Cancel) -> Result<String> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; DIGEST_CHUNK];
-    let cancelled = cancel.cancelled();
-    tokio::pin!(cancelled);
+    let canceled = cancel.canceled();
+    tokio::pin!(canceled);
 
     loop {
         let read = tokio::select! {
             biased;
-            () = &mut cancelled => return Err(Error::TemplateCancelled),
+            () = &mut canceled => return Err(Error::TemplateCanceled),
             read = file.read(&mut buffer) => read?,
         };
 
@@ -571,7 +571,7 @@ mod tests {
                 let job = self.jobs.get(id).unwrap();
                 if matches!(
                     job.status,
-                    JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+                    JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
                 ) {
                     return job;
                 }
@@ -703,7 +703,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cancelling_mid_dump_kills_vzdump_and_leaves_no_artifact() {
+    async fn canceling_mid_dump_kills_vzdump_and_leaves_no_artifact() {
         let node = Node::new(
             "archive=\"$dumpdir/vzdump-qemu-100-2026_09_20-12_00_00.vma.zst\"\n\
              printf 'PARTIAL' > \"$archive\"\n\
@@ -717,7 +717,7 @@ mod tests {
 
         // Wait for the dump to be under way, cancel once, and wait for it to
         // stop. The stand-in exits on SIGTERM, as `sleep` does.
-        let mut cancelled = None;
+        let mut canceled = None;
         let mut asked = false;
         for _ in 0..300 {
             let current = node.jobs.get(&job.id).unwrap();
@@ -725,15 +725,15 @@ mod tests {
                 node.jobs.cancel(&job.id).unwrap();
                 asked = true;
             }
-            if current.status == JobStatus::Cancelled {
-                cancelled = Some(current);
+            if current.status == JobStatus::Canceled {
+                canceled = Some(current);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        let job = cancelled.expect("the export was never cancelled");
-        assert_eq!(job.status, JobStatus::Cancelled);
+        let job = canceled.expect("the export was never canceled");
+        assert_eq!(job.status, JobStatus::Canceled);
         assert!(job.export.is_none());
         // The partial archive and the directory holding it are both gone.
         assert!(
@@ -745,7 +745,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cancelling_a_finished_export_does_not_rewrite_its_outcome() {
+    async fn canceling_a_finished_export_does_not_rewrite_its_outcome() {
         let node = Node::new(SUCCEEDS, &[100]).await;
         let job = node.jobs.start_export(spec()).unwrap();
         let job = node.settle(&job.id).await;

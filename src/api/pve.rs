@@ -69,7 +69,7 @@ pub async fn forward(
 
 /// Keep the call inside the JSON API. The panel signs the exact path, so this
 /// guards against a panel bug rather than an attacker, but a `..` would
-/// otherwise walk out of `/api2/json/` once the URL is normalised. `%2e` counts
+/// otherwise walk out of `/api2/json/` once the URL is normalized. `%2e` counts
 /// as a dot there, so it does here.
 fn check_path(path: &str) -> Result<()> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);

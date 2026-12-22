@@ -95,7 +95,7 @@ CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGI
 
 # Relaxed: a private /dev holds pseudo devices only, and backing a guest up
 # means starting QEMU. /dev/kvm is needed first -- the failure reads "KVM
-# virtualisation configured, but not available", which sounds like a BIOS
+# virtualization configured, but not available", which sounds like a BIOS
 # problem -- then /dev/net/tun for the guest's NIC, with /dev/vhost-net and loop
 # devices behind those depending on the storage. Binding them one at a time is a
 # queue of identical bugs, each found during somebody's migration.

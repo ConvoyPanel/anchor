@@ -296,7 +296,7 @@ async fn serve_with<L>(
 where
     L: Listener<Addr = SocketAddr>,
 {
-    let (signal, signalled) = watch::channel(());
+    let (signal, signaled) = watch::channel(());
     let (finished, connections) = watch::channel(());
     tokio::pin!(shutdown);
 
@@ -307,7 +307,7 @@ where
         };
 
         let service = TowerToHyperService::new(router.clone());
-        let mut signalled = signalled.clone();
+        let mut signaled = signaled.clone();
         let open = connections.clone();
         tokio::spawn(async move {
             let mut builder = http1::Builder::new();
@@ -321,7 +321,7 @@ where
 
             let outcome = tokio::select! {
                 outcome = connection.as_mut() => outcome,
-                _ = signalled.changed() => {
+                _ = signaled.changed() => {
                     connection.as_mut().graceful_shutdown();
                     connection.await
                 }

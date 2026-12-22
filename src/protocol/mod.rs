@@ -79,7 +79,7 @@ pub struct TemplateClaims {
     pub template: TemplateAction,
 }
 
-/// What a template token authorises.
+/// What a template token authorizes.
 ///
 /// The work order travels *inside the token*, the same way [`ConsoleTarget`]
 /// does, so a captured token can only ever replay the exact install it was
@@ -97,7 +97,7 @@ pub enum TemplateAction {
     Export(Box<ExportSpec>),
     /// Read one finished archive. Kept separate from [`Self::Discard`] so a
     /// token minted to let a destination node *download* an artifact cannot
-    /// also delete it; neither one authorises the dump directory at large.
+    /// also delete it; neither one authorizes the dump directory at large.
     Fetch {
         artifact: String,
     },
@@ -176,7 +176,7 @@ impl Compression {
     }
 
     /// The suffix `vzdump` gives an archive compressed this way. Used only to
-    /// recognise the archive inside a directory Anchor owns, never to build a
+    /// recognize the archive inside a directory Anchor owns, never to build a
     /// path from anything a caller supplied.
     pub fn archive_suffix(self) -> &'static str {
         match self {
@@ -228,7 +228,7 @@ fn default_finalize_as_template() -> bool {
 /// Claims on a schema-read token.
 ///
 /// Its own claim set for the same reason [`TemplateClaims`] is: the panel mints
-/// these for itself, never for a browser, and they authorise reading a
+/// these for itself, never for a browser, and they authorize reading a
 /// definition off this node rather than doing anything to it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SchemaClaims {
@@ -242,7 +242,7 @@ pub struct SchemaClaims {
     pub schema: SchemaRequest,
 }
 
-/// Which definition a schema token authorises reading.
+/// Which definition a schema token authorizes reading.
 ///
 /// An enum with one variant today, because the next thing the panel wants to
 /// read off a node -- storage content types, say -- should be a new variant
@@ -257,7 +257,7 @@ pub enum SchemaRequest {
 ///
 /// Its own claim set, like [`TemplateClaims`] and [`SchemaClaims`]: the panel
 /// mints these for itself while it builds a server, never for a browser, and
-/// what they authorise is narrower than anything a template token can do --
+/// what they authorize is narrower than anything a template token can do --
 /// one file, in one storage, with one exact body.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SnippetClaims {
@@ -271,7 +271,7 @@ pub struct SnippetClaims {
     pub snippet: SnippetAction,
 }
 
-/// What a snippet token authorises.
+/// What a snippet token authorizes.
 ///
 /// The work order is inside the token, so a captured `Write` can only ever put
 /// back the bytes it was minted for -- `sha256` pins the body -- and only into
@@ -309,7 +309,7 @@ pub struct PveClaims {
     pub pve: PveRequest,
 }
 
-/// The one call a Proxmox token authorises.
+/// The one call a Proxmox token authorizes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PveRequest {
     /// Upper case, as it appears on the request line.
@@ -711,7 +711,7 @@ mod tests {
     }
 
     /// A panel that omits the optional fields gets the only safe combination
-    /// rather than a deserialisation error.
+    /// rather than a deserialization error.
     #[test]
     fn an_export_spec_defaults_to_a_stopped_zstd_dump() {
         let spec: ExportSpec = serde_json::from_value(serde_json::json!({ "vmid": 4001 })).unwrap();

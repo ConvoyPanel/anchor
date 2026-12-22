@@ -15,7 +15,7 @@ use crate::{Error, Result};
 /// can take a while. Both do it only if they are let finish.
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(120);
 
-/// How a run is stopped when it is cancelled.
+/// How a run is stopped when it is canceled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
     /// SIGKILL, and also when the caller stops waiting. For quick,
@@ -41,7 +41,7 @@ pub async fn run(
     stop: Stop,
     mut on_line: impl FnMut(&str),
 ) -> Result<()> {
-    // A job cancelled between phases never starts its next tool.
+    // A job canceled between phases never starts its next tool.
     cancel.check()?;
 
     command
@@ -72,7 +72,7 @@ pub async fn run(
     loop {
         let line = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
+            () = cancel.canceled() => {
                 interrupted = true;
                 break;
             }
@@ -88,10 +88,10 @@ pub async fn run(
         // pipe, so `read_to_string` sees no EOF until the last of them exits,
         // and a `vzdump` readily leaves one behind. Waiting would hold the job
         // in its running phase long after the cancel was acknowledged. A
-        // cancelled job's stderr is not wanted.
+        // canceled job's stderr is not wanted.
         stderr_task.abort();
         halt(program, &mut child, &mut lines, stop).await;
-        return Err(Error::TemplateCancelled);
+        return Err(Error::TemplateCanceled);
     }
 
     let status = child.wait().await?;
@@ -109,7 +109,7 @@ pub async fn run(
     Ok(())
 }
 
-/// Stop a cancelled child and reap it.
+/// Stop a canceled child and reap it.
 async fn halt(
     program: &str,
     child: &mut Child,
@@ -132,7 +132,7 @@ async fn halt(
                     tracing::warn!(
                         program,
                         grace = TERMINATE_GRACE.as_secs(),
-                        "a cancelled tool did not exit after SIGTERM; killing it"
+                        "a canceled tool did not exit after SIGTERM; killing it"
                     );
                     break;
                 }
@@ -213,11 +213,11 @@ mod tests {
         assert!(error.to_string().contains("it went wrong"), "{error}");
     }
 
-    /// The regression this guards: a cancelled tool whose *grandchild* still
+    /// The regression this guards: a canceled tool whose *grandchild* still
     /// holds the stderr pipe must not keep the job running until that
     /// grandchild exits.
     #[tokio::test]
-    async fn cancelling_returns_even_when_a_grandchild_holds_the_pipe() {
+    async fn canceling_returns_even_when_a_grandchild_holds_the_pipe() {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "echo started\nsleep 120\nexit 0").await;
         let cancel = Cancel::new();
@@ -241,16 +241,16 @@ mod tests {
 
         let outcome = tokio::time::timeout(Duration::from_secs(20), task)
             .await
-            .expect("cancelling must not wait for the grandchild")
+            .expect("canceling must not wait for the grandchild")
             .unwrap();
 
-        assert!(matches!(outcome, Err(Error::TemplateCancelled)));
+        assert!(matches!(outcome, Err(Error::TemplateCanceled)));
     }
 
     /// A tool is asked to stop with SIGTERM and given the chance to clean up,
     /// the way `vzdump` unlocks its guest. SIGKILL would skip the trap.
     #[tokio::test]
-    async fn a_cancelled_tool_gets_sigterm_and_time_to_clean_up() {
+    async fn a_canceled_tool_gets_sigterm_and_time_to_clean_up() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("cleaned-up");
         let program = script(
@@ -287,13 +287,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert!(matches!(outcome, Err(Error::TemplateCancelled)));
+        assert!(matches!(outcome, Err(Error::TemplateCanceled)));
         assert!(marker.exists(), "the tool was killed before its trap ran");
     }
 
     /// A cancel made before the tool would start means it never starts.
     #[tokio::test]
-    async fn an_already_cancelled_job_starts_no_tool() {
+    async fn an_already_canceled_job_starts_no_tool() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
         let program = script(dir.path(), &format!("touch {}", marker.display())).await;
@@ -309,7 +309,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, Err(Error::TemplateCancelled)));
+        assert!(matches!(outcome, Err(Error::TemplateCanceled)));
         assert!(!marker.exists());
     }
 }

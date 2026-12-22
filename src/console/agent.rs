@@ -329,7 +329,7 @@ where
     let mut heartbeat = heartbeat();
     // Cleared each time we send a keepalive ping and set again on any inbound
     // frame (including the pong). A full interval with no client traffic means
-    // the peer is gone, even if the underlying socket never signalled a close.
+    // the peer is gone, even if the underlying socket never signaled a close.
     let mut client_responsive = true;
     let expired = tokio::time::sleep_until(deadline);
     tokio::pin!(expired);

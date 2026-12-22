@@ -47,8 +47,8 @@ pub enum Error {
     UnknownJob,
     #[error("no such artifact")]
     UnknownArtifact,
-    #[error("the template install was cancelled")]
-    TemplateCancelled,
+    #[error("the template install was canceled")]
+    TemplateCanceled,
     /// Anchor is stopping and takes no new jobs. The panel can try again once
     /// it is back.
     #[error("Anchor is shutting down and is not starting new jobs")]

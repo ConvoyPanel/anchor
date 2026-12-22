@@ -259,7 +259,7 @@ fn check_status(lines: &[String], storage: &str) -> Result<()> {
 /// Refuse a resolved path Anchor has no business writing to.
 ///
 /// `pvesm` is trusted to know where a storage lives, not to be the last line of
-/// defence for a file holding someone's secrets. The path has to be absolute
+/// defense for a file holding someone's secrets. The path has to be absolute
 /// and free of `..`, end in exactly the name the token gave, and sit directly
 /// in a directory called `snippets`.
 fn check_resolved(volume: &str, resolved: &str, name: &str) -> Result<PathBuf> {
