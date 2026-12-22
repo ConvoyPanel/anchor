@@ -15,7 +15,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{MAX_SESSION, heartbeat};
+use super::{MAX_SESSION, OpenSession, heartbeat};
 use crate::{
     config::Config,
     error::{Error, Result},
@@ -25,38 +25,42 @@ use crate::{
 /// What a browser is told when a session reaches [`MAX_SESSION`].
 const SESSION_LIMIT_REASON: &str = "Console sessions end after 12 hours. Reconnect to continue.";
 
+/// What a browser is told when the panel closes its console.
+const CLOSED_REASON: &str =
+    "This console was closed because you signed out or your access to the server changed.";
+
+/// How long the close frame may take to send. A client that stopped reading
+/// would otherwise keep the session's task forever.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How a session that did not fail came to an end.
 #[derive(Debug, PartialEq, Eq)]
 enum Ended {
     Normally,
     /// It reached [`MAX_SESSION`].
     Expired,
+    /// The panel closed it.
+    Closed,
 }
 
-pub async fn serve(mut socket: WebSocket, config: &Config, target: ConsoleTarget) -> Result<()> {
+pub async fn serve(
+    mut socket: WebSocket,
+    config: &Config,
+    target: ConsoleTarget,
+    open: &OpenSession,
+) -> Result<()> {
     // A session's token is checked once, when it opens. The limit is what
     // makes a session go back to the panel, which checks again whether this
     // user may still see this server.
     let deadline = Instant::now() + MAX_SESSION;
-    let outcome = match target {
-        // VNC keeps going through `qm`, and must: the socket is password
-        // protected and only Proxmox can install that password (QMP
-        // `set_password`, expiring after 30s). There is no way to answer the
-        // prompt without it.
-        ConsoleTarget::QemuVnc { vm_id, password } => {
-            serve_qm(
-                &mut socket,
-                config,
-                vm_id,
-                "vncproxy",
-                Some(&password),
-                deadline,
-            )
-            .await
-        }
-        ConsoleTarget::QemuTerminal { vm_id } => {
-            serve_terminal(&mut socket, config, vm_id, deadline).await
-        }
+    // Around the whole session rather than inside `bridge`, which waits on the
+    // client when it stops reading. Dropping the session kills its `qm`.
+    let outcome = tokio::select! {
+        outcome = attach(&mut socket, config, target, deadline) => outcome,
+        () = open.closed() => {
+            tracing::info!("closing console session: the panel asked for it");
+            Ok(Ended::Closed)
+        },
     };
 
     // Every session ends with a close frame, success or failure. A dropped
@@ -72,14 +76,38 @@ pub async fn serve(mut socket: WebSocket, config: &Config, target: ConsoleTarget
             code: close_code::NORMAL,
             reason: SESSION_LIMIT_REASON.into(),
         },
+        Ok(Ended::Closed) => CloseFrame {
+            code: close_code::POLICY,
+            reason: CLOSED_REASON.into(),
+        },
         Err(error) => CloseFrame {
             code: close_code::ERROR,
             reason: close_reason(&error.to_string()).into(),
         },
     };
-    let _ = socket.send(Message::Close(Some(frame))).await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(frame)))).await;
 
     outcome.map(drop)
+}
+
+async fn attach(
+    socket: &mut WebSocket,
+    config: &Config,
+    target: ConsoleTarget,
+    deadline: Instant,
+) -> Result<Ended> {
+    match target {
+        // VNC keeps going through `qm`, and must: the socket is password
+        // protected and only Proxmox can install that password (QMP
+        // `set_password`, expiring after 30s). There is no way to answer the
+        // prompt without it.
+        ConsoleTarget::QemuVnc { vm_id, password } => {
+            serve_qm(socket, config, vm_id, "vncproxy", Some(&password), deadline).await
+        }
+        ConsoleTarget::QemuTerminal { vm_id } => {
+            serve_terminal(socket, config, vm_id, deadline).await
+        }
+    }
 }
 
 async fn serve_qm(
@@ -681,6 +709,7 @@ mod tests {
             jti: "session_1".into(),
             protocol: PROTOCOL_MAX,
             console,
+            session: None,
             relay: None,
         };
         encode(
@@ -749,6 +778,153 @@ mod tests {
         .await
         .expect("timed out waiting for the console to echo");
         assert_eq!(echoed.as_ref(), b"ping");
+    }
+
+    /// A close token, minted the way the panel does.
+    fn close_token(secret: &str, audience: &str, close: serde_json::Value) -> String {
+        let claims = serde_json::json!({
+            "iss": "https://panel.example.com",
+            "sub": "panel",
+            "aud": audience,
+            "exp": now() + 60,
+            "iat": now(),
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "protocol": PROTOCOL_MAX,
+            "console_close": close,
+        });
+
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    async fn close_consoles(
+        addr: SocketAddr,
+        secret: &str,
+        audience: &str,
+        close: serde_json::Value,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
+        let token = close_token(secret, audience, close);
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/console/close"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+
+        (response.status(), response.json().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_panel_closes_an_open_console() {
+        let (_dir, qm_path) = stub("#!/bin/sh\nexec cat\n");
+        let config = config(qm_path);
+        let token = token(&config, vnc(100));
+        let addr = spawn(config).await;
+        let (mut ws, _) = connect_async(request(addr, &session_protocols(&token)))
+            .await
+            .unwrap();
+        ws.send(tungstenite::Message::Binary(b"ping".to_vec().into()))
+            .await
+            .unwrap();
+        assert_eq!(first_binary(&mut ws).await.as_deref(), Some(&b"ping"[..]));
+
+        let (status, body) = close_consoles(
+            addr,
+            SECRET,
+            "anchor_test",
+            serde_json::json!({ "subject": "user_1", "vm_id": 200 }),
+        )
+        .await;
+        assert_eq!((status.as_u16(), &body["closed"]), (200, &0.into()));
+
+        let (status, body) = close_consoles(
+            addr,
+            SECRET,
+            "anchor_test",
+            serde_json::json!({ "subject": "user_1" }),
+        )
+        .await;
+        assert_eq!((status.as_u16(), &body["closed"]), (200, &1.into()));
+        assert_eq!(close_reason_of(&mut ws).await, CLOSED_REASON);
+        assert!(CLOSED_REASON.len() <= CLOSE_REASON_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn a_close_needs_a_token_minted_for_it() {
+        let (_dir, qm_path) = stub("#!/bin/sh\nexec cat\n");
+        let config = config(qm_path);
+        let console = token(&config, vnc(100));
+        let addr = spawn(config).await;
+        let subject = serde_json::json!({ "subject": "user_1" });
+
+        for (secret, audience, close, expected) in [
+            (
+                "another-secret-of-32-characters!",
+                "anchor_test",
+                subject.clone(),
+                401,
+            ),
+            (SECRET, "anchor_other", subject, 401),
+            // A field this build doesn't know might have narrowed the close.
+            (
+                SECRET,
+                "anchor_test",
+                serde_json::json!({ "vm_id": 100, "team": 1 }),
+                401,
+            ),
+            (SECRET, "anchor_test", serde_json::json!({}), 400),
+        ] {
+            let (status, _) = close_consoles(addr, secret, audience, close).await;
+            assert_eq!(status.as_u16(), expected);
+        }
+
+        let status = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/console/close"))
+            .bearer_auth(console)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status.as_u16(), 401);
+    }
+
+    /// The browser is connected to the relay, and the panel tells the agent.
+    #[tokio::test]
+    async fn a_close_on_the_agent_reaches_the_browser_through_a_relay() {
+        let (_dir, qm_path) = stub("#!/bin/sh\nexec cat\n");
+        let agent_config = Config {
+            tls: Tls::Proxmox,
+            ..config(qm_path)
+        };
+        let ca = Ca::new("PVE Cluster Manager CA");
+        let (agent, _pve) = spawn_tls_agent(agent_config.clone(), &ca).await;
+        let (relay, relay_token) = spawn_relay(&agent_config, agent, Some(ca.pem.clone())).await;
+        let (mut ws, _) = connect_async(request(relay, &session_protocols(&relay_token)))
+            .await
+            .unwrap();
+        ws.send(tungstenite::Message::Binary(b"ping".to_vec().into()))
+            .await
+            .unwrap();
+        assert_eq!(first_binary(&mut ws).await.as_deref(), Some(&b"ping"[..]));
+
+        let token = close_token(SECRET, "anchor_test", serde_json::json!({ "vm_id": 100 }));
+        let status = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap()
+            .post(format!("https://{agent}/api/v1/console/close"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status();
+
+        assert_eq!(status.as_u16(), 200);
+        assert_eq!(close_reason_of(&mut ws).await, CLOSED_REASON);
     }
 
     #[tokio::test]
@@ -1006,6 +1182,7 @@ mod tests {
             jti: "session_2".into(),
             protocol: PROTOCOL_MAX,
             console: vnc(100),
+            session: None,
             relay: Some(RelayTarget {
                 url: UrlString(format!("wss://{agent}/api/v1/console")),
                 token: agent_token,

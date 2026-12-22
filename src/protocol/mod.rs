@@ -27,6 +27,11 @@ pub struct SessionClaims {
     pub jti: String,
     pub protocol: u16,
     pub console: ConsoleTarget,
+    /// Which of the user's sign-ins to the panel opened this console: an
+    /// opaque value a [`ConsoleClose`] can name. Absent from a panel that
+    /// doesn't close consoles.
+    #[serde(default)]
+    pub session: Option<String>,
     #[serde(default)]
     pub relay: Option<RelayTarget>,
 }
@@ -36,6 +41,53 @@ pub struct SessionClaims {
 pub enum ConsoleTarget {
     QemuVnc { vm_id: u32, password: String },
     QemuTerminal { vm_id: u32 },
+}
+
+impl ConsoleTarget {
+    pub fn vm_id(&self) -> u32 {
+        match self {
+            Self::QemuVnc { vm_id, .. } | Self::QemuTerminal { vm_id } => *vm_id,
+        }
+    }
+}
+
+/// Claims on a token that closes consoles.
+///
+/// The panel mints these when somebody signs out or loses access to a server,
+/// which nothing else tells the agent.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ConsoleCloseClaims {
+    pub iss: String,
+    pub sub: String,
+    pub aud: Audience,
+    pub exp: f64,
+    pub iat: f64,
+    pub jti: String,
+    pub protocol: u16,
+    pub console_close: ConsoleClose,
+}
+
+/// Which consoles to close: those that match every field given. At least one
+/// of `subject`, `session` and `vm_id` is needed.
+///
+/// An unknown field is refused, because ignoring one would close more than the
+/// panel asked for.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleClose {
+    /// The `sub` of the consoles' tokens: the user.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// The `session` of the consoles' tokens: one of the user's sign-ins.
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub vm_id: Option<u32>,
+    /// Only consoles whose token was minted by this time, in seconds since
+    /// 1970 on the panel's clock. For a close sent again later, so that it
+    /// spares what was opened in between. This token's own `iat` when absent.
+    #[serde(default)]
+    pub before: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -423,6 +475,20 @@ impl Protocolled for PveClaims {
     }
 }
 
+impl Protocolled for ConsoleCloseClaims {
+    fn protocol(&self) -> u16 {
+        self.protocol
+    }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
+    }
+}
+
 impl Protocolled for PortForwardClaims {
     fn protocol(&self) -> u16 {
         self.protocol
@@ -458,6 +524,10 @@ pub fn decode_pve(token: &str, config: &Config) -> Result<PveClaims> {
 }
 
 pub fn decode_port_forwards(token: &str, config: &Config) -> Result<PortForwardClaims> {
+    decode_claims(token, config)
+}
+
+pub fn decode_console_close(token: &str, config: &Config) -> Result<ConsoleCloseClaims> {
     decode_claims(token, config)
 }
 
@@ -654,6 +724,7 @@ mod tests {
                 vm_id: 100,
                 password: "12345678".into(),
             },
+            session: None,
             relay: None,
         };
         let token = encode(

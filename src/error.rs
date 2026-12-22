@@ -37,6 +37,8 @@ pub enum Error {
     UnsupportedProtocol(u16),
     #[error("this session cannot be handled in {0} mode")]
     InvalidMode(String),
+    #[error("a console close has to name a subject, a session or a vm_id")]
+    InvalidConsoleClose,
     #[error("console process failed: {0}")]
     Console(String),
     #[error("template installs are disabled on this Anchor")]
@@ -163,6 +165,7 @@ impl IntoResponse for Error {
             }
             Self::UnsupportedProtocol(_)
             | Self::InvalidMode(_)
+            | Self::InvalidConsoleClose
             | Self::Template(_)
             | Self::InvalidSnippet(_)
             | Self::InvalidProxmoxRequest(_)

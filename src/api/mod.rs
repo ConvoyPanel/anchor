@@ -1,4 +1,5 @@
 mod artifacts;
+mod consoles;
 mod port_forwards;
 mod pve;
 mod snippets;
@@ -19,7 +20,7 @@ use tower_http::{request_id::MakeRequestUuid, trace::TraceLayer};
 
 use crate::{
     config::{Config, Mode, Tls},
-    console,
+    console::{self, OpenSession, Sessions},
     error::{Error, Result},
     protocol::{
         PROTOCOL_MAX, PROTOCOL_MIN, ReplayGuard, SESSION_PROTOCOL_PREFIX, SchemaRequest,
@@ -40,6 +41,8 @@ pub(crate) struct AppState {
     pve: Option<Arc<PveProxy>>,
     /// The ids of the tokens the routes that change something have taken.
     replay: Arc<ReplayGuard>,
+    /// The consoles open on this agent.
+    sessions: Sessions,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,6 +65,8 @@ struct ProtocolRange {
 }
 
 pub const AGENT_CAPABILITIES: &[&str] = &["console.qemu.vnc", "console.qemu.terminal"];
+/// This agent closes consoles when the panel asks it to.
+pub const CONSOLE_CLOSE_CAPABILITY: &str = "console.close";
 pub const TEMPLATE_CAPABILITY: &str = "templates.install";
 /// Reading the API schema needs no configuration beyond the docs package, so an
 /// agent advertises it unconditionally and the panel falls back to its own
@@ -137,6 +142,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
         }
         Mode::Agent => {
             let mut capabilities = AGENT_CAPABILITIES.to_vec();
+            capabilities.push(CONSOLE_CLOSE_CAPABILITY);
             capabilities.push(SCHEMA_CAPABILITY);
             if config.agent.templates_enabled {
                 capabilities.push(TEMPLATE_CAPABILITY);
@@ -209,6 +215,7 @@ pub fn build(config: Arc<Config>) -> (Router, Jobs) {
         .route("/health", get(health))
         .route("/api/v1/info", get(info))
         .route("/api/v1/console", get(console_session))
+        .route("/api/v1/console/close", post(consoles::close))
         .route("/api/v1/pve/schema", get(pve_schema))
         .route("/api/v1/templates/installs", post(start_install))
         .route(
@@ -240,6 +247,7 @@ pub fn build(config: Arc<Config>) -> (Router, Jobs) {
             jobs: jobs.clone(),
             pve,
             replay: Arc::default(),
+            sessions: Sessions::default(),
         })
         .layer(tower_http::request_id::SetRequestIdLayer::new(
             axum::http::HeaderName::from_static("x-request-id"),
@@ -448,10 +456,15 @@ async fn console_session(
     }
     // The panel mints a token for each connection it opens.
     state.replay.admit(&claims)?;
+    // A relay's session ends when the agent closes its end of it.
+    let open = match state.config.mode {
+        Mode::Agent => Some(state.sessions.open(&claims)?),
+        Mode::Relay => None,
+    };
 
     Ok(ws
         .protocols([WEBSOCKET_PROTOCOL])
-        .on_upgrade(move |socket| handle_socket(socket, state, claims))
+        .on_upgrade(move |socket| handle_socket(socket, state, claims, open))
         .into_response())
 }
 
@@ -473,10 +486,15 @@ fn session_token(headers: &HeaderMap) -> Result<&str> {
         .ok_or(Error::InvalidSession)
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, claims: crate::protocol::SessionClaims) {
-    let result = match state.config.mode {
-        Mode::Agent => console::serve_agent(socket, &state.config, claims.console).await,
-        Mode::Relay => {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    claims: crate::protocol::SessionClaims,
+    open: Option<OpenSession>,
+) {
+    let result = match &open {
+        Some(open) => console::serve_agent(socket, &state.config, claims.console, open).await,
+        None => {
             console::serve_relay(socket, claims.relay.expect("relay target was validated")).await
         }
     };
