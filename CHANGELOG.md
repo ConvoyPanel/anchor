@@ -7,6 +7,12 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+## v0.1.0-alpha.6
+
+Goes with Convoy v6.0.0-alpha.8. Update an enrolled node with `apt update && apt install --only-upgrade anchor`; it
+doesn't need a new enrollment. A port forward that took over SSH's, Proxmox's or Anchor's own port stops working once
+Anchor restarts with the update.
+
 ### Added
 
 - **Consoles close when the panel says so.** A console's token is checked only when the console opens, so one stayed

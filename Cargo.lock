@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "anchor"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
