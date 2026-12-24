@@ -40,9 +40,10 @@ a proxy on another machine needs `bind_address` first, see below.
 - **Guests can be kept off the node and its tailnet.** The panel can send which bridges to block, separately for the
   node's own ports and for Tailscale. The Tailscale block also holds when a NAT rule on the node gives guests the
   node's own address there. Guests that use Tailscale's resolver are sent to another one, and source NAT
-  works for guests with the Proxmox firewall on. Nothing changes until a panel sends it, and
-  `guest_networks_enabled = false` under `[agent]` turns it off on a node. The capability is
-  `networking.guest_networks`.
+  works for guests with the Proxmox firewall on. The panel and the cluster's other nodes keep their access. A bridge
+  with a migration, replication or Ceph network on which Anchor doesn't know every node's address isn't blocked.
+  Nothing changes until a panel sends it, and `guest_networks_enabled = false` under `[agent]` turns it off on a node.
+  The capability is `networking.guest_networks`.
 - **NAT rules that let guests into the tailnet.** `iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE` without
   `-o vmbr0` lets that bridge's guests reach the node's tailnet with the node's address. Anchor logs such a rule and
   reports it to the panel.

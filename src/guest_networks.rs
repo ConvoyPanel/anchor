@@ -11,6 +11,7 @@
 //! rather than a request, so a panel that shut itself out can still take it
 //! back.
 
+mod cluster;
 mod exposed;
 
 use std::{
@@ -27,11 +28,12 @@ use serde_json::Value;
 
 pub use exposed::{Exposed, ExposedTunnel};
 
+use cluster::Cluster;
 use exposed::Exposure;
 
 use crate::{
     Result,
-    addresses::{self, Route, TableRoute, routes},
+    addresses::{self, Route, Subnet, TableRoute, routes},
     config::{AgentConfig, Config, Mode, write_private},
     nft,
 };
@@ -137,6 +139,9 @@ struct State {
     saved: Option<Saved>,
     /// The script last applied.
     applied: Option<String>,
+    /// The cluster when it could last be read: pmxcfs restarting must not cut
+    /// off the other nodes.
+    cluster: Option<Cluster>,
     status: Status,
 }
 
@@ -198,6 +203,7 @@ impl GuestNetworks {
             state: tokio::sync::Mutex::new(State {
                 saved,
                 applied: None,
+                cluster: None,
                 status,
             }),
             panel: Mutex::new(panel),
@@ -328,6 +334,25 @@ impl GuestNetworks {
             .wanted
             .networks
             .iter()
+            .any(|network| network.block_node)
+        {
+            let read = Cluster::read(Path::new(&self.config.agent.pve_dir)).await;
+            host.cluster = match (read, &state.cluster) {
+                (Ok(read), _) => {
+                    state.cluster = Some(read.clone());
+                    Ok(read)
+                }
+                (Err(error), Some(known)) => {
+                    tracing::debug!(error, "keeping what is known of the cluster's nodes");
+                    Ok(known.clone())
+                }
+                (Err(error), None) => Err(error),
+            };
+        }
+        if saved
+            .wanted
+            .networks
+            .iter()
             .any(|network| network.block_tunnels)
         {
             if self.exposed().is_none() {
@@ -406,9 +431,11 @@ impl GuestNetworks {
 struct Host {
     anchor_port: u16,
     routes: Vec<Route>,
-    /// The cluster's nodes. Losing one of them to a rule would cost the
-    /// cluster its quorum.
-    nodes: Vec<IpAddr>,
+    /// This node's addresses, and the interface each is on.
+    own: Vec<(String, Subnet)>,
+    /// The cluster's nodes, or why there is no telling where they are. Losing
+    /// one of them to a rule would cost the cluster its quorum.
+    cluster: Result<Cluster, String>,
     /// For the bridges whose guests are kept apart: the hardware address the
     /// node has there, or why there is no telling what it routes.
     isolated: HashMap<String, Result<Routed, String>>,
@@ -432,10 +459,14 @@ struct Plan {
 
 impl Host {
     async fn read(config: &Config, wanted: &Wanted) -> Self {
+        let proc_net = Path::new(&config.agent.proc_net_dir);
+        let routes = routes(proc_net).await;
+
         Self {
             anchor_port: config.listener().port(),
-            routes: routes(Path::new(&config.agent.proc_net_dir)).await,
-            nodes: cluster_nodes(Path::new(&config.agent.pve_dir)).await,
+            own: addresses::by_interface(proc_net, &routes).await,
+            routes,
+            cluster: Ok(Cluster::default()),
             isolated: isolated(&config.agent, wanted).await,
             tunnels: None,
         }
@@ -515,6 +546,28 @@ impl Host {
                 );
                 continue;
             };
+            let cluster = match &self.cluster {
+                Ok(cluster) => cluster,
+                Err(error) => {
+                    refuse(
+                        bridge,
+                        format!(
+                            "Anchor can't tell where the cluster's other nodes connect from, which has to stay open: {error}"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let own: Vec<_> = self
+                .own
+                .iter()
+                .filter(|(interface, _)| interface == bridge)
+                .map(|(_, own)| *own)
+                .collect();
+            if let Some(reason) = cluster.cut_off(&own) {
+                refuse(bridge, reason);
+                continue;
+            }
 
             // Wherever the panel is: it can come in on this bridge from behind
             // a router there, and an address nothing arrives from costs
@@ -534,7 +587,7 @@ impl Host {
                     "        iifname \"{bridge}\" {family} saddr {{ {addresses} }} {ports} accept"
                 );
             }
-            for (family, addresses) in by_family(self.nodes.iter()) {
+            for (family, addresses) in by_family(cluster.addresses()) {
                 let _ = writeln!(
                     input,
                     "        iifname \"{bridge}\" {family} saddr {{ {addresses} }} accept"
@@ -716,34 +769,6 @@ fn by_family<'a>(addresses: impl Iterator<Item = &'a IpAddr>) -> Vec<(&'static s
         .collect()
 }
 
-/// The addresses of the cluster's nodes: those Proxmox uses, and each link of
-/// corosync's, which can be on a network of its own. None on a node that isn't
-/// in a cluster.
-async fn cluster_nodes(pve_dir: &Path) -> Vec<IpAddr> {
-    let mut nodes = Vec::new();
-    if let Ok(members) = tokio::fs::read(pve_dir.join(".members")).await
-        && let Ok(members) = serde_json::from_slice::<Value>(&members)
-        && let Some(members) = members["nodelist"].as_object()
-    {
-        nodes.extend(
-            members
-                .values()
-                .filter_map(|member| member["ip"].as_str()?.parse::<IpAddr>().ok()),
-        );
-    }
-    if let Ok(corosync) = tokio::fs::read_to_string(pve_dir.join("corosync.conf")).await {
-        nodes.extend(corosync.lines().filter_map(|line| {
-            let (key, value) = line.trim().split_once(':')?;
-            (key.starts_with("ring") && key.ends_with("_addr"))
-                .then(|| value.trim().parse::<IpAddr>().ok())?
-        }));
-    }
-    nodes.sort();
-    nodes.dedup();
-
-    nodes
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -764,8 +789,11 @@ mod tests {
             .join("guest-networks.json")
             .display()
             .to_string();
-        config.agent.pve_dir = nft.dir.path().display().to_string();
         config
+    }
+
+    fn members(nft: &FakeNft, contents: &str) {
+        std::fs::write(nft.dir.path().join(".members"), contents).unwrap();
     }
 
     async fn open(config: &Config) -> Arc<GuestNetworks> {
@@ -1078,27 +1106,78 @@ mod tests {
     #[tokio::test]
     async fn leaves_the_cluster_its_network() {
         let nft = FakeNft::recording();
+        let config = node(&nft);
+        let dir = nft.dir.path();
+        members(
+            &nft,
+            r#"{"nodename":"a","nodelist":{"a":{"id":1,"online":1,"ip":"10.0.0.10"},"b":{"id":2,"online":1,"ip":"10.0.0.11"}}}"#,
+        );
         std::fs::write(
-            nft.dir.path().join(".members"),
-            r#"{"nodename":"a","nodelist":{"a":{"id":1,"online":1,"ip":"10.0.0.10"},"b":{"id":2,"online":0,"ip":"10.0.0.11"}}}"#,
+            dir.join("corosync.conf"),
+            "nodelist {\n  node {\n    name: b\n    ring0_addr: 10.30.10.9\n  }\n}\n",
         )
         .unwrap();
         std::fs::write(
-            nft.dir.path().join("corosync.conf"),
-            "nodelist {\n  node {\n    name: b\n    ring0_addr: 10.30.10.9\n    ring1_addr: b.example.com\n  }\n}\n",
+            dir.join("fib_trie"),
+            "|-- 10.0.0.10\n /32 host LOCAL\n|-- 10.30.10.1\n /32 host LOCAL\n",
         )
         .unwrap();
-        let guests = open(&node(&nft)).await;
+        let guests = open(&config).await;
         guests.heard_from("198.51.100.4".parse().unwrap());
 
         guests
             .offer(json!({ "revision": "g1", "networks": [block("vmbr1")] }))
             .await;
+        let accept = "iifname \"vmbr1\" ip saddr { 10.0.0.11, 10.30.10.9 } accept";
+        assert!(nft.scripts()[0].contains(accept));
 
-        assert!(
-            nft.scripts()[0]
-                .contains("iifname \"vmbr1\" ip saddr { 10.0.0.10, 10.0.0.11, 10.30.10.9 } accept")
+        // Also while /etc/pve is away.
+        std::fs::remove_file(dir.join(".members")).unwrap();
+        guests.settle(&mut *guests.state.lock().await).await;
+        assert!(guests.status().await.unwrap().refused.is_empty());
+        assert!(nft.scripts().last().unwrap().contains(accept));
+
+        // Somebody has to know where they are, though.
+        let again = open(&config).await;
+        again.settle(&mut *again.state.lock().await).await;
+        assert!(!nft.scripts().last().unwrap().contains("chain input"));
+        let reason = again.status().await.unwrap().refused.remove(0).reason;
+        assert!(reason.contains(".members is missing"), "{reason}");
+    }
+
+    /// Of the migration network, Proxmox has only the network.
+    #[tokio::test]
+    async fn never_blocks_a_network_the_cluster_needs() {
+        let nft = FakeNft::recording();
+        let config = node(&nft);
+        let dir = nft.dir.path();
+        members(
+            &nft,
+            r#"{"nodename":"a","nodelist":{"b":{"id":2,"online":1,"ip":"10.0.0.11"}}}"#,
         );
+        std::fs::write(dir.join("fib_trie"), "|-- 10.30.10.1\n /32 host LOCAL\n").unwrap();
+        let datacenter = dir.join("datacenter.cfg");
+        std::fs::write(&datacenter, "migration: secure,network=10.30.10.0/24\n").unwrap();
+        let guests = open(&config).await;
+        guests.heard_from("198.51.100.4".parse().unwrap());
+
+        guests
+            .offer(json!({ "revision": "g1", "networks": [block("vmbr1")] }))
+            .await;
+        assert!(!nft.scripts()[0].contains("chain input"));
+        assert!(nft.scripts()[0].contains("tailscale*"));
+        assert_eq!(
+            guests.status().await.unwrap().refused,
+            [Refused {
+                bridge: "vmbr1".into(),
+                reason: "the cluster uses 10.30.10.0/24 on it for migrations, and Anchor doesn't know the address b has there".into(),
+            }]
+        );
+
+        std::fs::write(&datacenter, "migration: secure,network=10.0.0.0/24\n").unwrap();
+        guests.settle(&mut *guests.state.lock().await).await;
+        assert!(nft.scripts().last().unwrap().contains("chain input"));
+        assert_eq!(guests.status().await.unwrap().refused, []);
     }
 
     #[tokio::test]

@@ -1,8 +1,10 @@
 //! This host's addresses and routes, read from `/proc/net`.
 
 use std::{
+    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
+    str::FromStr,
 };
 
 use serde_json::Value;
@@ -27,8 +29,88 @@ async fn own_from(proc_net: &Path) -> Vec<IpAddr> {
         .into_iter()
         .filter(|(_, length)| *length == 32)
         .map(|(address, _)| IpAddr::V4(address))
-        .chain(ipv6_addresses(&if_inet6).map(IpAddr::V6))
+        .chain(ipv6_addresses(&if_inet6).map(|(_, own)| own.address))
         .collect()
+}
+
+/// An address and how much of it is the network's: `10.0.0.10/24`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subnet {
+    pub address: IpAddr,
+    length: u8,
+}
+
+impl Subnet {
+    pub fn contains(&self, address: IpAddr) -> bool {
+        self.address.is_ipv4() == address.is_ipv4()
+            && (bits(self.address) ^ bits(address))
+                .checked_shr(128 - u32::from(self.length))
+                .is_none_or(|differing| differing == 0)
+    }
+}
+
+/// The address as the first bits of 128, so that both families compare alike.
+fn bits(address: IpAddr) -> u128 {
+    match address {
+        IpAddr::V4(address) => u128::from(u32::from(address)) << 96,
+        IpAddr::V6(address) => u128::from(address),
+    }
+}
+
+impl FromStr for Subnet {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let (address, length) = text.trim().split_once('/').ok_or(())?;
+        let address: IpAddr = address.parse().map_err(|_| ())?;
+        let length = length.parse().map_err(|_| ())?;
+
+        (length <= if address.is_ipv4() { 32 } else { 128 })
+            .then_some(Self { address, length })
+            .ok_or(())
+    }
+}
+
+/// The network, without the bits of the address in it.
+impl fmt::Display for Subnet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mask = u128::MAX
+            .checked_shl(128 - u32::from(self.length))
+            .unwrap_or_default();
+        let network = bits(self.address) & mask;
+        let network = match self.address {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from((network >> 96) as u32)),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(network)),
+        };
+
+        write!(formatter, "{network}/{}", self.length)
+    }
+}
+
+/// The host's addresses with the interface each is on. An IPv4 one is on every
+/// interface that has a route of its own to a network around it: `/proc/net`
+/// doesn't say more.
+pub async fn by_interface(proc_net: &Path, routes: &[Route]) -> Vec<(String, Subnet)> {
+    let if_inet6 = tokio::fs::read_to_string(proc_net.join("if_inet6"))
+        .await
+        .unwrap_or_default();
+    let mut found: Vec<_> = ipv6_addresses(&if_inet6)
+        .map(|(interface, own)| (interface.to_owned(), own))
+        .collect();
+    for address in own_from(proc_net).await {
+        let IpAddr::V4(own) = address else { continue };
+        found.extend(
+            routes
+                .iter()
+                .filter(|route| route.gateway.is_none() && route.length > 0 && route.contains(own))
+                .map(|route| {
+                    let length = route.length;
+                    (route.interface.clone(), Subnet { address, length })
+                }),
+        );
+    }
+
+    found
 }
 
 /// Whether `address` is only reachable from this host or a private network:
@@ -72,11 +154,19 @@ pub fn local_networks(fib_trie: &str) -> Vec<(Ipv4Addr, u8)> {
     networks
 }
 
-/// The first column of `/proc/net/if_inet6`: 32 hex digits without colons.
-fn ipv6_addresses(if_inet6: &str) -> impl Iterator<Item = Ipv6Addr> {
+/// The lines of `/proc/net/if_inet6`: the address as 32 hex digits without
+/// colons, three columns more, of which the second is the length of its
+/// network, the flags, and the interface.
+fn ipv6_addresses(if_inet6: &str) -> impl Iterator<Item = (&str, Subnet)> {
     if_inet6.lines().filter_map(|line| {
-        let digits = line.split_whitespace().next()?;
-        u128::from_str_radix(digits, 16).ok().map(Ipv6Addr::from)
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let address = u128::from_str_radix(fields.first()?, 16).ok()?;
+        let own = Subnet {
+            address: IpAddr::V6(address.into()),
+            length: u8::from_str_radix(fields.get(2)?, 16).ok()?,
+        };
+
+        Some((*fields.last()?, own))
     })
 }
 
@@ -254,6 +344,57 @@ mod tests {
             own_from(proc.path()).await,
             ["10.0.0.10", "::1", "2001:db8::7"].map(|address| address.parse::<IpAddr>().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn finds_the_interface_of_each_address() {
+        let proc = tempfile::tempdir().unwrap();
+        std::fs::write(
+            proc.path().join("fib_trie"),
+            "|-- 10.0.0.10\n /32 host LOCAL\n|-- 10.30.10.1\n /32 host LOCAL\n|-- 127.0.0.1\n /32 host LOCAL\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proc.path().join("if_inet6"),
+            "fd000040000000000000000000000001 02 40 00 80    vmbr2\n",
+        )
+        .unwrap();
+
+        let found: Vec<_> = by_interface(proc.path(), &parse_routes(testing::ROUTES))
+            .await
+            .into_iter()
+            .map(|(interface, own)| (interface, own.address.to_string(), own.to_string()))
+            .collect();
+        let on = |interface: &str, address: &str, network: &str| {
+            (interface.to_owned(), address.to_owned(), network.to_owned())
+        };
+        assert_eq!(
+            found,
+            [
+                on("vmbr2", "fd00:40::1", "fd00:40::/64"),
+                on("vmbr0", "10.0.0.10", "10.0.0.0/24"),
+                on("vmbr1", "10.30.10.1", "10.30.10.0/24"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tells_which_addresses_a_subnet_has() {
+        let subnet = |text: &str| text.parse::<Subnet>().unwrap();
+        let has = |text: &str, address: &str| subnet(text).contains(address.parse().unwrap());
+
+        assert!(has("10.40.0.1/24", "10.40.0.255"));
+        assert!(!has("10.40.0.1/24", "10.40.1.0"));
+        assert!(has("10.40.0.1/32", "10.40.0.1"));
+        assert!(!has("10.40.0.1/32", "10.40.0.0"));
+        assert!(has("0.0.0.0/0", "203.0.113.7"));
+        assert!(!has("0.0.0.0/0", "2001:db8::1"));
+        assert!(has("fd00:40::/64", "fd00:40::ffff"));
+        assert!(!has("fd00:40::/64", "fd00:41::1"));
+        assert_eq!(subnet("0.0.0.0/0").to_string(), "0.0.0.0/0");
+        for bad in ["10.40.0.0", "10.40.0.0/33", "fd00::/129", "storage/24"] {
+            assert!(bad.parse::<Subnet>().is_err(), "{bad}");
+        }
     }
 
     /// As iproute2 6.15 prints them.

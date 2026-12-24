@@ -466,6 +466,12 @@ pub(crate) mod testing {
                  vmbr1 0000620A 00000000 0001 0 0 0 00FFFFFF 0 0 0\n",
             )
             .unwrap();
+            // A node that isn't in a cluster.
+            std::fs::write(
+                dir.path().join(".members"),
+                r#"{"nodename":"a","version":1}"#,
+            )
+            .unwrap();
             std::fs::create_dir(dir.path().join("vmbr1")).unwrap();
             std::fs::write(dir.path().join("vmbr1/type"), "1\n").unwrap();
 
@@ -484,6 +490,7 @@ pub(crate) mod testing {
             agent.port_forwards_state_path = self.state_path().display().to_string();
             agent.proc_net_dir = self.dir.path().display().to_string();
             agent.sys_net_dir = self.dir.path().display().to_string();
+            agent.pve_dir = self.dir.path().display().to_string();
             agent.ip_path = self.dir.path().join("ip").display().to_string();
             // Neither is there until a test writes it.
             agent.iptables_nft_save_path = self.tool("iptables-nft-save");

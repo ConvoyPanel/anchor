@@ -210,14 +210,21 @@ A guest on an internal bridge uses the node as its router, so it can reach the s
 
 Anchor keeps the rules in the nftables table `inet convoy_guest_networks`:
 
-- **The node's ports.** Guests on the bridge can't connect to any TCP or UDP port of the node, on any of its addresses, including its Tailscale address. DHCP and ping still work. A DNS resolver that runs on the node for its guests is blocked too. The cluster's other nodes keep their access, and so does the address the panel's requests come from, for Anchor's port and 8006. So a panel in a VM on this node keeps working. The panel can name more such addresses.
+- **The node's ports.** Guests on the bridge can't connect to any TCP or UDP port of the node, on any of its addresses, including its Tailscale address. DHCP and ping still work. A DNS resolver that runs on the node for its guests is blocked too. The cluster's other nodes keep their access, and so does the address the panel's requests come from, for Anchor's port and 8006. So a panel in a VM on this node or behind a router on the bridge keeps working. The panel can name more such addresses.
 - **Tailscale.** Guests can't open connections into the tailnet through a `tailscale*` interface, and ones they opened before the block end. Connections from the tailnet to a guest still work. This holds whatever NAT rules the node has, because the packets are dropped before NAT.
 - **Other tunnels.** Guests can't open connections into a WireGuard tunnel or one that ZeroTier, OpenVPN, NetBird or Nebula made, if they only get there by accident. See [Guests in the node's tunnels](#guests-in-the-nodes-tunnels).
 - **Other guests.** Port isolation in Proxmox stops what two guests send each other across the bridge. A guest can still send it to the node, which routes it back into the same bridge. Anchor drops that, for IPv4 and IPv6, and connections from before end. Port forwards still work from the same bridge, and so does the way to the internet of guests on the node's uplink that use the node as their gateway. Traffic between two different bridges isn't covered.
 - **DNS.** Queries to 100.100.100.100, Tailscale's resolver, from guests kept off the tailnet go to the resolver the panel names.
 - **Firewall bridges.** Connections on the Proxmox firewall's `fwbr*` bridges are tracked separately (`ct zone set 1`), which source NAT needs for a guest that has its firewall on.
 
-Anchor doesn't block the node's ports on the bridge that has the node's default route, because the panel and the admin come in there. It also waits until the panel has sent it a request, to know which address to leave open. The heartbeat tells the panel what was left out and why.
+Anchor doesn't block the node's ports:
+
+- on the bridge that has the node's default route, because the panel and the admin come in there.
+- before the panel has sent it a request, because it doesn't know which address to leave open.
+- on a bridge with a network the cluster needs, if it doesn't know every other node's address there. Anchor finds the nodes in `/etc/pve`: the address Proxmox uses for each, every corosync link, and the peers of SDN zones and controllers. The migration and replication networks in `datacenter.cfg` and Ceph's networks in `ceph.conf` have no addresses of nodes, and neither does a storage in `storage.cfg` that this node serves. A corosync link on that network gives Anchor the addresses.
+- while it can't read those files and hasn't since it started.
+
+The heartbeat tells the panel what was left out and why. Anchor tries again every minute.
 
 ### Guests in the node's tunnels
 
