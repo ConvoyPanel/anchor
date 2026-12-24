@@ -1,5 +1,6 @@
 use std::{
     fmt::Write as _,
+    io::Write as _,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
@@ -7,14 +8,21 @@ use std::{
 
 use reqwest::{StatusCode, header::ACCEPT};
 use serde::{Deserialize, Serialize};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+};
 use url::Url;
 
 use crate::{
     addresses,
-    config::{Config, Mode, Tls, default_pve_dir, default_pve_local_dir},
-    error::{Error, Result},
+    config::{
+        Config, Mode, Tls, default_pve_dir, default_pve_local_dir, with_suffix, write_private,
+    },
+    error::{Error, Result, chain},
     panel::{
         answer::Answering,
+        heartbeat,
         identity::{self, Answer, Expected, Identity, PanelKey, Pin},
         report::{self, Report},
         service::{Service, State, Systemd},
@@ -99,6 +107,8 @@ pub enum Started {
     Running,
     /// It did not start, with systemd's reason.
     Failed(String),
+    /// It runs, and the panel hasn't taken a heartbeat from it, with why.
+    Unanswered(String),
     /// No systemd unit to start, as in a container.
     Manually,
 }
@@ -125,6 +135,116 @@ pub struct Host<'a, P, S> {
     pub panel_tls_sha256: Option<String>,
     /// Where `anchor.service`'s drop-ins go, or none to write none (tests).
     pub unit_dropin_dir: Option<PathBuf>,
+    /// Called once there is something to take back. Until then Ctrl-C simply
+    /// ends the process.
+    pub interrupt: fn() -> Interrupt,
+}
+
+/// Ctrl-C, a stop, or the end of the SSH session enrollment runs in.
+///
+/// Up to the moment the configuration is written, enrollment stops for it and
+/// takes back what it did. After that it finishes: half of it would be worse.
+#[derive(Clone)]
+pub struct Interrupt(watch::Receiver<bool>);
+
+impl Interrupt {
+    /// From here on these signals no longer end the process.
+    fn signals() -> Self {
+        let (interrupted, interrupt) = watch::channel(false);
+        tokio::spawn(async move {
+            let mut signals = [
+                SignalKind::interrupt(),
+                SignalKind::terminate(),
+                SignalKind::hangup(),
+            ]
+            .map(|kind| signal(kind).expect("signal handlers install"));
+            let [interrupt, terminate, hangup] = &mut signals;
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+            }
+            let _ = interrupted.send(true);
+            // Dropping the sender would read as nobody being able to
+            // interrupt any more, which is right too, but only once it was
+            // seen.
+            interrupted.closed().await;
+        });
+
+        Self(interrupt)
+    }
+
+    fn happened(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves when it happens, and never if it can't.
+    async fn wait(&self) {
+        if self
+            .0
+            .clone()
+            .wait_for(|interrupted| *interrupted)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// How long the new Anchor has to hear from the panel. Its first heartbeat
+/// goes out as it starts, and may take 30 seconds.
+const FIRST_ANSWER: Duration = Duration::from_secs(35);
+
+/// What was here before, to put back when the new enrollment doesn't work.
+struct Previous {
+    config: Config,
+    /// `anchor.toml` and the files beside it that belong to it, as they were.
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl Previous {
+    /// `None` when this host has no enrollment that can be read.
+    async fn read(path: &Path) -> Option<Self> {
+        let contents = tokio::fs::read(path).await.ok()?;
+        let config = toml::from_str(&String::from_utf8_lossy(&contents)).ok()?;
+        let mut files = vec![(path.to_path_buf(), contents)];
+        for beside in [settings::previous_path(path), settings::rejected_path(path)] {
+            if let Ok(contents) = tokio::fs::read(&beside).await {
+                files.push((beside, contents));
+            }
+        }
+
+        Some(Self { config, files })
+    }
+
+    async fn restore(&self) -> Result<()> {
+        for (path, contents) in &self.files {
+            write_private(path, contents)
+                .await
+                .map_err(|error| unwritable(path, &error))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// An enrollment that failed once the panel had the token.
+struct Failed {
+    error: Error,
+    /// The panel may have taken the token, and with it given this node another
+    /// secret.
+    taken: bool,
+}
+
+impl From<Error> for Failed {
+    /// Most of what can go wrong is before the panel took anything.
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            taken: false,
+        }
+    }
 }
 
 /// What `anchor enroll` was asked to trust.
@@ -154,6 +274,7 @@ pub async fn enroll(
         tls_verify: trust.tls_verify,
         panel_tls_sha256: trust.panel_tls_sha256,
         unit_dropin_dir: Some(PathBuf::from("/etc/systemd/system/anchor.service.d")),
+        interrupt: Interrupt::signals,
     };
     let enrolled = enroll_with(&host, panel_url, token, mode, path).await?;
 
@@ -161,6 +282,9 @@ pub async fn enroll(
     match enrolled.service {
         Started::Failed(reason) => Err(Error::Service(format!(
             "Anchor didn't start: {reason}. Check `journalctl -u anchor`"
+        ))),
+        Started::Unanswered(reason) => Err(Error::Service(format!(
+            "Anchor runs, but the panel hasn't answered it yet: {reason}. It tries again every minute, and `anchor status` shows when it worked"
         ))),
         Started::Running | Started::Manually => Ok(()),
     }
@@ -182,14 +306,13 @@ async fn enroll_with(
     // What this host was enrolled with before, if anything. Its `[agent]`
     // section is the admin's and is kept, and its token is the one this
     // enrollment replaces.
-    let existing = read_existing(&path).await;
+    let previous = Previous::read(&path).await;
+    let existing = previous.as_ref().map(|previous| &previous.config);
 
     // An agent kept off the public interface stays off it while it enrolls.
-    let bind_address = host.bind_address.or_else(|| {
-        existing
-            .as_ref()
-            .and_then(|existing| existing.agent.bind_address)
-    });
+    let bind_address = host
+        .bind_address
+        .or_else(|| existing.and_then(|existing| existing.agent.bind_address));
     if let Some(address) = bind_address {
         check_bind_address(address).await?;
     }
@@ -250,6 +373,9 @@ async fn enroll_with(
         None => host.answer_on,
     };
 
+    check_writable(&path).await?;
+    let interrupt = (host.interrupt)();
+
     // A relay is not on a Proxmox node, so it has no token to create. An agent
     // cannot do without one: the panel reaches this node's API only through it.
     let minted = match mode {
@@ -265,7 +391,7 @@ async fn enroll_with(
     // A running service holds port 2115 and answers the panel's check itself.
     // One that is starting, or waiting to restart after a failure, would take
     // the port while enrollment holds it, so it waits until enrollment is done.
-    let stopped = state == Some(State::Activating) && host.service.stop().await.is_ok();
+    let stopped_service = state == Some(State::Activating) && host.service.stop().await.is_ok();
     let answering = match mode {
         Mode::Agent if state != Some(State::Active) => {
             match Answering::start(answer_on, &host.pve_local_dir).await {
@@ -281,7 +407,17 @@ async fn enroll_with(
 
     // The token never leaves this host, so until it is in the configuration
     // nobody else holds it, and every failure on the way there removes it.
-    let registered = register(&client, &trust, endpoint, token, mode, key.as_ref()).await;
+    let registered = if interrupt.happened() {
+        Err(Error::Enrollment("enrollment was stopped. Nothing was changed".into()).into())
+    } else {
+        tokio::select! {
+            registered = register(&client, &trust, endpoint, token, mode, key.as_ref()) => registered,
+            () = interrupt.wait() => Err(Failed {
+                error: Error::Enrollment("enrollment was stopped".into()),
+                taken: true,
+            }),
+        }
+    };
     if let Some(answering) = answering {
         answering.close().await;
     }
@@ -291,7 +427,6 @@ async fn enroll_with(
             // admin who turned exports or port forwards off here must not find
             // them back on after enrolling again.
             response.config.agent = existing
-                .as_ref()
                 .map(|existing| existing.agent.clone())
                 .unwrap_or_default();
             response.config.agent.bind_address = bind_address;
@@ -316,20 +451,31 @@ async fn enroll_with(
                 .unwrap_or_default();
             response.config.tls_verify = host.tls_verify;
             response.config.panel_tls_sha256 = legacy.map(hex::encode);
-            save(&response.config, &path).await.map(|()| response)
+            match save(&response.config, &path).await {
+                Ok(()) => Ok(response),
+                Err(error) => Err(Failed { error, taken: true }),
+            }
         }
-        Err(error) => Err(error),
+        Err(failed) => Err(failed),
     };
     let response = match saved {
         Ok(response) => response,
-        Err(error) => {
+        Err(Failed { error, taken }) => {
             discard(host.pveum, minted.as_ref()).await;
             // Put back what was there: a service that was starting, or
             // retrying, goes on doing so with the configuration it had.
-            if stopped {
+            if stopped_service {
                 let _ = host.service.start().await;
             }
-            return Err(error);
+            return Err(match (taken, existing) {
+                (true, Some(existing)) => {
+                    Error::Enrollment(format!("{error}. {}", aftermath(existing, &path).await))
+                }
+                (true, None) => Error::Enrollment(format!(
+                    "{error}. If the panel now refuses the token, get a new command there"
+                )),
+                (false, _) => error,
+            });
         }
     };
     let config = &response.config;
@@ -344,7 +490,10 @@ async fn enroll_with(
         if let Err(error) = tokio::fs::remove_file(&stale).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("warning: could not remove {}: {error}", stale.display());
+            warn(format_args!(
+                "could not remove {}: {error}",
+                stale.display()
+            ));
         }
     }
 
@@ -354,24 +503,10 @@ async fn enroll_with(
         && let Err(error) =
             tls::load_proxmox_certificate(Path::new(&config.agent.pve_local_dir)).await
     {
-        eprintln!(
-            "warning: the panel asked for HTTPS with this node's Proxmox certificate, \
+        warn(format_args!(
+            "the panel asked for HTTPS with this node's Proxmox certificate, \
              which could not be loaded, so Anchor will not start: {error}"
-        );
-    }
-
-    // Only once this host is configured with the new token can the ones from
-    // earlier enrollments of this host go.
-    if let Some(minted) = &minted {
-        let earlier = existing
-            .as_ref()
-            .and_then(|existing| existing.agent.proxmox_token.as_ref())
-            .map(|token| token.id.as_str());
-        for failure in
-            pve_token::retire_previous(host.pveum, minted, host.node.as_deref(), earlier).await
-        {
-            eprintln!("warning: {failure}");
-        }
+        ));
     }
 
     // Before the restart, so the unit starts with the storages it needs.
@@ -380,11 +515,11 @@ async fn enroll_with(
         && let Some(dir) = &host.unit_dropin_dir
         && let Err(error) = storage_paths::sync(dir, Path::new(&default_pve_dir())).await
     {
-        eprintln!(
-            "warning: could not write {}: {error}. Exports from and restores onto a \
+        warn(format_args!(
+            "could not write {}: {error}. Exports from and restores onto a \
              directory storage outside /var/lib/vz will fail until it exists",
             dir.join(storage_paths::DROPIN).display()
-        );
+        ));
     }
 
     // A running service still holds the old secret, and a stopped one has
@@ -392,10 +527,53 @@ async fn enroll_with(
     let service = match state {
         None => Started::Manually,
         Some(_) => match host.service.enable_and_restart().await {
-            Ok(()) => Started::Running,
             Err(reason) => Started::Failed(reason),
+            Ok(()) => tokio::select! {
+                answered = host.service.panel_answers(&path, FIRST_ANSWER) => match answered {
+                    Ok(()) => Started::Running,
+                    Err(reason) => Started::Unanswered(reason),
+                },
+                () = interrupt.wait() => {
+                    Started::Unanswered("enrollment was stopped before it did".into())
+                }
+            },
         },
     };
+
+    // The panel keeps the old secret until the new Anchor has reported to it.
+    // An older panel doesn't, and then there is nothing to go back to.
+    let trouble = match &service {
+        Started::Failed(reason) => Some(format!("Anchor didn't start: {reason}")),
+        Started::Unanswered(reason) => Some(format!("the panel didn't answer Anchor: {reason}")),
+        Started::Running | Started::Manually => None,
+    };
+    if let (Some(trouble), Some(previous), Some(State::Active)) = (trouble, &previous, state)
+        && goes_back(host.service, previous, &path).await
+    {
+        previous.restore().await?;
+        let back = host.service.enable_and_restart().await;
+        discard(host.pveum, minted.as_ref()).await;
+        return Err(match back {
+            Ok(()) => Error::Enrollment(format!(
+                "{trouble}. This host went back to its previous enrollment, which still works. {NEW_COMMAND}"
+            )),
+            Err(reason) => Error::Service(format!(
+                "{trouble}. The previous enrollment is back in place, but Anchor didn't start with it either: {reason}. Check `journalctl -u anchor`"
+            )),
+        });
+    }
+
+    // Only now that nothing goes back to them.
+    if let Some(minted) = &minted {
+        let earlier = existing
+            .and_then(|existing| existing.agent.proxmox_token.as_ref())
+            .map(|token| token.id.as_str());
+        for failure in
+            pve_token::retire_previous(host.pveum, minted, host.node.as_deref(), earlier).await
+        {
+            warn(format_args!("{failure}"));
+        }
+    }
 
     Ok(Enrolled {
         mode,
@@ -464,7 +642,7 @@ impl Enrolled {
             Started::Running => out.push_str("Anchor is running.\n"),
             Started::Manually => out.push_str("Start Anchor to connect it to Convoy.\n"),
             // The error that follows says why.
-            Started::Failed(_) => {}
+            Started::Failed(_) | Started::Unanswered(_) => {}
         }
 
         out
@@ -546,7 +724,7 @@ async fn register(
     token: String,
     mode: Mode,
     key: Option<&PanelKey>,
-) -> Result<EnrollmentResponse> {
+) -> Result<EnrollmentResponse, Failed> {
     let address = endpoint.clone();
     let request = client
         .post(endpoint)
@@ -561,26 +739,38 @@ async fn register(
     let answer = identity::exchange(request, key.map(PanelKey::id).as_deref())
         .await
         .map_err(|error| match trust.take_refusal() {
-            Some(refused) => Error::PanelIdentity(format!(
+            Some(refused) => Failed::from(Error::PanelIdentity(format!(
                 "{refused}. Behind a proxy with its own certificate, add that certificate's SHA-256 to ANCHOR_VOUCHED_CERTIFICATES on the panel. Nothing was written"
-            )),
-            None => Error::Http(error),
+            ))),
+            None => Failed {
+                // Without a connection the token can't have arrived.
+                taken: !error.is_connect(),
+                error: Error::Enrollment(format!(
+                    "the panel at {} didn't answer the enrollment: {}",
+                    identity::site(&address),
+                    chain(&error.without_url())
+                )),
+            },
         })?;
 
     if let Some(key) = key {
-        answer.verify(key).map_err(|refusal| {
-            Error::PanelIdentity(format!(
+        answer.verify(key).map_err(|refusal| Failed {
+            error: Error::PanelIdentity(format!(
                 "refused the panel's reply to enrollment: {refusal}. It has to be signed with the pinned key {}. Nothing was written",
                 key.fingerprint()
-            ))
+            )),
+            taken: true,
         })?;
     }
 
     if answer.status != StatusCode::OK {
-        return Err(Error::Enrollment(refusal(&answer, &address)));
+        return Err(Failed {
+            error: Error::Enrollment(refusal(&answer, &address)),
+            taken: answer.status.is_server_error(),
+        });
     }
 
-    read_reply(&answer.body, &address)
+    read_reply(&answer.body, &address).map_err(|error| Failed { error, taken: true })
 }
 
 /// Why the panel didn't enroll this host, and what to do about it.
@@ -630,14 +820,6 @@ fn read_reply(body: &[u8], address: &Url) -> Result<EnrollmentResponse> {
     })
 }
 
-/// The configuration already at `path`, read without validating it: an
-/// enrollment is often how a broken one gets replaced, and all this needs from
-/// it is the `[agent]` section and the token.
-async fn read_existing(path: &Path) -> Option<Config> {
-    let contents = tokio::fs::read_to_string(path).await.ok()?;
-    toml::from_str(&contents).ok()
-}
-
 async fn save(config: &Config, path: &Path) -> Result<()> {
     config.validate()?;
     if path.parent().is_none() {
@@ -646,7 +828,74 @@ async fn save(config: &Config, path: &Path) -> Result<()> {
         ));
     }
 
-    config.save(path).await
+    config
+        .save(path)
+        .await
+        .map_err(|error| unwritable(path, &error))
+}
+
+const NEW_COMMAND: &str =
+    "To try again, get a new command in Convoy, on the node's Settings page or on Relays";
+
+fn unwritable(path: &Path, error: &Error) -> Error {
+    Error::Enrollment(format!("could not write {}: {error}", path.display()))
+}
+
+/// Find out that the configuration can't be saved before the token is spent
+/// on it: the disk is full or read-only, or somebody locked the file.
+async fn check_writable(path: &Path) -> Result<()> {
+    let before = |error: &Error| {
+        Error::Enrollment(format!(
+            "could not write {}: {error}. Nothing was changed",
+            path.display()
+        ))
+    };
+    match tokio::fs::OpenOptions::new().append(true).open(path).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(before(&error.into()));
+        }
+        _ => {}
+    }
+
+    let trial = with_suffix(path, ".check");
+    // More than any configuration takes.
+    let written = write_private(&trial, &[b'\n'; 32 * 1024]).await;
+    let _ = tokio::fs::remove_file(&trial).await;
+    written.map_err(|error| before(&error))
+}
+
+/// Whether the panel would still take the previous enrollment. If not, the new
+/// one stays, and is running again.
+async fn goes_back(service: &impl Service, previous: &Previous, path: &Path) -> bool {
+    // The first heartbeat of the new Anchor ends the old enrollment, so there
+    // must be none between the question and the way back.
+    let _ = service.stop().await;
+    if heartbeat::still_accepted(&previous.config, path).await == Ok(true) {
+        return true;
+    }
+    let _ = service.start().await;
+
+    false
+}
+
+/// What a failure after the panel had the token means for the Anchor that was
+/// enrolled here before it.
+async fn aftermath(existing: &Config, path: &Path) -> String {
+    match heartbeat::still_accepted(existing, path).await {
+        Ok(true) => format!("The enrollment this host had still works. {NEW_COMMAND}"),
+        Ok(false) => format!(
+            "The panel has already ended the enrollment this host had, so its Anchor is cut off. {NEW_COMMAND}"
+        ),
+        Err(reason) => format!(
+            "Could not check whether the enrollment this host had still works: {reason}. `anchor status` shows it. {NEW_COMMAND}"
+        ),
+    }
+}
+
+/// `eprintln!` panics when the terminal is gone, and these come in the middle
+/// of what an interrupted enrollment still has to finish.
+fn warn(warning: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "warning: {warning}");
 }
 
 /// Removes a token no configuration holds, so a failed enrollment does not
@@ -657,12 +906,12 @@ async fn discard(pveum: &impl Pveum, minted: Option<&ApiToken>) {
     };
 
     if let Err(error) = pve_token::revoke(pveum, minted).await {
-        eprintln!(
-            "warning: could not remove the API token {} this enrollment created: {error}. \
+        warn(format_args!(
+            "could not remove the API token {} this enrollment created: {error}. \
              Remove it with `pveum user token remove root@pam {}`",
             minted.id,
             minted.name()
-        );
+        ));
     }
 }
 
@@ -671,6 +920,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::{Json, Router, http::StatusCode, routing::post};
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
     use serde_json::{Value, json};
 
     use super::*;
@@ -699,7 +949,12 @@ mod tests {
             tls_verify: true,
             panel_tls_sha256: None,
             unit_dropin_dir: None,
+            interrupt: never,
         }
+    }
+
+    fn never() -> Interrupt {
+        Interrupt(watch::channel(false).1)
     }
 
     const SECRET: &str = "0b5fd8ae-6a3c-4f0e-9b1d-2c7e8f4a5d6b";
@@ -1336,7 +1591,7 @@ mod tests {
         assert!(error.contains("config.installation_id"), "{error}");
         assert!(error.contains("invalid type: null"), "{error}");
         assert!(error.contains(env!("CARGO_PKG_VERSION")), "{error}");
-        assert!(error.ends_with("Nothing was written"), "{error}");
+        assert!(error.contains("Nothing was written"), "{error}");
         assert!(!path.exists());
         let name = minted_name(&pveum);
         assert_eq!(
@@ -1384,6 +1639,265 @@ mod tests {
             pveum.calls()[1..],
             [format!("user token remove root@pam {name}")]
         );
+    }
+
+    /// A node that is enrolled and working at `fake`: its configuration, with
+    /// what lies beside it.
+    fn working(fake: &FakePanel, url: &Url) -> (tempfile::TempDir, PathBuf) {
+        fake.set(|panel| panel.enroll = accepted(Mode::Agent));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "# This comment is the admin's\n\
+                 mode = \"agent\"\n\
+                 installation_id = \"anchor_0\"\n\
+                 secret = \"00000000000000000000000000000000\"\n\
+                 panel_url = \"{url}\"\n\
+                 panel_key = \"{}\"\n\
+                 [agent.proxmox_token]\n\
+                 id = \"root@pam!convoy-anchor-0badf00d\"\n\
+                 secret = \"old\"\n",
+                SigningKey::old().public().to_base64(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            settings::rejected_path(&path),
+            r#"{"revision":"r1","message":"the port is in use"}"#,
+        )
+        .unwrap();
+
+        (dir, path)
+    }
+
+    fn broken_service(state: State, starts: bool) -> FakeService {
+        let mut service = FakeService::new(Some(state));
+        let reason = Some("it broke".to_owned());
+        if starts {
+            service.panel_error = reason;
+        } else {
+            service.restart_error = reason;
+        }
+        service
+    }
+
+    #[tokio::test]
+    async fn goes_back_to_the_enrollment_that_worked() {
+        for starts in [true, false] {
+            let fake = keyed_panel(Mode::Agent, Vec::new());
+            let url = fake.serve_http().await;
+            let (_dir, path) = working(&fake, &url);
+            let before = std::fs::read(&path).unwrap();
+            let pveum = FakePveum::new(node);
+            let service = broken_service(State::Active, starts);
+
+            let error = enroll_with(
+                &host(&pveum, &service),
+                url,
+                "key".into(),
+                Mode::Agent,
+                path.clone(),
+            )
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+
+            // The panel was asked with the old secret, while neither ran.
+            let asked = fake.requests_to("/api/anchor/heartbeat");
+            assert_eq!(asked.len(), 1);
+            let token = header(&asked[0], "authorization").unwrap();
+            let secret = DecodingKey::from_secret(b"00000000000000000000000000000000");
+            let mut validation = Validation::new(Algorithm::HS256);
+            validation.validate_aud = false;
+            jsonwebtoken::decode::<Value>(&token["Bearer ".len()..], &secret, &validation).unwrap();
+            assert_eq!(service.calls(), ["restart", "stop", "restart"]);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(settings::rejected_path(&path).exists());
+            // The token the old configuration holds stays, and the new goes.
+            let name = minted_name(&pveum);
+            assert_eq!(
+                pveum.calls()[1..],
+                [format!("user token remove root@pam {name}")]
+            );
+            assert!(error.contains("it broke"), "{error}");
+            if starts {
+                assert!(
+                    error.contains("went back to its previous enrollment"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    /// An older panel ends the old secret as it hands out
+    /// the new one.
+    #[tokio::test]
+    async fn stays_with_the_new_enrollment_when_the_old_one_is_over() {
+        let fake = keyed_panel(Mode::Agent, Vec::new());
+        fake.set(|panel| panel.heartbeat_status = StatusCode::UNAUTHORIZED);
+        let url = fake.serve_http().await;
+        let (_dir, path) = working(&fake, &url);
+        let pveum = FakePveum::new(node);
+        let service = broken_service(State::Active, true);
+
+        let enrolled = enroll_with(
+            &host(&pveum, &service),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(enrolled.service, Started::Unanswered("it broke".into()));
+        assert_eq!(service.calls(), ["restart", "stop", "start"]);
+        assert_eq!(
+            Config::load(&path).await.unwrap().installation_id,
+            "anchor_1"
+        );
+        assert_eq!(
+            pveum.calls().last().unwrap(),
+            "user token remove root@pam convoy-anchor-0badf00d"
+        );
+    }
+
+    /// An Anchor that didn't work before has nothing worth going back to.
+    #[tokio::test]
+    async fn stays_with_the_new_enrollment_when_nothing_ran_before() {
+        let fake = keyed_panel(Mode::Agent, Vec::new());
+        let url = fake.serve_http().await;
+        let (_dir, path) = working(&fake, &url);
+        let service = broken_service(State::Inactive, true);
+
+        enroll_with(
+            &host(&FakePveum::new(node), &service),
+            url,
+            "key".into(),
+            Mode::Agent,
+            path.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(fake.requests_to("/api/anchor/heartbeat").is_empty());
+        assert_eq!(service.calls(), ["restart"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_says_what_became_of_the_old_enrollment() {
+        for (status, expected) in [
+            (StatusCode::NO_CONTENT, "still works"),
+            (StatusCode::UNAUTHORIZED, "has already ended"),
+            (StatusCode::BAD_GATEWAY, "Could not check"),
+        ] {
+            let fake = keyed_panel(Mode::Agent, Vec::new());
+            let url = fake.serve_http().await;
+            let (_dir, path) = working(&fake, &url);
+            let before = std::fs::read(&path).unwrap();
+            fake.set(|panel| {
+                panel.enroll_status = StatusCode::BAD_GATEWAY;
+                panel.heartbeat_status = status;
+            });
+            let service = FakeService::new(Some(State::Active));
+
+            let error = enroll_with(
+                &host(&FakePveum::new(node), &service),
+                url,
+                "key".into(),
+                Mode::Agent,
+                path.clone(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("get a new command"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(service.calls().is_empty());
+        }
+    }
+
+    /// Before the token is used, which can't be done twice.
+    #[tokio::test]
+    async fn finds_out_first_that_it_cannot_write_the_file() {
+        let (url, seen) = panel(StatusCode::OK, accepted(Mode::Agent)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("anchor.toml");
+        std::os::unix::fs::symlink("/dev/full", dir.path().join("anchor.toml.check.tmp")).unwrap();
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        let no_folder = dir.path().join("file/anchor.toml");
+
+        for path in [full, no_folder] {
+            let pveum = FakePveum::new(node);
+            let error = enroll_with(
+                &host(&pveum, &FakeService::new(None)),
+                url.clone(),
+                "key".into(),
+                Mode::Agent,
+                path.clone(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert!(error.contains("Nothing was changed"), "{error}");
+            assert!(pveum.calls().is_empty());
+        }
+        assert!(seen.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn takes_back_what_it_did_when_it_is_stopped() {
+        // It takes the request and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        type Case = (fn() -> Interrupt, &'static str);
+        let interrupts: [Case; 2] = [
+            (
+                || Interrupt(watch::channel(true).1),
+                "enrollment was stopped. Nothing was changed",
+            ),
+            (
+                || {
+                    let (interrupted, interrupt) = watch::channel(false);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let _ = interrupted.send(true);
+                    });
+                    Interrupt(interrupt)
+                },
+                "enrollment was stopped. If the panel now refuses the token",
+            ),
+        ];
+
+        for (interrupt, expected) in interrupts {
+            let pveum = FakePveum::new(node);
+            let service = FakeService::new(Some(State::Activating));
+            let mut host = host(&pveum, &service);
+            host.interrupt = interrupt;
+
+            let error = enroll_with(&host, url.clone(), "key".into(), Mode::Agent, path.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.contains(expected), "{error}");
+            assert!(!path.exists());
+            assert_eq!(service.calls(), ["stop", "start"]);
+            let name = minted_name(&pveum);
+            assert_eq!(
+                pveum.calls()[1..],
+                [format!("user token remove root@pam {name}")]
+            );
+        }
     }
 
     /// Without a token the panel could not manage the node at all, so the
@@ -1637,6 +2151,7 @@ mod tests {
                 tls_verify: true,
                 panel_tls_sha256: None,
                 unit_dropin_dir: None,
+                interrupt: never,
             },
             url,
             "key".into(),
@@ -1740,6 +2255,7 @@ mod tests {
                 tls_verify: true,
                 panel_tls_sha256: None,
                 unit_dropin_dir: None,
+                interrupt: never,
             },
             url,
             "key".into(),

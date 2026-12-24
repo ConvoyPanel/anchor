@@ -105,8 +105,10 @@ impl Pveum for SystemPveum {
         let program = self.program.as_str();
         let mut invocation = Command::new(program);
         invocation.args(args);
+        // Ctrl-C is for enrollment, which has to know what pveum did.
+        invocation.process_group(0);
 
-        // Nothing cancels enrollment; the timeout does that job.
+        // Nothing cancels this; the timeout does that job.
         let never = Cancel::never();
         let mut stdout = String::new();
         let outcome = tokio::time::timeout(

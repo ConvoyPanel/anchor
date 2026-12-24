@@ -9,6 +9,8 @@ use std::{path::Path, time::Duration};
 
 use tokio::process::Command;
 
+use crate::status;
+
 pub const UNIT: &str = "anchor.service";
 
 /// A restart runs the unit's `ExecStartPre` commands, which take a second or
@@ -43,6 +45,9 @@ pub trait Service {
     /// Enable the unit at boot and start it again with the configuration
     /// enrollment just wrote. Fails unless it is still running a moment later.
     async fn enable_and_restart(&self) -> Result<(), String>;
+    /// Wait until the Anchor that was just started with the configuration at
+    /// `path` has had an answer from the panel. Fails with why there was none.
+    async fn panel_answers(&self, path: &Path, within: Duration) -> Result<(), String>;
 }
 
 /// The real systemd on this host.
@@ -52,7 +57,11 @@ impl Systemd {
     async fn systemctl(args: &[&str]) -> Result<String, String> {
         let output = tokio::time::timeout(
             SYSTEMCTL_TIMEOUT,
-            Command::new("systemctl").args(args).output(),
+            Command::new("systemctl")
+                .args(args)
+                // Ctrl-C is for enrollment, which finishes what it started.
+                .process_group(0)
+                .output(),
         )
         .await
         .map_err(|_| {
@@ -122,6 +131,10 @@ impl Service for Systemd {
             _ => Err(format!("{UNIT} stopped right after it started")),
         }
     }
+
+    async fn panel_answers(&self, path: &Path, within: Duration) -> Result<(), String> {
+        status::wait_for_panel(path, within).await
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +148,8 @@ pub(crate) mod fake {
     pub struct FakeService {
         pub state: Option<State>,
         pub restart_error: Option<String>,
+        /// Why the panel doesn't answer the Anchor it started.
+        pub panel_error: Option<String>,
         calls: Mutex<Vec<&'static str>>,
     }
 
@@ -143,6 +158,7 @@ pub(crate) mod fake {
             Self {
                 state,
                 restart_error: None,
+                panel_error: None,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -170,6 +186,10 @@ pub(crate) mod fake {
         async fn enable_and_restart(&self) -> Result<(), String> {
             self.calls.lock().unwrap().push("restart");
             self.restart_error.clone().map_or(Ok(()), Err)
+        }
+
+        async fn panel_answers(&self, _: &Path, _: Duration) -> Result<(), String> {
+            self.panel_error.clone().map_or(Ok(()), Err)
         }
     }
 }
