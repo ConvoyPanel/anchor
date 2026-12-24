@@ -1,12 +1,22 @@
 //! Running `nft`, for the tables Anchor owns, and reading everybody else's
 //! NAT rules.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    path::Path,
+    process::Stdio,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, process::Command};
 
-use crate::error::{Error, Result};
+use crate::{
+    config::AgentConfig,
+    error::{Error, Result},
+};
 
 /// Same budget as `pvesm`. Even the largest script takes well under a second;
 /// this only stops a wedged `nft` from holding a request open.
@@ -90,23 +100,22 @@ pub async fn read(program: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
             .args(args)
             .kill_on_drop(true)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output(),
     )
     .await
     .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
 
     if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "exited with {}",
-            output.status
-        )));
+        let said = String::from_utf8_lossy(&output.stderr);
+        // The last lines of some are a hint to read the manual.
+        let detail = said.lines().map(str::trim).find(|line| !line.is_empty());
+        return Err(std::io::Error::other(match detail {
+            Some(detail) => format!("{}: {detail}", output.status),
+            None => output.status.to_string(),
+        }));
     }
     Ok(output.stdout)
 }
-
-const IPTABLES_NFT: &str = "/usr/sbin/iptables-nft-save";
-const IPTABLES_LEGACY: &str = "/usr/sbin/iptables-legacy-save";
 
 /// Whether Anchor made a table with this name.
 pub fn is_own_table(name: &str) -> bool {
@@ -121,40 +130,91 @@ pub struct NatRules {
     /// The output of each `iptables-save` there is. That of the old kernel
     /// tables has the filter rules too, which nft shows for the new ones.
     pub iptables: Vec<String>,
+    /// Whether there may be more, because one of the tools failed.
+    pub incomplete: bool,
 }
 
-/// Read them. A tool that is missing or fails has none to show.
-pub async fn nat_rules(nft_path: &str, proc_net: &Path) -> NatRules {
+/// Read them.
+pub async fn nat_rules(agent: &AgentConfig) -> NatRules {
     let mut rules = NatRules::default();
+    let AgentConfig {
+        nft_path,
+        iptables_nft_save_path: iptables_nft,
+        iptables_legacy_save_path: iptables_legacy,
+        proc_net_dir,
+        ..
+    } = agent;
 
-    match read(nft_path, &["-j", "list", "ruleset"]).await {
-        Ok(ruleset) => match serde_json::from_slice(&ruleset) {
-            Ok(ruleset) => rules.nftables = ruleset,
-            Err(error) => tracing::warn!(%error, "could not read this node's nftables ruleset"),
-        },
-        Err(error) => tracing::warn!(%error, "could not list this node's nftables ruleset"),
+    let ruleset = read(nft_path, &["-j", "list", "ruleset"])
+        .await
+        .and_then(|ruleset| Ok(serde_json::from_slice(&ruleset)?));
+    match noted(nft_path, ruleset) {
+        Some(ruleset) => rules.nftables = ruleset,
+        None => rules.incomplete = true,
     }
 
-    let mut save = |saved: Vec<u8>| {
-        rules
-            .iptables
-            .push(String::from_utf8_lossy(&saved).into_owned());
-    };
-    if let Ok(saved) = read(IPTABLES_NFT, &["-t", "nat"]).await {
-        save(saved);
+    // Without this one there are no rules made with it, or nft shows them.
+    let saved = read(iptables_nft, &["-t", "nat"]).await;
+    let missing = matches!(&saved, Err(error) if error.kind() == ErrorKind::NotFound);
+    match noted(iptables_nft, saved) {
+        Some(saved) => rules.add(&saved),
+        None => rules.incomplete |= !missing,
     }
+
     // The old kernel tables, which nft doesn't show. Without a name it shows
     // those in use, and asking for another would create it.
-    let legacy = tokio::fs::read_to_string(proc_net.join("ip_tables_names"))
-        .await
-        .unwrap_or_default();
-    if !legacy.trim().is_empty()
-        && let Ok(saved) = read(IPTABLES_LEGACY, &[]).await
-    {
-        save(saved);
+    let names = Path::new(proc_net_dir).join("ip_tables_names");
+    let in_use = match tokio::fs::read_to_string(&names).await {
+        Ok(names) => !names.trim().is_empty(),
+        // The kernel has none.
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    if in_use {
+        match noted(iptables_legacy, read(iptables_legacy, &[]).await) {
+            Some(saved) => rules.add(&saved),
+            None => rules.incomplete = true,
+        }
     }
 
     rules
+}
+
+impl NatRules {
+    fn add(&mut self, saved: &[u8]) {
+        self.iptables
+            .push(String::from_utf8_lossy(saved).into_owned());
+    }
+}
+
+/// The tools that fail, and why.
+static FAILING: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+
+/// What `program` gave, with a failure logged once: the rules are read again
+/// every few minutes.
+fn noted<T>(program: &str, outcome: std::io::Result<T>) -> Option<T> {
+    match outcome {
+        Ok(value) => {
+            let mut failing = FAILING.lock().expect("failing tools lock");
+            failing.remove(program);
+            Some(value)
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            if first_time(program, &reason) {
+                tracing::warn!(program, reason, "could not read this node's NAT rules");
+            }
+            None
+        }
+    }
+}
+
+fn first_time(program: &str, reason: &str) -> bool {
+    let mut failing = FAILING.lock().expect("failing tools lock");
+
+    failing
+        .insert(program.to_owned(), reason.to_owned())
+        .is_none_or(|before| before != reason)
 }
 
 /// `line` split at spaces, with a quoted comment kept as one word.
@@ -176,4 +236,68 @@ pub fn words(line: &str) -> Vec<String> {
     words.extend(Some(word).filter(|word| !word.is_empty()));
 
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::port_forwards::testing::FakeNft;
+
+    /// As on a node whose `iptables` is iptables-legacy.
+    #[tokio::test]
+    async fn reads_the_old_kernel_tables_only_when_there_are_some() {
+        let nft = FakeNft::recording();
+        let config = nft.config();
+        nft.write_tool("iptables-legacy-save", "echo '-A PREROUTING -j DNAT'");
+
+        let rules = nat_rules(&config.agent).await;
+        assert!(rules.iptables.is_empty());
+        assert!(!rules.incomplete);
+
+        std::fs::write(nft.dir.path().join("ip_tables_names"), "nat\n").unwrap();
+        let rules = nat_rules(&config.agent).await;
+        assert_eq!(rules.iptables, ["-A PREROUTING -j DNAT\n"]);
+        assert!(!rules.incomplete);
+    }
+
+    #[tokio::test]
+    async fn says_when_a_tool_could_not_read_its_rules() {
+        let nft = FakeNft::recording();
+        let config = nft.config();
+        std::fs::write(nft.dir.path().join("ip_tables_names"), "nat\n").unwrap();
+        let denied = "echo 'Cannot initialize: Permission denied' >&2; echo more >&2; exit 1";
+
+        // Not there, though the kernel has rules made with it.
+        assert!(nat_rules(&config.agent).await.incomplete);
+
+        nft.write_tool("iptables-legacy-save", denied);
+        assert!(nat_rules(&config.agent).await.incomplete);
+        let error = read(&config.agent.iptables_legacy_save_path, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .ends_with(": Cannot initialize: Permission denied"),
+            "{error}"
+        );
+
+        nft.write_tool("iptables-legacy-save", "echo");
+        assert!(!nat_rules(&config.agent).await.incomplete);
+        nft.write_tool("iptables-nft-save", denied);
+        assert!(nat_rules(&config.agent).await.incomplete);
+    }
+
+    #[test]
+    fn logs_a_failure_that_stays_the_same_once() {
+        let failure = || Err::<(), _>(std::io::Error::other("no"));
+        assert!(first_time("tool", "no"));
+        assert!(!first_time("tool", "no"));
+        assert!(first_time("tool", "still no"));
+        assert!(noted("tool", failure()).is_none());
+        assert!(!first_time("tool", "no"));
+
+        assert!(noted("tool", Ok(())).is_some());
+        assert!(first_time("tool", "no"));
+    }
 }

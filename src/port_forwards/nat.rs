@@ -5,12 +5,12 @@
 //! changes the packet. Two rules for a port therefore don't fail, and only one
 //! of them works, whichever comes first.
 
-use std::{collections::HashMap, net::Ipv4Addr, path::Path};
+use std::{collections::HashMap, net::Ipv4Addr};
 
 use serde_json::Value;
 
 use super::Protocol;
-use crate::nft;
+use crate::{config::AgentConfig, nft};
 
 /// A rule that redirects traffic arriving at this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,10 +25,10 @@ pub struct Rule {
     pub found_in: String,
 }
 
-/// Every such rule there is. A tool that is missing or fails has no rules to
-/// report: port forwards worked before anybody looked.
-pub async fn rules(nft_path: &str, proc_net: &Path) -> Vec<Rule> {
-    let nat = nft::nat_rules(nft_path, proc_net).await;
+/// Every such rule Anchor can read. One it can't doesn't stop a forward: they
+/// worked before anybody looked.
+pub async fn rules(agent: &AgentConfig) -> Vec<Rule> {
+    let nat = nft::nat_rules(agent).await;
 
     // nft shows iptables' rules as well, but the ports of some only as "xt".
     nftables(&nat.nftables)

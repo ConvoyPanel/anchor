@@ -459,14 +459,6 @@ pub(crate) mod testing {
             )
             .unwrap();
             std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // `ip`, with the routes in the files `ip-4` and `ip-6`.
-            let ip = dir.path().join("ip");
-            std::fs::write(
-                &ip,
-                format!("#!/bin/sh\ncat \"{dir_path}/ip$1\" 2>/dev/null || echo '[]'\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o755)).unwrap();
             // Guests are on 10.98.0.0/24.
             std::fs::write(
                 dir.path().join("route"),
@@ -477,7 +469,14 @@ pub(crate) mod testing {
             std::fs::create_dir(dir.path().join("vmbr1")).unwrap();
             std::fs::write(dir.path().join("vmbr1/type"), "1\n").unwrap();
 
-            Self { dir }
+            let fake = Self { dir };
+            // The routes are in the files `ip-4` and `ip-6`.
+            fake.write_tool(
+                "ip",
+                &format!("cat \"{dir_path}/ip$1\" 2>/dev/null || echo '[]'"),
+            );
+
+            fake
         }
 
         pub fn configure(&self, agent: &mut AgentConfig) {
@@ -486,6 +485,20 @@ pub(crate) mod testing {
             agent.proc_net_dir = self.dir.path().display().to_string();
             agent.sys_net_dir = self.dir.path().display().to_string();
             agent.ip_path = self.dir.path().join("ip").display().to_string();
+            // Neither is there until a test writes it.
+            agent.iptables_nft_save_path = self.tool("iptables-nft-save");
+            agent.iptables_legacy_save_path = self.tool("iptables-legacy-save");
+        }
+
+        fn tool(&self, name: &str) -> String {
+            self.dir.path().join(name).display().to_string()
+        }
+
+        /// A tool that `configure` names, as a shell script.
+        pub fn write_tool(&self, name: &str, body: &str) {
+            let path = self.tool(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         pub fn config(&self) -> Config {

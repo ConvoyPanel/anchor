@@ -91,6 +91,13 @@ SystemCallArchitectures=native
 #   CAP_SETUID, CAP_SETGID  PVE tooling drops privileges as it works
 #   CAP_NET_ADMIN           QEMU creates the guest's tap interface; without it
 #                           /dev/net/tun opens and then refuses to configure
+#   CAP_NET_RAW             `iptables` on Proxmox is iptables-legacy, which
+#                           talks to the kernel over a raw socket. Without it
+#                           `iptables-legacy-save` says "Permission denied (you
+#                           must be root)", and Anchor can't see an admin's NAT
+#                           rules: a port forward takes over a port one of them
+#                           uses, and guests a rule lets into the node's
+#                           tailnet or tunnels go unreported
 #   CAP_SYS_ADMIN           device-mapper's ioctls, which LVM and LVM-thin, the
 #                           default `local-lvm` storage, use to activate and
 #                           create volumes (ZFS's need it as well). Without it
@@ -100,8 +107,8 @@ SystemCallArchitectures=native
 #
 # Narrow rather than empty, but not mistaken for a strong boundary: this service
 # runs as root:root with write access to /etc/pve.
-AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_ADMIN
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_ADMIN
+AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
 
 # Relaxed: a private /dev holds pseudo devices only, and backing a guest up
 # means starting QEMU. /dev/kvm is needed first -- the failure reads "KVM

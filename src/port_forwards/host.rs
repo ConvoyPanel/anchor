@@ -112,7 +112,7 @@ impl Host {
     /// Read the node's other NAT rules too, which only a new forward is
     /// checked against.
     pub async fn read_nat_rules(&mut self, agent: &AgentConfig) {
-        self.nat = nat::rules(&agent.nft_path, Path::new(&agent.proc_net_dir)).await;
+        self.nat = nat::rules(agent).await;
     }
 
     fn is_local(&self, address: Ipv4Addr) -> bool {

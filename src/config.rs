@@ -241,14 +241,18 @@ pub struct AgentConfig {
     /// forwards.
     #[serde(default = "default_guest_networks_state_path")]
     pub guest_networks_state_path: String,
-    /// Where this node's sockets, addresses, routes and interfaces are read
-    /// from. Not settings: they are elsewhere only in tests.
+    /// Where this node's sockets, addresses, routes, interfaces and iptables
+    /// rules are read from. Not settings: they are elsewhere only in tests.
     #[serde(skip, default = "default_proc_net_dir")]
     pub proc_net_dir: String,
     #[serde(skip, default = "default_sys_net_dir")]
     pub sys_net_dir: String,
     #[serde(skip, default = "default_ip_path")]
     pub ip_path: String,
+    #[serde(skip, default = "default_iptables_nft_save_path")]
+    pub iptables_nft_save_path: String,
+    #[serde(skip, default = "default_iptables_legacy_save_path")]
+    pub iptables_legacy_save_path: String,
 }
 
 /// A Proxmox API token: the full id, `user@realm!name`, and its secret.
@@ -312,6 +316,8 @@ impl Default for AgentConfig {
             proc_net_dir: default_proc_net_dir(),
             sys_net_dir: default_sys_net_dir(),
             ip_path: default_ip_path(),
+            iptables_nft_save_path: default_iptables_nft_save_path(),
+            iptables_legacy_save_path: default_iptables_legacy_save_path(),
         }
     }
 }
@@ -649,6 +655,14 @@ fn default_sys_net_dir() -> String {
 
 fn default_ip_path() -> String {
     "/usr/sbin/ip".into()
+}
+
+fn default_iptables_nft_save_path() -> String {
+    "/usr/sbin/iptables-nft-save".into()
+}
+
+fn default_iptables_legacy_save_path() -> String {
+    "/usr/sbin/iptables-legacy-save".into()
 }
 
 fn default_port_forwards_state_path() -> String {

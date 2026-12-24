@@ -41,7 +41,8 @@ pub struct ExposedTunnel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Exposure {
-    pub tailnet: Vec<Exposed>,
+    /// `None` when none was found, but not every rule could be read.
+    pub tailnet: Option<Vec<Exposed>>,
     /// Without the tunnels guests may be meant to use. `None` when there is
     /// no telling.
     pub tunnels: Option<Vec<ExposedTunnel>>,
@@ -97,13 +98,13 @@ pub async fn read(agent: &AgentConfig) -> Exposure {
     }
     if tailscale.is_none() && tunnels.is_empty() {
         return Exposure {
+            tailnet: Some(Vec::new()),
             tunnels: Some(Vec::new()),
-            ..Exposure::default()
         };
     }
 
     let proc_net = Path::new(&agent.proc_net_dir);
-    let nat = nft::nat_rules(&agent.nft_path, proc_net).await;
+    let nat = nft::nat_rules(agent).await;
     // iptables first: its rules read like the ones an admin typed.
     let mut rules: Vec<_> = nat
         .iptables
@@ -114,7 +115,7 @@ pub async fn read(agent: &AgentConfig) -> Exposure {
     let routes = routes(proc_net).await;
     let bridges = guest_networks(&routes, interfaces);
 
-    let tailnet = tailscale
+    let tailnet: Vec<_> = tailscale
         .map(|interface| Way {
             interface: interface.clone(),
             networks: vec![TAILNET],
@@ -122,6 +123,15 @@ pub async fn read(agent: &AgentConfig) -> Exposure {
         .iter()
         .flat_map(|way| exposed_to(way, &bridges, &rules))
         .collect();
+    let known = tailscale.is_none() || !nat.incomplete || !tailnet.is_empty();
+    let tailnet = known.then_some(tailnet);
+    if nat.incomplete && !tunnels.is_empty() {
+        // One of the others may be for a tunnel.
+        return Exposure {
+            tailnet,
+            tunnels: None,
+        };
+    }
     let tables = match tunnels.is_empty() {
         true => Ok(Vec::new()),
         false => addresses::all_routes(&agent.ip_path).await,
@@ -626,16 +636,46 @@ mod tests {
         }
 
         // Nowhere to get out to.
-        assert_eq!(read(&config.agent).await.tailnet, []);
+        assert_eq!(read(&config.agent).await.tailnet, Some(Vec::new()));
 
         std::fs::create_dir(dir.join("tailscale0")).unwrap();
         assert_eq!(
             read(&config.agent).await.tailnet,
-            [Exposed {
+            Some(vec![Exposed {
                 bridge: "vmbr1".into(),
                 rule: "nftables table ip nat, chain post: ip saddr 10.30.0.0/16 masquerade".into(),
-            }]
+            }])
         );
+    }
+
+    /// Without CAP_NET_RAW `iptables-legacy-save` fails, and an empty list
+    /// would say that guests can't get out.
+    #[tokio::test]
+    async fn does_not_say_none_when_it_could_not_read_every_rule() {
+        let (nft, config) = node_with_tunnels();
+        let dir = nft.dir.path();
+        std::fs::create_dir(dir.join("tailscale0")).unwrap();
+        std::fs::write(dir.join("ip_tables_names"), "nat\n").unwrap();
+        nft.write_tool("iptables-legacy-save", "exit 1");
+
+        // The rule it does see is still worth naming.
+        let found = read(&config.agent).await;
+        assert_eq!(found.tailnet.unwrap()[0].bridge, "vmbr1");
+        assert_eq!(found.tunnels, None);
+
+        rules(&nft, &[]);
+        assert_eq!(read(&config.agent).await, Exposure::default());
+
+        nft.write_tool(
+            "iptables-legacy-save",
+            "echo '-A POSTROUTING -s 10.30.10.0/24 -j MASQUERADE'",
+        );
+        let found = read(&config.agent).await;
+        assert_eq!(
+            found.tailnet.unwrap()[0].rule,
+            "-A POSTROUTING -s 10.30.10.0/24 -j MASQUERADE"
+        );
+        assert_eq!(found.tunnels.unwrap().len(), 2);
     }
 
     /// Guests on vmbr1 and a VLAN of it, masqueraded wherever they go, with a

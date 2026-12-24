@@ -219,7 +219,7 @@ Anchor doesn't block the node's ports on the bridge that has the node's default 
 
 ### Guests in the node's tunnels
 
-A NAT rule that doesn't name the interface it is for, such as `iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE`, gives guests the node's own address on every way out. They get into the tailnet and into every other tunnel of the node, and whatever the other side lets the node do. Add `-o vmbr0`, or whichever bridge has the node's internet connection. Anchor looks for such rules every 10 minutes, logs them and reports them to the panel.
+A NAT rule that doesn't name the interface it is for, such as `iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE`, gives guests the node's own address on every way out. They get into the tailnet and into every other tunnel of the node, and whatever the other side lets the node do. Add `-o vmbr0`, or whichever bridge has the node's internet connection. Anchor looks for such rules every 10 minutes, logs them and reports them to the panel. If it can't read the node's rules, it logs why and reports that it doesn't know.
 
 The switch for other tunnels blocks only what such a rule opens. Anchor leaves a tunnel alone, and doesn't report it, when guests may be meant to use it:
 

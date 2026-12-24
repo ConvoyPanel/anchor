@@ -239,7 +239,7 @@ impl GuestNetworks {
             found.tunnels = known.as_ref().and_then(|known| known.tunnels.clone());
         }
         if known.as_ref() != Some(&found) {
-            for Exposed { bridge, rule } in &found.tailnet {
+            for Exposed { bridge, rule } in found.tailnet.iter().flatten() {
                 tracing::warn!(
                     bridge,
                     rule,
@@ -324,10 +324,17 @@ impl GuestNetworks {
         };
 
         let mut host = Host::read(&self.config, &saved.wanted).await;
-        host.tunnels = self
-            .exposed()
-            .and_then(|exposed| exposed.tunnels)
-            .unwrap_or_default();
+        if saved
+            .wanted
+            .networks
+            .iter()
+            .any(|network| network.block_tunnels)
+        {
+            if self.exposed().is_none() {
+                self.look_for_exposed().await;
+            }
+            host.tunnels = self.exposed().and_then(|exposed| exposed.tunnels);
+        }
         let plan = host.plan(&saved.wanted, saved.panel.as_deref());
         let error = self
             .apply(&mut state.applied, plan.script)
@@ -405,8 +412,9 @@ struct Host {
     /// For the bridges whose guests are kept apart: the hardware address the
     /// node has there, or why there is no telling what it routes.
     isolated: HashMap<String, Result<Routed, String>>,
-    /// The tunnels guests get into by accident.
-    tunnels: Vec<ExposedTunnel>,
+    /// The tunnels guests get into by accident. `None` when there is no
+    /// telling.
+    tunnels: Option<Vec<ExposedTunnel>>,
 }
 
 /// How the node routes on one bridge.
@@ -429,7 +437,7 @@ impl Host {
             routes: routes(Path::new(&config.agent.proc_net_dir)).await,
             nodes: cluster_nodes(Path::new(&config.agent.pve_dir)).await,
             isolated: isolated(&config.agent, wanted).await,
-            tunnels: Vec::new(),
+            tunnels: None,
         }
     }
 
@@ -462,7 +470,13 @@ impl Host {
                 drop_new(&mut forward, &way(bridge, "tailscale*"));
             }
             if network.block_tunnels {
-                for tunnel in &self.tunnels {
+                if self.tunnels.is_none() {
+                    refuse(
+                        bridge,
+                        "its servers may still get into this node's tunnels: the node's NAT rules or routes could not be read".into(),
+                    );
+                }
+                for tunnel in self.tunnels.iter().flatten() {
                     if tunnel.bridge == bridge && is_interface_name(&tunnel.interface) {
                         drop_new(&mut forward, &way(bridge, &tunnel.interface));
                     }
@@ -873,7 +887,7 @@ mod tests {
         };
         *guests.exposed.lock().unwrap() = Some(Exposure {
             tunnels: Some(vec![tunnel("vmbr1", "wg0"), tunnel("vmbr3", "wg0")]),
-            ..Exposure::default()
+            tailnet: None,
         });
 
         guests
@@ -910,6 +924,16 @@ mod tests {
         assert_eq!(guests.exposed().unwrap().tunnels, Some(Vec::new()));
         guests.settle(&mut *guests.state.lock().await).await;
         assert!(!nft.scripts().pop().unwrap().contains("wg0"));
+        assert!(guests.status().await.unwrap().refused.is_empty());
+
+        // Nobody has looked yet, and there is no telling either.
+        *guests.exposed.lock().unwrap() = None;
+        std::fs::write(dir.join("ip_tables_names"), "nat\n").unwrap();
+        guests.settle(&mut *guests.state.lock().await).await;
+        let refused = guests.status().await.unwrap().refused;
+        let bridges: Vec<_> = refused.iter().map(|refused| &refused.bridge).collect();
+        assert_eq!(bridges, ["vmbr1", "vmbr2"]);
+        assert!(refused[0].reason.contains("could not be read"));
     }
 
     #[tokio::test]

@@ -513,7 +513,7 @@ async fn send(
     if let Some(guests) = &state.guest_networks {
         report.guest_networks = guests.status().await;
         if let Some(exposed) = guests.exposed() {
-            report.tailnet_exposed = Some(exposed.tailnet);
+            report.tailnet_exposed = exposed.tailnet;
             report.tunnels_exposed = exposed.tunnels;
         }
     }
