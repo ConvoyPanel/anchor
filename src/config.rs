@@ -234,6 +234,12 @@ pub struct AgentConfig {
     /// kernel.
     #[serde(default = "default_port_forwards_state_path")]
     pub port_forwards_state_path: String,
+    /// Where this node's sockets, addresses, routes and interfaces are read
+    /// from. Not settings: they are elsewhere only in tests.
+    #[serde(skip, default = "default_proc_net_dir")]
+    pub proc_net_dir: String,
+    #[serde(skip, default = "default_sys_net_dir")]
+    pub sys_net_dir: String,
 }
 
 /// A Proxmox API token: the full id, `user@realm!name`, and its secret.
@@ -292,6 +298,8 @@ impl Default for AgentConfig {
             port_forwards_enabled: default_true(),
             nft_path: default_nft_path(),
             port_forwards_state_path: default_port_forwards_state_path(),
+            proc_net_dir: default_proc_net_dir(),
+            sys_net_dir: default_sys_net_dir(),
         }
     }
 }
@@ -584,6 +592,14 @@ fn default_pve_api_url() -> Url {
 
 fn default_nft_path() -> String {
     "/usr/sbin/nft".to_owned()
+}
+
+fn default_proc_net_dir() -> String {
+    "/proc/net".into()
+}
+
+fn default_sys_net_dir() -> String {
+    "/sys/class/net".into()
 }
 
 fn default_port_forwards_state_path() -> String {

@@ -157,10 +157,14 @@ The panel sends each node its list of port forwards, and the agent applies them 
 Some forwards are left out, and the rest of the list is applied:
 
 - on Anchor's own port, or one of the ports Proxmox uses: 22, 111, 2115, 3128, 5900 to 5999, 8006 and 60000 to 60050;
-- on a port a service on the node already listens on, for the same protocol and on an address other than loopback. A forward that was in place before the service started stays;
-- to a loopback, link-local or multicast address, or one of the node's own addresses.
+- on a port a service on the node already listens on, for the same protocol and on an address other than loopback;
+- on a port another NAT rule on the node takes, from nftables or iptables, such as a port Docker publishes;
+- to a loopback, link-local or multicast address, or one of the node's own addresses;
+- to an address outside the networks attached to the node: behind another router, on the internet, or on a VPN. A guest with a public address of its own needs a route on the node that leads to its bridge without a gateway. The network and broadcast address of an attached network are refused as well.
 
-Anchor logs each one with the reason, and names them in its reply to the panel. A port left out because of a service is tried again the next time the panel sends the list.
+Services, other NAT rules and the attached networks are checked for new forwards only. One already in place to the same address stays, because at boot its guest's bridge may not be up yet.
+
+Anchor logs each one with the reason, and names them in its reply to the panel. A port left out because something else has it is tried again the next time the panel sends the list.
 
 A forward answers on every address of the node, unless the panel names the address it is for. If that address isn't on the node, as behind a 1:1 NAT, the forward answers on every address.
 

@@ -2732,6 +2732,41 @@ esac
         assert!(node.untouched());
     }
 
+    /// Docker publishes 20022 on this node. The other forward is applied.
+    #[tokio::test]
+    async fn names_a_forward_on_a_port_another_nat_rule_takes() {
+        let node = ForwardNode::new();
+        std::fs::write(
+            node.nft.dir.path().join("ruleset"),
+            json!({ "nftables": [{ "rule": {
+                "family": "ip", "table": "docker", "chain": "DOCKER",
+                "expr": [
+                    { "match": {
+                        "op": "==",
+                        "left": { "payload": { "protocol": "tcp", "field": "dport" } },
+                        "right": 20022,
+                    }},
+                    { "dnat": { "addr": "172.17.0.2", "port": 22 } },
+                ],
+            }}]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let response = node.send(signed_forwards(FORWARDS)).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        assert_eq!(body["applied"], 1);
+        assert_eq!(body["refused"][0]["port"], 20022);
+        assert!(
+            body["refused"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("ip docker")
+        );
+    }
+
     #[tokio::test]
     async fn refuses_a_list_that_is_not_valid() {
         let node = ForwardNode::new();

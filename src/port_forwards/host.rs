@@ -1,10 +1,11 @@
 //! Which forwards this node may apply.
 //!
 //! A DNAT rule comes before the node's own sockets, so a forward on a port the
-//! node listens on takes that service away, and one that points back at the
-//! node publishes a service the admin may have kept private. The panel checks
-//! its port ranges for the first and knows nothing of the second, so the node
-//! checks both itself.
+//! node listens on takes that service away, and one on a port that another NAT
+//! rule has makes one of the two do nothing. One that points back at the node,
+//! or past the guests into the network behind a router, publishes a service
+//! the admin may have kept private. The panel checks its port ranges for the
+//! first and knows nothing of the rest, so the node checks them all itself.
 
 use std::{
     collections::HashSet,
@@ -14,8 +15,14 @@ use std::{
 
 use serde::Serialize;
 
-use super::{Forward, PortForwards, Protocol};
-use crate::{addresses::local_networks, config::Config};
+use super::{
+    Existing, Forward, PortForwards, Protocol,
+    nat::{self, Rule},
+};
+use crate::{
+    addresses::{Route, local_networks, routes},
+    config::{AgentConfig, Config},
+};
 
 /// Ports Proxmox listens on, some of them only while a console or a migration
 /// is open, when a look at the open sockets would miss them. The same list as
@@ -48,14 +55,26 @@ pub struct Host {
     /// and 127.0.0.0/8.
     local: Vec<(Ipv4Addr, u8)>,
     listening: HashSet<(Protocol, u16)>,
+    /// The main routing table, the most specific route first.
+    routes: Vec<Route>,
+    /// The interfaces that carry Ethernet frames, as every bridge a guest can
+    /// be on does and a VPN's doesn't.
+    ethernet: HashSet<String>,
+    /// The NAT rules that aren't Anchor's.
+    nat: Vec<Rule>,
 }
 
 impl Host {
     pub async fn read(config: &Config) -> Self {
-        Self::read_from(Path::new("/proc/net"), config.listener().port()).await
+        Self::read_from(
+            Path::new(&config.agent.proc_net_dir),
+            Path::new(&config.agent.sys_net_dir),
+            config.listener().port(),
+        )
+        .await
     }
 
-    async fn read_from(proc_net: &Path, anchor_port: u16) -> Self {
+    async fn read_from(proc_net: &Path, sys_net: &Path, anchor_port: u16) -> Self {
         let mut listening = HashSet::new();
         for (file, protocol) in [
             ("tcp", Protocol::Tcp),
@@ -67,11 +86,33 @@ impl Host {
             listening.extend(listeners(&sockets, protocol).map(|port| (protocol, port)));
         }
 
+        let routes = routes(proc_net).await;
+        let mut ethernet = HashSet::new();
+        for route in &routes {
+            // `ARPHRD_ETHER`.
+            if read(&sys_net.join(&route.interface).join("type"))
+                .await
+                .trim()
+                == "1"
+            {
+                ethernet.insert(route.interface.clone());
+            }
+        }
+
         Self {
             anchor_port,
             local: local_networks(&read(&proc_net.join("fib_trie")).await),
             listening,
+            routes,
+            ethernet,
+            nat: Vec::new(),
         }
+    }
+
+    /// Read the node's other NAT rules too, which only a new forward is
+    /// checked against.
+    pub async fn read_nat_rules(&mut self, agent: &AgentConfig) {
+        self.nat = nat::rules(&agent.nft_path, Path::new(&agent.proc_net_dir)).await;
     }
 
     fn is_local(&self, address: Ipv4Addr) -> bool {
@@ -83,8 +124,61 @@ impl Host {
         })
     }
 
-    /// Why `forward` can't be applied here, or `None`.
-    fn refusal(&self, forward: &Forward, existing: bool) -> Option<String> {
+    /// Why a forward may not lead to `destination`, or `None`: it has to be on
+    /// a network this node is attached to, which is where its guests are.
+    /// Behind a gateway is a network that has its own way in.
+    fn unreachable(&self, destination: Ipv4Addr) -> Option<String> {
+        let route = self
+            .routes
+            .iter()
+            .find(|route| route.contains(destination))
+            .filter(|route| {
+                route.length > 0
+                    && route.gateway.is_none()
+                    && self.ethernet.contains(&route.interface)
+            });
+
+        match route {
+            None => Some(format!(
+                "{destination} is not on a network attached to this node"
+            )),
+            Some(route) if route.is_network_or_broadcast(destination) => Some(format!(
+                "{destination} is the network or broadcast address of a network on {}",
+                route.interface
+            )),
+            Some(_) => None,
+        }
+    }
+
+    /// The other NAT rule that takes what `forward` would, if there is one.
+    fn nat_rule(&self, forward: &Forward) -> Option<&Rule> {
+        let address = forward.address.filter(|address| self.is_local(*address));
+
+        self.nat.iter().find(|rule| {
+            let same_address = match (rule.address, address) {
+                (None, _) => true,
+                (Some(theirs), None) => self.is_local(theirs),
+                (Some(theirs), Some(ours)) => theirs == ours,
+            };
+            // A rule for every port of an address takes only that address: it
+            // must not cost the node's others their forwards.
+            let same_port = match rule.ports.as_slice() {
+                [] => rule.address.is_some() && rule.address == address,
+                ports => ports
+                    .iter()
+                    .any(|(from, to)| (*from..=*to).contains(&forward.port)),
+            };
+
+            rule.protocol
+                .is_none_or(|protocol| protocol == forward.protocol)
+                && same_address
+                && same_port
+        })
+    }
+
+    /// Why `forward` can't be applied here, or `None`. `existing` is where its
+    /// port already leads.
+    fn refusal(&self, forward: &Forward, existing: Option<Ipv4Addr>) -> Option<String> {
         let port = forward.port;
         if port == self.anchor_port {
             return Some(format!("port {port} is Anchor's own"));
@@ -111,25 +205,44 @@ impl Host {
 
         // One already in place stays: dropping a customer's working forward,
         // because some service has since taken the port, would only move the
-        // surprise from one to the other.
-        (!existing && self.listening.contains(&(forward.protocol, port)))
-            .then(|| format!("a service on this node already listens on port {port}"))
+        // surprise from one to the other. And at boot the bridge its guest is
+        // on may not be up yet.
+        if existing != Some(destination)
+            && let Some(reason) = self.unreachable(destination)
+        {
+            return Some(reason);
+        }
+        if existing.is_some() {
+            return None;
+        }
+        if self.listening.contains(&(forward.protocol, port)) {
+            return Some(format!(
+                "a service on this node already listens on port {port}"
+            ));
+        }
+
+        self.nat_rule(forward).map(|rule| {
+            format!(
+                "another NAT rule on this node, in {}, already takes port {port}",
+                rule.found_in
+            )
+        })
     }
 
     /// Split `forwards` into the ones this node may apply and the ones it
     /// refuses. One bad entry costs only itself: refusing the whole set would
     /// freeze every other customer's forwards at the last good one.
     ///
-    /// `existing` has the protocol and port of each forward already applied.
+    /// `existing` has the forwards already applied.
     pub fn check(
         &self,
         forwards: PortForwards,
-        existing: &HashSet<(Protocol, u16)>,
+        existing: &Existing,
     ) -> (PortForwards, Vec<Refused>) {
         let mut refused = Vec::new();
         let mut accepted = forwards.0;
         accepted.retain(|forward| {
-            let known = existing.contains(&(forward.protocol, forward.port));
+            let known = existing.get(&(forward.protocol, forward.port)).copied();
             let Some(reason) = self.refusal(forward, known) else {
                 return true;
             };
@@ -228,6 +341,7 @@ fn parse_address(hex: &str) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::addresses::testing::ROUTES;
 
     /// From a Proxmox VE 9 node, shortened: sshd on every address, pvedaemon
     /// on loopback, corosync on the node's address, and an SSH session.
@@ -283,11 +397,21 @@ Local:
             ("tcp6", TCP6),
             ("udp", UDP),
             ("fib_trie", FIB_TRIE),
+            ("route", ROUTES),
         ] {
             std::fs::write(proc.path().join(file), contents).unwrap();
         }
+        let sys = tempfile::tempdir().unwrap();
+        for (interface, kind) in [
+            ("vmbr0", "1\n"),
+            ("vmbr1", "1\n"),
+            ("tailscale0", "65534\n"),
+        ] {
+            std::fs::create_dir(sys.path().join(interface)).unwrap();
+            std::fs::write(sys.path().join(interface).join("type"), kind).unwrap();
+        }
 
-        Host::read_from(proc.path(), 2215).await
+        Host::read_from(proc.path(), sys.path(), 2215).await
     }
 
     fn forward(protocol: Protocol, port: u16, destination: &str) -> Forward {
@@ -338,12 +462,19 @@ Local:
             (Protocol::Tcp, 39997, "255.255.255.255", "guest"),
             (Protocol::Tcp, 39998, "10.30.10.1", "own address"),
             (Protocol::Tcp, 39998, "45.8.22.180", "own address"),
+            (Protocol::Tcp, 39998, "10.30.10.0", "network or broadcast"),
+            (Protocol::Tcp, 39998, "10.30.10.255", "network or broadcast"),
+            // Behind a router on the guests' network, over the VPN, and past
+            // the default gateway.
+            (Protocol::Tcp, 39998, "10.51.0.9", "not on a network"),
+            (Protocol::Tcp, 39998, "100.64.0.9", "not on a network"),
+            (Protocol::Tcp, 39998, "192.168.1.4", "not on a network"),
         ] {
             let set = PortForwards(vec![
                 forward(protocol, port, destination),
                 forward(Protocol::Tcp, 40000, "10.30.10.3"),
             ]);
-            let (accepted, refused) = host.check(set, &HashSet::new());
+            let (accepted, refused) = host.check(set, &Existing::new());
 
             // The rest of the set goes through.
             assert_eq!(accepted.count(), 1, "{protocol:?} {port} -> {destination}");
@@ -359,34 +490,93 @@ Local:
             // The other protocol's port is free.
             forward(Protocol::Tcp, 5405, "10.30.10.3"),
             forward(Protocol::Tcp, 20444, "10.30.10.3"),
-            forward(Protocol::Udp, 30000, "192.168.1.4"),
-            forward(Protocol::Tcp, 65535, "100.64.0.9"),
+            forward(Protocol::Udp, 30000, "10.30.10.254"),
+            forward(Protocol::Tcp, 65535, "10.30.10.2"),
             // An outgoing connection from this port, not a service.
             forward(Protocol::Tcp, 40000, "10.0.0.11"),
             // A guest with a public address of its own.
             forward(Protocol::Udp, 40960, "203.0.113.20"),
         ]);
 
-        let (accepted, refused) = host().await.check(set, &HashSet::new());
+        let (accepted, refused) = host().await.check(set, &Existing::new());
 
         assert_eq!(refused, []);
         assert_eq!(accepted.count(), 7);
     }
 
     /// A service that took the port later doesn't cost a customer a forward
-    /// that works, but the node's reserved ports are never exempt.
+    /// that works, nor does a bridge that isn't up yet, but the node's
+    /// reserved ports are never exempt.
     #[tokio::test]
     async fn keeps_a_forward_already_in_place() {
-        let existing = HashSet::from([(Protocol::Tcp, 30000), (Protocol::Tcp, 22)]);
-        let set = PortForwards(vec![
-            forward(Protocol::Tcp, 22, "10.30.10.3"),
-            forward(Protocol::Tcp, 30000, "10.30.10.3"),
-        ]);
+        let mut host = host().await;
+        host.nat = vec![taken(Some(Protocol::Tcp), &[(1024, 65535)], None)];
+        let set = || {
+            PortForwards(vec![
+                forward(Protocol::Tcp, 22, "10.30.10.3"),
+                forward(Protocol::Tcp, 30000, "10.30.10.3"),
+                forward(Protocol::Tcp, 30001, "192.168.1.4"),
+            ])
+        };
 
-        let (accepted, refused) = host().await.check(set, &existing);
+        let (accepted, refused) = host.check(set(), &set().destinations());
 
-        assert_eq!(accepted.0[0].port, 30000);
+        assert_eq!(accepted.count(), 2);
         assert_eq!(refused[0].port, 22);
+
+        // The same port to somewhere else is a new forward as far as the
+        // destination goes.
+        let (_, refused) = host.check(
+            PortForwards(vec![forward(Protocol::Tcp, 30000, "192.168.1.5")]),
+            &set().destinations(),
+        );
+        assert!(refused[0].reason.contains("not on a network"));
+    }
+
+    fn taken(protocol: Option<Protocol>, ports: &[(u16, u16)], address: Option<&str>) -> Rule {
+        Rule {
+            protocol,
+            ports: ports.to_vec(),
+            address: address.map(|address| address.parse().unwrap()),
+            found_in: "iptables' nat table".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_port_another_nat_rule_takes() {
+        let mut host = host().await;
+        host.nat = vec![
+            taken(Some(Protocol::Tcp), &[(8080, 8080), (9000, 9010)], None),
+            taken(None, &[(7000, 7000)], Some("45.8.22.180")),
+            taken(None, &[(7001, 7001)], Some("198.51.100.4")),
+            taken(None, &[], Some("45.8.22.180")),
+        ];
+        let at = |mut forward: Forward, address: &str| {
+            forward.address = Some(address.parse().unwrap());
+            forward
+        };
+        let to = |protocol, port| forward(protocol, port, "10.30.10.3");
+
+        for (forward, free) in [
+            (to(Protocol::Tcp, 8080), false),
+            (to(Protocol::Tcp, 9005), false),
+            (to(Protocol::Udp, 8080), true),
+            (to(Protocol::Tcp, 9011), true),
+            // On every address, so also on the one the rule is for.
+            (to(Protocol::Udp, 7000), false),
+            (at(to(Protocol::Udp, 7000), "10.30.10.1"), true),
+            // For an address that isn't on this node.
+            (to(Protocol::Udp, 7001), true),
+            // All of one address goes elsewhere.
+            (at(to(Protocol::Tcp, 1234), "45.8.22.180"), false),
+            (to(Protocol::Tcp, 1234), true),
+        ] {
+            let (_, refused) = host.check(PortForwards(vec![forward.clone()]), &Existing::new());
+            assert_eq!(refused.is_empty(), free, "{forward:?}");
+            if let Some(refused) = refused.first() {
+                assert!(refused.reason.contains("iptables"), "{}", refused.reason);
+            }
+        }
     }
 
     #[tokio::test]

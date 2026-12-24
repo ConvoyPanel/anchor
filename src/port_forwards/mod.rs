@@ -10,19 +10,20 @@
 //! set applied is kept on disk and applied again when Anchor starts.
 
 mod host;
+mod nat;
 
 use std::{
-    collections::HashSet, fmt::Write as _, io, net::Ipv4Addr, path::Path, process::Stdio,
-    sync::Arc, time::Duration,
+    collections::HashMap, fmt::Write as _, io, net::Ipv4Addr, path::Path, sync::Arc, time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
+use tokio::sync::Mutex;
 
 use crate::{
     config::{AgentConfig, Config, Mode, write_private},
     error::{Error, Result},
+    nft::{self, table_present},
 };
 
 use host::Host;
@@ -37,10 +38,6 @@ pub const MAX_FORWARDS: usize = 8192;
 /// The largest body a request may have. A full list of [`MAX_FORWARDS`]
 /// entries is under 1 MiB of compact JSON, so a valid list never reaches this.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-
-/// Same budget as `pvesm`. Applying even the largest list takes well under a
-/// second; this only stops a wedged `nft` from holding the request open.
-const NFT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Held while a set is applied and saved, so two requests, or a request and
 /// the startup restore, cannot leave the kernel holding one set and the state
@@ -77,6 +74,9 @@ pub struct Forward {
     pub destination: Ipv4Addr,
     pub destination_port: u16,
 }
+
+/// The forwards already in place: where each protocol and port leads.
+type Existing = HashMap<(Protocol, u16), Ipv4Addr>;
 
 /// The request body as it arrives, and the saved set.
 #[derive(Debug, Deserialize, Serialize)]
@@ -136,12 +136,19 @@ impl PortForwards {
         self.0.len()
     }
 
-    /// The protocol and port of each forward.
-    fn ports(&self) -> HashSet<(Protocol, u16)> {
+    /// The destination of each forward, by its protocol and port.
+    fn destinations(&self) -> Existing {
         self.0
             .iter()
-            .map(|forward| (forward.protocol, forward.port))
+            .map(|forward| ((forward.protocol, forward.port), forward.destination))
             .collect()
+    }
+
+    /// Whether any forward is on a port that has none yet.
+    fn adds_to(&self, existing: &Existing) -> bool {
+        self.0
+            .iter()
+            .any(|forward| !existing.contains_key(&(forward.protocol, forward.port)))
     }
 
     /// The set as a request body, which is the form it is saved in.
@@ -216,11 +223,14 @@ pub async fn replace(config: &Config, forwards: PortForwards, body: &[u8]) -> Re
     let agent = &config.agent;
 
     let existing = match saved(agent).await {
-        Ok(Some(saved)) => saved.ports(),
+        Ok(Some(saved)) => saved.destinations(),
         // Unreadable is as good as none: this set replaces it.
-        Ok(None) | Err(_) => HashSet::new(),
+        Ok(None) | Err(_) => Existing::new(),
     };
-    let host = Host::read(config).await;
+    let mut host = Host::read(config).await;
+    if forwards.adds_to(&existing) {
+        host.read_nat_rules(agent).await;
+    }
     let (forwards, refused) = host.check(forwards, &existing);
     let body = if refused.is_empty() {
         body.to_vec()
@@ -260,7 +270,7 @@ async fn saved(agent: &AgentConfig) -> Result<Option<PortForwards>> {
 /// checked saved whatever it was sent. Returns how many were applied.
 async fn apply_saved(config: &Config, forwards: PortForwards) -> Result<usize> {
     let host = Host::read(config).await;
-    let existing = forwards.ports();
+    let existing = forwards.destinations();
     let (forwards, _) = host.check(forwards, &existing);
     let applied = forwards.count();
     apply(&config.agent, &host.resolve(forwards)).await?;
@@ -319,37 +329,11 @@ async fn reconcile(config: &Config) -> Result<Option<usize>> {
         return Ok(None);
     };
     // An empty set is no table at all.
-    if forwards.count() == 0 || table_present(&config.agent).await? {
+    if forwards.count() == 0 || table_present(&config.agent.nft_path, "ip", TABLE).await? {
         return Ok(None);
     }
 
     apply_saved(config, forwards).await.map(Some)
-}
-
-/// Whether Anchor's table is in the kernel: `nft list table` fails when it
-/// is not.
-async fn table_present(agent: &AgentConfig) -> Result<bool> {
-    let program = agent.nft_path.as_str();
-    let listed = tokio::time::timeout(
-        NFT_TIMEOUT,
-        Command::new(program)
-            .args(["list", "table", "ip", TABLE])
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    )
-    .await
-    .map_err(|_| {
-        Error::Nft(format!(
-            "{program} list table did not finish within {} seconds",
-            NFT_TIMEOUT.as_secs()
-        ))
-    })?
-    .map_err(|error| Error::Nft(format!("could not execute {program}: {error}")))?;
-
-    Ok(listed.success())
 }
 
 /// Apply the saved set again, once, when Anchor starts. Failure is logged and
@@ -381,53 +365,8 @@ async fn try_restore(config: &Config) -> Result<Option<usize>> {
     }
 }
 
-/// Pipe the rendered script to `nft -f -`.
 async fn apply(agent: &AgentConfig, forwards: &PortForwards) -> Result<()> {
-    let program = agent.nft_path.as_str();
-    let script = forwards.render();
-
-    let mut child = Command::new(program)
-        .args(["-f", "-"])
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Error::Nft(format!("could not execute {program}: {error}")))?;
-
-    let mut stdin = child.stdin.take().expect("child stdin is piped");
-    let write = async move {
-        let written = stdin.write_all(script.as_bytes()).await;
-        // Closing stdin is what tells nft the script has ended.
-        drop(stdin);
-        written
-    };
-
-    // Dropping the child on timeout kills it.
-    let Ok((written, output)) = tokio::time::timeout(NFT_TIMEOUT, async {
-        tokio::join!(write, child.wait_with_output())
-    })
-    .await
-    else {
-        return Err(Error::Nft(format!(
-            "{program} -f - did not finish within {} seconds",
-            NFT_TIMEOUT.as_secs()
-        )));
-    };
-    let output = output?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(Error::Nft(if detail.is_empty() {
-            format!("{program} exited with {}", output.status)
-        } else {
-            format!("{program} failed: {detail}")
-        }));
-    }
-
-    written
-        .map_err(|error| Error::Nft(format!("could not write the ruleset to {program}: {error}")))
+    nft::apply(&agent.nft_path, forwards.render()).await
 }
 
 #[cfg(test)]
@@ -471,8 +410,12 @@ pub(crate) mod testing {
                 format!(
                     "#!/bin/sh\n\
                      if [ \"$1\" = \"list\" ]; then\n  \
-                       [ -f '{dir_path}/table' ]\n  \
+                       [ -f '{dir_path}/table' ] || [ -f \"{dir_path}/table.$4\" ]\n  \
                        exit $?\n\
+                     fi\n\
+                     if [ \"$1\" = \"-j\" ]; then\n  \
+                       cat '{dir_path}/ruleset' 2>/dev/null || echo '{{\"nftables\": []}}'\n  \
+                       exit 0\n\
                      fi\n\
                      if [ \"$#\" -ne 2 ] || [ \"$1\" != \"-f\" ] || [ \"$2\" != \"-\" ]; then\n  \
                        echo \"unexpected arguments: $*\" >&2\n  \
@@ -483,6 +426,15 @@ pub(crate) mod testing {
             )
             .unwrap();
             std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Guests are on 10.98.0.0/24.
+            std::fs::write(
+                dir.path().join("route"),
+                "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+                 vmbr1 0000620A 00000000 0001 0 0 0 00FFFFFF 0 0 0\n",
+            )
+            .unwrap();
+            std::fs::create_dir(dir.path().join("vmbr1")).unwrap();
+            std::fs::write(dir.path().join("vmbr1/type"), "1\n").unwrap();
 
             Self { dir }
         }
@@ -490,6 +442,8 @@ pub(crate) mod testing {
         pub fn configure(&self, agent: &mut AgentConfig) {
             agent.nft_path = self.dir.path().join("nft").display().to_string();
             agent.port_forwards_state_path = self.state_path().display().to_string();
+            agent.proc_net_dir = self.dir.path().display().to_string();
+            agent.sys_net_dir = self.dir.path().display().to_string();
         }
 
         pub fn config(&self) -> Config {

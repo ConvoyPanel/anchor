@@ -4,6 +4,7 @@ pub mod cli;
 mod config;
 mod console;
 mod error;
+mod nft;
 mod panel;
 mod port_forwards;
 mod protocol;

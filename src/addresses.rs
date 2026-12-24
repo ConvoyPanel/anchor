@@ -1,4 +1,4 @@
-//! The addresses this host has, read from `/proc/net`.
+//! This host's addresses and routes, read from `/proc/net`.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -58,6 +58,90 @@ fn ipv6_addresses(if_inet6: &str) -> impl Iterator<Item = Ipv6Addr> {
     })
 }
 
+/// A route of the main table, from `/proc/net/route`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub interface: String,
+    pub network: Ipv4Addr,
+    pub length: u8,
+    /// Where it leads next. `None` for a network the interface is on.
+    pub gateway: Option<Ipv4Addr>,
+    metric: u32,
+}
+
+impl Route {
+    pub fn contains(&self, address: Ipv4Addr) -> bool {
+        u32::from(address) & self.mask() == u32::from(self.network)
+    }
+
+    fn mask(&self) -> u32 {
+        u32::MAX
+            .checked_shl(32 - u32::from(self.length))
+            .unwrap_or_default()
+    }
+
+    /// Whether `address` stands for the whole network: its first or last
+    /// address. A /31 and a /32 have none.
+    pub fn is_network_or_broadcast(&self, address: Ipv4Addr) -> bool {
+        let host = u32::from(address) & !self.mask();
+        self.length < 31 && (host == 0 || host == !self.mask())
+    }
+}
+
+/// The main table's routes, the most specific first, as the kernel picks one.
+pub async fn routes(proc_net: &Path) -> Vec<Route> {
+    let mut routes = match tokio::fs::read_to_string(proc_net.join("route")).await {
+        Ok(contents) => parse_routes(&contents),
+        Err(error) => {
+            tracing::warn!(%error, "could not read this node's routes");
+            Vec::new()
+        }
+    };
+    routes.sort_by_key(|route| (u8::MAX - route.length, route.metric));
+
+    routes
+}
+
+fn parse_routes(contents: &str) -> Vec<Route> {
+    const UP: u32 = 0x1;
+    const GATEWAY: u32 = 0x2;
+    const REJECT: u32 = 0x200;
+
+    contents
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let hex = |index: usize| u32::from_str_radix(fields.get(index)?, 16).ok();
+            // Hex in the host's byte order.
+            let address = |index: usize| Some(Ipv4Addr::from(hex(index)?.to_ne_bytes()));
+            let flags = hex(3)?;
+
+            (flags & UP != 0 && flags & REJECT == 0).then_some(Route {
+                interface: (*fields.first()?).to_owned(),
+                network: address(1)?,
+                length: u32::from(address(7)?).count_ones() as u8,
+                gateway: address(2).filter(|_| flags & GATEWAY != 0),
+                metric: fields.get(6)?.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    /// A node with 10.0.0.10/24 on vmbr0, a guest with a routed public address
+    /// there, guests on 10.30.10.0/24, and a network behind one of them.
+    pub const ROUTES: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+vmbr0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0
+vmbr0\t0000000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+vmbr1\t000A1E0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+vmbr0\t147100CB\t00000000\t0005\t0\t0\t0\tFFFFFFFF\t0\t0\t0
+vmbr1\t0000330A\t020A1E0A\t0003\t0\t0\t0\t0000FFFF\t0\t0\t0
+tailscale0\t00004064\t00000000\t0001\t0\t0\t0\t0000C0FF\t0\t0\t0
+";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +174,42 @@ mod tests {
             own_from(proc.path()).await,
             ["10.0.0.10", "::1", "2001:db8::7"].map(|address| address.parse::<IpAddr>().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn reads_the_routes_the_kernel_would_pick_from() {
+        let proc = tempfile::tempdir().unwrap();
+        std::fs::write(proc.path().join("route"), testing::ROUTES).unwrap();
+
+        let routes = routes(proc.path()).await;
+        let named: Vec<_> = routes
+            .iter()
+            .map(|route| (route.interface.as_str(), route.length, route.gateway))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("vmbr0", 32, None),
+                ("vmbr0", 24, None),
+                ("vmbr1", 24, None),
+                ("vmbr1", 16, Some("10.30.10.2".parse().unwrap())),
+                ("tailscale0", 10, None),
+                ("vmbr0", 0, Some("10.0.0.1".parse().unwrap())),
+            ]
+        );
+        let guests = &routes[2];
+        assert!(guests.contains("10.30.10.3".parse().unwrap()));
+        assert!(!guests.contains("10.30.11.3".parse().unwrap()));
+        for (address, whole) in [
+            ("10.30.10.0", true),
+            ("10.30.10.255", true),
+            ("10.30.10.254", false),
+        ] {
+            assert_eq!(
+                guests.is_network_or_broadcast(address.parse().unwrap()),
+                whole
+            );
+        }
+        assert!(!routes[0].is_network_or_broadcast("203.0.113.20".parse().unwrap()));
     }
 }

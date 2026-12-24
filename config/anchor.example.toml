@@ -105,8 +105,9 @@ pvesm_path = "/usr/sbin/pvesm"
 # Port forwards: DNAT rules that send a port on this node's own addresses to a
 # guest address and port. The panel sends the node's complete list, and Anchor
 # replaces the nftables table `ip convoy_port_forwards` with it through
-# `nft -f -`. No other table is touched. A forward on a port this node's own
-# services use, or to one of its own addresses, is left out. Set `port_forwards_enabled = false`
+# `nft -f -`. No other table is touched. A forward on a port something
+# else on this node uses, or to an address outside the networks attached to it,
+# is left out. Set `port_forwards_enabled = false`
 # and the `networking.port_forwards` capability disappears.
 port_forwards_enabled = true
 nft_path = "/usr/sbin/nft"
