@@ -96,6 +96,8 @@ a proxy on another machine needs `bind_address` first, see below.
 - **`anchor enroll` says what went wrong and what to do.** It names a missing `sudo`, an address without `https://`, an
   empty or used token, a site that isn't a Convoy panel, and a `--bind-address` the node doesn't have, all before
   it uses the token or changes anything. It accepts the address of any page of the panel.
+- **`anchor enroll` waits for a migration to stop.** On a node that is already enrolled it gave up after 90 seconds,
+  while Anchor may take 3 minutes to end the exports and restores it is running.
 
 ## v0.1.0-alpha.6
 

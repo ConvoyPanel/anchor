@@ -13,9 +13,17 @@ use crate::status;
 
 pub const UNIT: &str = "anchor.service";
 
-/// A restart runs the unit's `ExecStartPre` commands, which take a second or
+/// A start runs the unit's `ExecStartPre` commands, which take a second or
 /// two. Anything past this is a hung systemd job, not a slow start.
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The same where the service may have to stop first. It cancels its exports
+/// and restores and waits for them, for as long as the unit's
+/// `TimeoutStopSec` lets it.
+const STOP_TIMEOUT: Duration = Duration::from_secs(180 + 90);
+
+/// How long a stop goes on before the admin is told what it waits for.
+const QUICK_STOP: Duration = Duration::from_secs(5);
 
 /// How long the service has to stay up after a restart to count as running.
 /// `anchor serve` fails within this when it cannot bind or load its
@@ -54,9 +62,27 @@ pub trait Service {
 pub struct Systemd;
 
 impl Systemd {
-    async fn systemctl(args: &[&str]) -> Result<String, String> {
+    /// `verb` on the unit, which can wait for a running Anchor to stop.
+    async fn change(verb: &str) -> Result<(), String> {
+        let args = [verb, UNIT];
+        let change = Self::systemctl(&args, STOP_TIMEOUT);
+        tokio::pin!(change);
+
+        tokio::select! {
+            done = &mut change => done,
+            () = tokio::time::sleep(QUICK_STOP) => {
+                eprintln!(
+                    "Waiting for {UNIT}. It ends the exports and restores it is running before it stops, which can take up to 3 minutes."
+                );
+                change.await
+            }
+        }
+        .map(drop)
+    }
+
+    async fn systemctl(args: &[&str], limit: Duration) -> Result<String, String> {
         let output = tokio::time::timeout(
-            SYSTEMCTL_TIMEOUT,
+            limit,
             Command::new("systemctl")
                 .args(args)
                 // Ctrl-C is for enrollment, which finishes what it started.
@@ -68,7 +94,7 @@ impl Systemd {
             format!(
                 "systemctl {} did not finish within {} seconds",
                 args.join(" "),
-                SYSTEMCTL_TIMEOUT.as_secs()
+                limit.as_secs()
             )
         })?
         .map_err(|error| format!("could not run systemctl: {error}"))?;
@@ -93,16 +119,16 @@ impl Service for Systemd {
             return None;
         }
 
-        let load = Self::systemctl(&["show", "--property", "LoadState", "--value", UNIT])
-            .await
-            .ok()?;
+        let show = async |property| {
+            let args = ["show", "--property", property, "--value", UNIT];
+            Self::systemctl(&args, SYSTEMCTL_TIMEOUT).await.ok()
+        };
+        let load = show("LoadState").await?;
         if load != "loaded" {
             return None;
         }
 
-        let active = Self::systemctl(&["show", "--property", "ActiveState", "--value", UNIT])
-            .await
-            .ok()?;
+        let active = show("ActiveState").await?;
 
         Some(match active.as_str() {
             "active" | "reloading" => State::Active,
@@ -112,18 +138,18 @@ impl Service for Systemd {
     }
 
     async fn stop(&self) -> Result<(), String> {
-        Self::systemctl(&["stop", UNIT]).await.map(drop)
+        Self::change("stop").await
     }
 
     async fn start(&self) -> Result<(), String> {
-        Self::systemctl(&["start", UNIT]).await.map(drop)
+        Self::change("start").await
     }
 
     async fn enable_and_restart(&self) -> Result<(), String> {
         // Enrollment may have just written a drop-in for the unit.
-        Self::systemctl(&["daemon-reload"]).await?;
-        Self::systemctl(&["enable", "--quiet", UNIT]).await?;
-        Self::systemctl(&["restart", UNIT]).await?;
+        Self::systemctl(&["daemon-reload"], SYSTEMCTL_TIMEOUT).await?;
+        Self::systemctl(&["enable", "--quiet", UNIT], SYSTEMCTL_TIMEOUT).await?;
+        Self::change("restart").await?;
 
         tokio::time::sleep(SETTLE).await;
         match self.state().await {
@@ -134,6 +160,24 @@ impl Service for Systemd {
 
     async fn panel_answers(&self, path: &Path, within: Duration) -> Result<(), String> {
         status::wait_for_panel(path, within).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_as_long_as_the_unit_may_take_to_stop() {
+        let unit = include_str!("../../packaging/systemd/anchor.service");
+        let stop = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("TimeoutStopSec="))
+            .and_then(|seconds| seconds.parse().ok())
+            .map(Duration::from_secs)
+            .unwrap();
+
+        assert!(STOP_TIMEOUT >= stop + SYSTEMCTL_TIMEOUT);
     }
 }
 
