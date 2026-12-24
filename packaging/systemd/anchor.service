@@ -43,6 +43,10 @@ RuntimeDirectory=anchor
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 
+# When the node runs out of memory the kernel may kill the vzdump or qmrestore
+# of one job. systemd would then stop Anchor and every other job with it.
+OOMPolicy=continue
+
 # ---------------------------------------------------------------------------
 # Hardening
 #

@@ -144,6 +144,10 @@ A stop, whether by systemd or for a restart, cancels the jobs that are running. 
 
 The systemd unit allows writes to `/etc/anchor` for this. A unit override that makes `/etc/anchor` read-only causes every change to be refused with the write error.
 
+## Memory
+
+The `vzdump` and `qmrestore` that Anchor runs belong to `anchor.service`, so a `MemoryMax` on the unit also limits migrations and template installs. A restore can need more than 3 GB. Set a limit well above that, or none. When memory runs out, the kernel kills the tool, its job fails with a message that says so, and Anchor keeps running (`OOMPolicy=continue`).
+
 ## Port forwards
 
 The panel sends each node its list of port forwards, and the agent applies them as DNAT rules in the nftables table `ip convoy_port_forwards`. Anchor replaces only that table and never changes other tables, including the Proxmox firewall's. It adds no filter or source NAT rules, so forwarded traffic still has to be allowed and routed by the node's existing setup.

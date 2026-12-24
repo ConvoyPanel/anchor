@@ -1,4 +1,4 @@
-use std::{process::Stdio, time::Duration};
+use std::{os::unix::process::ExitStatusExt, process::Stdio, time::Duration};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines},
@@ -50,6 +50,7 @@ pub async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let oom_kills_before = oom_kills().await;
     let mut child = command
         .spawn()
         .map_err(|error| Error::Template(format!("could not execute {program}: {error}")))?;
@@ -99,14 +100,45 @@ pub async fn run(
 
     if !status.success() {
         let detail = stderr_output.trim();
-        return Err(Error::Template(if detail.is_empty() {
+        let mut message = if detail.is_empty() {
             format!("{program} exited with {status}")
         } else {
             format!("{program} failed: {detail}")
-        }));
+        };
+        if oom_kills().await > oom_kills_before {
+            message.push_str(
+                ". While it ran, the kernel killed one of Anchor's processes because memory ran out",
+            );
+        } else if status.signal() == Some(libc::SIGKILL) {
+            message.push_str(
+                ". Something killed it. If the node ran out of memory, `journalctl -k` says so",
+            );
+        }
+        return Err(Error::Template(message));
     }
 
     Ok(())
+}
+
+/// How many processes of Anchor's service the kernel has killed for lack of
+/// memory, the tools it runs included. `None` where the cgroup doesn't say.
+async fn oom_kills() -> Option<u64> {
+    let cgroup = tokio::fs::read_to_string("/proc/self/cgroup").await.ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let events = tokio::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.events"))
+        .await
+        .ok()?;
+
+    parse_oom_kills(&events)
+}
+
+fn parse_oom_kills(events: &str) -> Option<u64> {
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Stop a canceled child and reap it.
@@ -211,6 +243,35 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("it went wrong"), "{error}");
+    }
+
+    /// systemd's `OOMPolicy=continue` leaves Anchor running when the kernel
+    /// kills a tool, so the job's own message has to say what happened.
+    #[tokio::test]
+    async fn a_killed_tool_points_to_the_kernel_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(dir.path(), "kill -9 $$").await;
+
+        let error = run(
+            &program,
+            Command::new(&program),
+            &Cancel::never(),
+            Stop::Terminate,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("ran out of memory"), "{error}");
+    }
+
+    #[test]
+    fn reads_how_often_the_kernel_killed_for_memory() {
+        assert_eq!(
+            parse_oom_kills("low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\noom_group_kill 0\n"),
+            Some(2)
+        );
+        assert_eq!(parse_oom_kills("low 0\nhigh 0\n"), None);
     }
 
     /// The regression this guards: a canceled tool whose *grandchild* still
