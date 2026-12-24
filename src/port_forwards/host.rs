@@ -15,7 +15,7 @@ use std::{
 use serde::Serialize;
 
 use super::{Forward, PortForwards, Protocol};
-use crate::config::Config;
+use crate::{addresses::local_networks, config::Config};
 
 /// Ports Proxmox listens on, some of them only while a console or a migration
 /// is open, when a look at the open sockets would miss them. The same list as
@@ -223,28 +223,6 @@ fn parse_address(hex: &str) -> Option<IpAddr> {
         16 => Some(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?).into()),
         _ => None,
     }
-}
-
-/// The `host LOCAL` entries of `/proc/net/fib_trie`: each address is on a line
-/// of its own, followed by a line for each route it has.
-fn local_networks(fib_trie: &str) -> Vec<(Ipv4Addr, u8)> {
-    let mut networks = Vec::new();
-    let mut address = None;
-
-    for line in fib_trie.lines().map(str::trim) {
-        if let Some(leaf) = line.strip_prefix("|-- ") {
-            address = leaf.parse::<Ipv4Addr>().ok();
-        } else if let Some((length, "host LOCAL")) =
-            line.strip_prefix('/').and_then(|line| line.split_once(' '))
-            && let (Some(address), Ok(length)) = (address, length.parse::<u8>())
-            && length <= 32
-            && !networks.contains(&(address, length))
-        {
-            networks.push((address, length));
-        }
-    }
-
-    networks
 }
 
 #[cfg(test)]

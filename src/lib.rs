@@ -1,3 +1,4 @@
+mod addresses;
 mod api;
 pub mod cli;
 mod config;

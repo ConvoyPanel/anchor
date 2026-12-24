@@ -1,13 +1,16 @@
 use std::{
     error::Error as _,
     io::SeekFrom,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use futures_util::StreamExt;
 use reqwest::{
     StatusCode,
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{CONTENT_RANGE, ETAG, HeaderValue, IF_RANGE, RANGE},
 };
 use sha2::{Digest, Sha256};
@@ -19,10 +22,11 @@ use tokio::{
 use super::{
     Cancel, JobStatus, Jobs,
     command::{Stop, run as run_command},
+    space::{readable, space},
     unfinished::Unfinished,
     vmid,
 };
-use crate::{Error, Result, protocol::InstallSpec, tls};
+use crate::{Error, Result, addresses, protocol::InstallSpec, tls};
 
 /// How many times a download is re-attempted before the job fails. Artifacts
 /// are gigabytes over a CDN; a single dropped connection should not cost the
@@ -38,6 +42,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn run(jobs: &Jobs, id: &str, spec: &InstallSpec, cancel: &Cancel) -> Result<()> {
     validate(spec)?;
+    let source = Source::new(addresses::own().await);
+    source.check(&spec.url)?;
 
     // Fail before the download, not after it. A VMID that is already taken is
     // the common conflict, and finding out at `qmrestore` time means having
@@ -54,7 +60,7 @@ pub async fn run(jobs: &Jobs, id: &str, spec: &InstallSpec, cancel: &Cancel) -> 
         spec.vmid
     ));
 
-    let outcome = install(jobs, id, spec, cancel, &archive).await;
+    let outcome = install(jobs, id, spec, cancel, &source, &archive).await;
 
     // The artifact is worthless once restored and enormous while it is not, so
     // it goes whatever happened — including a cancellation part-way through.
@@ -70,10 +76,11 @@ async fn install(
     id: &str,
     spec: &InstallSpec,
     cancel: &Cancel,
+    source: &Source,
     archive: &Path,
 ) -> Result<()> {
     jobs.advance(id, JobStatus::Downloading);
-    let digest = download(jobs, id, spec, cancel, archive).await?;
+    let digest = download(jobs, id, spec, cancel, source, archive).await?;
 
     // Hashing happens in the download loop, so verification is a comparison
     // rather than a second full read of a multi-gigabyte file.
@@ -199,6 +206,96 @@ fn validate(spec: &InstallSpec) -> Result<()> {
     Ok(())
 }
 
+/// Where a download may come from.
+///
+/// The URL is inside a token the panel signed, but Anchor fetches it as root
+/// from inside the node's network. So it must not lead to a service that
+/// trusts this node because of where the request comes from: one on the node
+/// itself, or a cloud's metadata service, which is on a link-local address.
+/// Private and VPN addresses are fine. That is where most source nodes are.
+#[derive(Clone, Debug)]
+struct Source {
+    /// This node's own addresses.
+    own: Arc<[IpAddr]>,
+}
+
+impl Source {
+    fn new(own: Vec<IpAddr>) -> Self {
+        Self { own: own.into() }
+    }
+
+    /// Refuse a URL that names such an address. One that names a host is
+    /// checked where it is resolved.
+    fn check(&self, url: &str) -> Result<()> {
+        let address = match url::Url::parse(url).ok().as_ref().and_then(url::Url::host) {
+            Some(url::Host::Ipv4(address)) => IpAddr::V4(address),
+            Some(url::Host::Ipv6(address)) => IpAddr::V6(address),
+            _ => return Ok(()),
+        };
+
+        match self.refusal(address) {
+            Some(reason) => Err(Error::Download(format!(
+                "Anchor doesn't download from {address}: {reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn refusal(&self, address: IpAddr) -> Option<&'static str> {
+        let address = address.to_canonical();
+        let special = match address {
+            IpAddr::V4(address) => {
+                address.is_loopback()
+                    || address.is_link_local()
+                    || address.is_multicast()
+                    || address.is_broadcast()
+                    || address.octets()[0] == 0
+            }
+            IpAddr::V6(address) => {
+                address.is_loopback()
+                    || address.is_unspecified()
+                    || address.is_unicast_link_local()
+                    || address.is_multicast()
+            }
+        };
+
+        if special {
+            Some("it is a loopback, link-local or multicast address")
+        } else if self.own.contains(&address) {
+            Some("it is this node's own address")
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves a download's host, leaving out the addresses [`Source`] refuses.
+/// Done here rather than before the request, so that the address checked is the
+/// one connected to.
+impl Resolve for Source {
+    fn resolve(&self, name: Name) -> Resolving {
+        let source = self.clone();
+        Box::pin(async move {
+            let host = name.as_str();
+            let mut refused = None;
+            let mut allowed: Vec<SocketAddr> = Vec::new();
+            for address in tokio::net::lookup_host((host, 0)).await? {
+                match source.refusal(address.ip()) {
+                    Some(reason) => refused = Some((address.ip(), reason)),
+                    None => allowed.push(address),
+                }
+            }
+
+            match refused {
+                Some((address, reason)) if allowed.is_empty() => {
+                    Err(format!("{host} leads to {address}, and {reason}").into())
+                }
+                _ => Ok(Box::new(allowed.into_iter()) as Addrs),
+            }
+        })
+    }
+}
+
 async fn ensure_vmid_available(jobs: &Jobs, spec: &InstallSpec) -> Result<()> {
     if spec.overwrite {
         return Ok(());
@@ -252,9 +349,10 @@ async fn download(
     id: &str,
     spec: &InstallSpec,
     cancel: &Cancel,
+    source: &Source,
     archive: &Path,
 ) -> Result<String> {
-    let client = client(spec)?;
+    let client = client(spec, source)?;
     let mut partial = Partial::new();
     let mut last_error = None;
 
@@ -263,6 +361,7 @@ async fn download(
             Ok(()) => return Ok(hex::encode(partial.hasher.finalize())),
             // A canceled job must not be retried into life again.
             Err(Error::TemplateCanceled) => return Err(Error::TemplateCanceled),
+            Err(error @ Error::Download(_)) => return Err(error),
             Err(error) => {
                 tracing::warn!(
                     job = id,
@@ -291,10 +390,15 @@ async fn download(
 /// serves its Proxmox certificate and only that CA vouches for it -- under a
 /// name that is not the address the panel handed out. A template import names
 /// none and gets the system's roots, as a CDN needs.
-fn client(spec: &InstallSpec) -> Result<reqwest::Client> {
+///
+/// Redirects are not followed: only the URL in the token was approved, and an
+/// agent never answers with one.
+fn client(spec: &InstallSpec, source: &Source) -> Result<reqwest::Client> {
     let builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT);
+        .read_timeout(READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(source.clone()));
 
     let builder = match &spec.ca {
         None => builder,
@@ -348,6 +452,12 @@ async fn attempt_download(
             )));
         }
         status if status.is_success() => false,
+        status if status.is_redirection() => {
+            return Err(Error::Download(format!(
+                "{} answered with a redirect, which Anchor doesn't follow",
+                redacted(&spec.url)
+            )));
+        }
         status => {
             return Err(Error::Template(format!(
                 "HTTP {status} fetching {}",
@@ -364,8 +474,6 @@ async fn attempt_download(
         // The whole file again: from a server that ignores ranges, or because
         // the file changed since the last attempt.
         *partial = Partial::new();
-        // The server's own content-length beats whatever the registry
-        // recorded: a redirect or a re-upload can leave the two disagreeing.
         partial.total = response.content_length().or(spec.size);
         partial.etag = response
             .headers()
@@ -373,6 +481,8 @@ async fn attempt_download(
             .filter(|etag| !etag.as_bytes().starts_with(b"W/"))
             .cloned();
     }
+
+    let limit = size_limit(spec, partial, archive).await?;
 
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -396,6 +506,13 @@ async fn attempt_download(
 
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|error| download_error(spec, error))?;
+        if limit.is_some_and(|limit| partial.received + chunk.len() as u64 > limit) {
+            return Err(Error::Download(format!(
+                "{} sent more than the {} bytes there should be",
+                redacted(&spec.url),
+                limit.unwrap_or_default()
+            )));
+        }
         file.write_all(&chunk).await?;
         partial.hasher.update(&chunk);
         partial.received += chunk.len() as u64;
@@ -405,6 +522,48 @@ async fn attempt_download(
     file.flush().await?;
 
     Ok(())
+}
+
+/// The most bytes the whole file may have, after checking that they fit.
+///
+/// There is no fixed maximum, because a migration can move a guest of several
+/// terabytes. The panel says how large the file is, or else the server does.
+/// Without either, it may take what is free now.
+async fn size_limit(spec: &InstallSpec, partial: &Partial, archive: &Path) -> Result<Option<u64>> {
+    if let (Some(expected), Some(total)) = (spec.size, partial.total)
+        && expected != total
+    {
+        return Err(Error::Download(format!(
+            "{} has {total} bytes, but the panel asked for a file of {expected}",
+            redacted(&spec.url)
+        )));
+    }
+
+    let dir = archive.parent().unwrap_or(archive);
+    let free = match space(dir).await {
+        Ok(space) => space.free,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "could not tell how much room there is for a download");
+            return Ok(partial.total);
+        }
+    };
+    if let Some(total) = partial.total {
+        let left = total.saturating_sub(partial.received);
+        if left > free {
+            return Err(Error::Download(format!(
+                "the download needs {} in {}, and {} is free there",
+                readable(left),
+                dir.display(),
+                readable(free)
+            )));
+        }
+    }
+
+    Ok(Some(
+        partial
+            .total
+            .unwrap_or_else(|| partial.received.saturating_add(free)),
+    ))
 }
 
 /// The first byte a `Content-Range: bytes <first>-<last>/<total>` covers.
@@ -601,6 +760,142 @@ mod tests {
         }
     }
 
+    /// For the tests' servers, which are on loopback by IP address. Only
+    /// `run` checks an address in the URL.
+    fn anywhere() -> Source {
+        Source::new(Vec::new())
+    }
+
+    #[test]
+    fn downloads_only_from_other_hosts() {
+        let source = Source::new(vec![
+            "100.64.0.9".parse().unwrap(),
+            "2001:db8::9".parse().unwrap(),
+        ]);
+
+        for refused in [
+            "http://127.0.0.1:8006/",
+            "https://0.0.0.0/",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.9:2115/artifacts/x",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[2001:db8::9]/",
+        ] {
+            assert!(
+                matches!(source.check(refused), Err(Error::Download(_))),
+                "{refused}"
+            );
+        }
+        for allowed in [
+            "https://100.64.0.7:2115/artifacts/x",
+            "https://10.0.0.3/a",
+            "http://203.0.113.4/a",
+            "https://[2001:db8::7]:2115/a",
+            "https://mirror.example.com/a",
+        ] {
+            assert!(source.check(allowed).is_ok(), "{allowed}");
+        }
+    }
+
+    /// The name is checked where it is resolved, so one that leads back to
+    /// this node gets no further.
+    #[tokio::test]
+    async fn a_name_for_this_node_is_not_connected_to() {
+        let mut spec = spec();
+        spec.url = "http://localhost:9/a".into();
+
+        let error = client(&spec, &anywhere())
+            .unwrap()
+            .get(&spec.url)
+            .send()
+            .await
+            .map_err(|error| download_error(&spec, error))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("loopback"), "{error}");
+    }
+
+    /// Serve `router` on loopback and download `/a` from it for `size`.
+    async fn fetch(router: axum::Router, size: Option<u64>) -> (Error, u64) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.vma.zst");
+        let jobs = Jobs::new(Arc::new(crate::panel::settings::testing::config(
+            crate::config::Mode::Agent,
+        )));
+        let mut spec = spec();
+        spec.url = format!("http://{address}/a");
+        spec.size = size;
+
+        let error = download(&jobs, "job", &spec, &Cancel::never(), &anywhere(), &archive)
+            .await
+            .unwrap_err();
+        let written = std::fs::metadata(&archive).map_or(0, |file| file.len());
+
+        (error, written)
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_a_redirect() {
+        let router = axum::Router::new()
+            .route(
+                "/a",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("/b") }),
+            )
+            .route("/b", axum::routing::get(|| async { "secret" }));
+
+        let (error, written) = fetch(router, None).await;
+
+        assert!(error.to_string().contains("redirect"), "{error}");
+        assert_eq!(written, 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_of_another_size_is_not_downloaded() {
+        let router =
+            axum::Router::new().route("/a", axum::routing::get(|| async { vec![0u8; 4096] }));
+
+        let (error, written) = fetch(router, Some(1000)).await;
+
+        assert!(error.to_string().contains("4096 bytes"), "{error}");
+        assert_eq!(written, 0);
+    }
+
+    /// A chunked reply announces no length, and could go on until the disk is
+    /// full.
+    #[tokio::test]
+    async fn stops_at_the_size_the_panel_named() {
+        let endless = || async {
+            axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+                Ok::<_, std::io::Error>(vec![0u8; 4096])
+            }))
+        };
+        let router = axum::Router::new().route("/a", axum::routing::get(endless));
+
+        let (error, written) = fetch(router, Some(10_000)).await;
+
+        assert!(error.to_string().contains("more than the 10000"), "{error}");
+        assert!(written <= 10_000);
+    }
+
+    #[tokio::test]
+    async fn a_file_larger_than_the_free_space_is_not_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut partial = Partial::new();
+        partial.total = Some(u64::MAX / 2);
+
+        let error = size_limit(&spec(), &partial, &dir.path().join("a"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Download(_)));
+        assert!(error.to_string().contains("is free there"), "{error}");
+    }
+
     #[test]
     fn reads_qmrestore_progress() {
         assert_eq!(
@@ -665,7 +960,7 @@ mod tests {
         let mut spec = spec();
         spec.url = format!("https://{address}/artifacts/a");
         spec.ca = Some(ca.pem.clone());
-        let body = client(&spec)
+        let body = client(&spec, &anywhere())
             .unwrap()
             .get(&spec.url)
             .send()
@@ -679,7 +974,14 @@ mod tests {
         // The system roots do not know the cluster CA, so without it the same
         // download is refused.
         spec.ca = None;
-        assert!(client(&spec).unwrap().get(&spec.url).send().await.is_err());
+        assert!(
+            client(&spec, &anywhere())
+                .unwrap()
+                .get(&spec.url)
+                .send()
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -687,7 +989,10 @@ mod tests {
         let mut spec = spec();
         spec.ca = Some("not a certificate".into());
 
-        assert!(matches!(client(&spec), Err(Error::Template(_))));
+        assert!(matches!(
+            client(&spec, &anywhere()),
+            Err(Error::Template(_))
+        ));
     }
 
     /// A migration download that drops part way is picked up with `Range`,
@@ -782,7 +1087,7 @@ mod tests {
         let mut spec = spec();
         spec.url = format!("http://{address}/a?token=secret-token");
 
-        let digest = download(&jobs, "job", &spec, &Cancel::never(), &archive)
+        let digest = download(&jobs, "job", &spec, &Cancel::never(), &anywhere(), &archive)
             .await
             .unwrap();
 
@@ -813,7 +1118,7 @@ mod tests {
 
         let mut spec = spec();
         spec.url = format!("http://{address}/artifacts/x?token=secret-token");
-        let error = client(&spec)
+        let error = client(&spec, &anywhere())
             .unwrap()
             .get(&spec.url)
             .send()
@@ -854,7 +1159,7 @@ mod tests {
         spec.url = format!("http://{address}/artifacts/x?token=secret-token");
 
         let error = attempt_download(
-            &client(&spec).unwrap(),
+            &client(&spec, &anywhere()).unwrap(),
             &jobs,
             "job",
             &spec,

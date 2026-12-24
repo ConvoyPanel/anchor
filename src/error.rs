@@ -60,6 +60,10 @@ pub enum Error {
     /// message is written for an admin to read verbatim.
     #[error("{0}")]
     Template(String),
+    /// A download that can't work, however often it is tried: it comes from an
+    /// address nothing may be fetched from, or is not the size it should be.
+    #[error("{0}")]
+    Download(String),
     #[error("could not read the Proxmox API schema: {0}")]
     Schema(String),
     #[error("provisioner snippets are disabled on this Anchor")]
@@ -167,6 +171,7 @@ impl IntoResponse for Error {
             | Self::InvalidMode(_)
             | Self::InvalidConsoleClose
             | Self::Template(_)
+            | Self::Download(_)
             | Self::InvalidSnippet(_)
             | Self::InvalidProxmoxRequest(_)
             | Self::InvalidPortForwards(_) => StatusCode::BAD_REQUEST,
