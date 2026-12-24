@@ -221,15 +221,31 @@ async fn vzdump(
     }
 
     let mut announced = None;
-    run_command(&program, command, cancel, Stop::Terminate, |line| {
+    let mut last_error = None;
+    let outcome = run_command(&program, command, cancel, Stop::Terminate, |line| {
         if let Some(path) = parse_archive_path(line) {
             announced = Some(PathBuf::from(path));
         }
         if let Some(percent) = parse_progress(line) {
             jobs.record_progress(id, percent);
         }
+        if let Some(error) = line.strip_prefix("ERROR: ") {
+            last_error = Some(error.trim().to_owned());
+        }
     })
-    .await?;
+    .await;
+
+    // vzdump says why on stdout. Its stderr is only "job errors".
+    match (outcome, last_error) {
+        (Err(Error::Template(message)), Some(reason)) => {
+            let message = message
+                .strip_suffix(": job errors")
+                .unwrap_or(&message)
+                .to_owned();
+            return Err(Error::Template(format!("{message}: {reason}")));
+        }
+        (outcome, _) => outcome?,
+    }
 
     locate(announced, dumpdir, spec).await
 }
@@ -672,6 +688,31 @@ mod tests {
         assert!(job.export.is_none());
         let error = job.error.unwrap();
         assert!(error.contains("no such volume group"), "{error}");
+    }
+
+    /// As a full disk ends an export: the reason is on stdout, and stderr only
+    /// has "job errors".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_export_says_what_vzdump_logged() {
+        let node = Node::new(
+            "echo 'INFO: starting new backup job: vzdump 100'\n\
+             echo 'ERROR: vma_queue_write: write error - Broken pipe'\n\
+             echo 'ERROR: Backup of VM 100 failed - No space left on device'\n\
+             echo 'INFO: Backup job finished with errors'\n\
+             echo 'job errors' >&2\n\
+             exit 5",
+            &[100],
+        )
+        .await;
+
+        let job = node.jobs.start_export(spec()).unwrap();
+        let error = node.settle(&job.id).await.error.unwrap();
+
+        assert!(
+            error.ends_with("vzdump failed: Backup of VM 100 failed - No space left on device"),
+            "{error}"
+        );
     }
 
     /// `vzdump` exiting zero without producing anything must not register an
