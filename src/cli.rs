@@ -166,6 +166,13 @@ async fn serve(path: PathBuf) -> Result<()> {
             }
         );
     }
+    if config.is_limited_to_loopback() {
+        tracing::warn!(
+            "tls = \"off\": Anchor serves plain HTTP on {} only, for a proxy on this host, and not on {} as listen_addr says. For a proxy on another machine, set bind_address under [agent] in anchor.toml to the address it connects to",
+            config.listener(),
+            config.listen_addr
+        );
+    }
     info!(
         mode = %config.mode,
         address = %config.listener(),

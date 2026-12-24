@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     fmt,
     io::Write,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     str::FromStr,
@@ -314,9 +314,34 @@ impl Default for AgentConfig {
 }
 
 impl Config {
-    /// Where Anchor listens: `listen_addr`, or its port on
-    /// `agent.bind_address` when an admin set one.
+    /// Where Anchor listens: where it was told to, unless that is plain HTTP
+    /// on every address. Its tokens would then cross the network in clear, and
+    /// what plain HTTP is for is a proxy on this host. For one on another
+    /// machine an admin has to name the address in `agent.bind_address`.
+    ///
+    /// A relay always serves plain HTTP. It runs in a container, where every
+    /// address is the network its proxy is on.
     pub fn listener(&self) -> SocketAddr {
+        let configured = self.configured_listener();
+        if self.is_limited_to_loopback() {
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), configured.port())
+        } else {
+            configured
+        }
+    }
+
+    /// Whether [`Self::listener`] is loopback although `listen_addr` says every
+    /// address.
+    pub fn is_limited_to_loopback(&self) -> bool {
+        self.mode == Mode::Agent
+            && self.tls == Tls::Off
+            && self.agent.bind_address.is_none()
+            && self.listen_addr.ip().is_unspecified()
+    }
+
+    /// The listener as the file has it: `listen_addr`, or its port on
+    /// `agent.bind_address` when an admin set one.
+    pub fn configured_listener(&self) -> SocketAddr {
         match (self.mode, self.agent.bind_address) {
             (Mode::Agent, Some(address)) => SocketAddr::new(address, self.listen_addr.port()),
             _ => self.listen_addr,
@@ -682,6 +707,34 @@ panel_url = "https://panel.example.com"
         assert_eq!(config.tls, Tls::Off);
         assert_eq!(config.revision, None);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn plain_http_stays_on_loopback_unless_an_admin_names_an_address() {
+        let mut config = crate::panel::settings::testing::config(Mode::Agent);
+        config.listen_addr = "0.0.0.0:2215".parse().unwrap();
+        assert_eq!(config.listener(), "127.0.0.1:2215".parse().unwrap());
+        assert!(config.is_limited_to_loopback());
+
+        for address in ["0.0.0.0", "10.0.0.2"] {
+            config.agent.bind_address = Some(address.parse().unwrap());
+            assert_eq!(
+                config.listener(),
+                format!("{address}:2215").parse().unwrap()
+            );
+        }
+
+        config.agent.bind_address = None;
+        config.listen_addr = "10.0.0.2:2215".parse().unwrap();
+        assert_eq!(config.listener(), config.listen_addr);
+
+        config.listen_addr = "0.0.0.0:2215".parse().unwrap();
+        config.tls = Tls::Proxmox;
+        assert_eq!(config.listener(), config.listen_addr);
+
+        let mut relay = crate::panel::settings::testing::config(Mode::Relay);
+        relay.listen_addr = config.listen_addr;
+        assert_eq!(relay.listener(), relay.listen_addr);
     }
 
     /// The packaged example is what an admin copies from, so it has to load.

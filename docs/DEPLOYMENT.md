@@ -69,13 +69,15 @@ An agent enrolled by a current panel serves HTTPS itself on `0.0.0.0:2115` (`tls
 
 It presents the certificate Proxmox made for the node, `/etc/pve/local/pve-ssl.pem`. The panel verifies it with the cluster CA it received at enrollment, and does not require the certificate to name the address it connects to, so a node can be reached at a tailnet address or name. If the node also has an uploaded or ACME certificate, `/etc/pve/local/pveproxy-ssl.pem`, Anchor presents that one to a client that connects with a name in it, as a browser does. It leaves out one that has expired or that no public CA issued, because nothing that connects could verify it, and logs the reason when it starts. Anchor reads both again every hour, so a renewal needs no restart, and reports their SHA-256 in each heartbeat.
 
-An agent configured before this, or set to `tls = "off"`, serves plain HTTP on `127.0.0.1:2115` and needs a WebSocket-capable proxy in front:
+An agent configured before this, or set to `tls = "off"`, serves plain HTTP on `127.0.0.1:2115`, even if its `listen_addr` is `0.0.0.0:2115`, and needs a WebSocket-capable proxy in front:
 
 ```caddyfile
 anchor-node.example.com {
     reverse_proxy 127.0.0.1:2115
 }
 ```
+
+For a proxy on another machine, set `bind_address` under `[agent]` to the address the proxy connects to. Whoever can read that network then sees the panel's tokens, so use a private one. `bind_address = "0.0.0.0"` serves plain HTTP on every address.
 
 The URL configured in Convoy is independent of Anchor's local bind address.
 

@@ -502,7 +502,9 @@ impl Settings {
 /// only the admin's own edit turns it on: the panel may neither switch HTTPS
 /// off nor move a plain HTTP listener to another address, except to loopback.
 fn check_listener(before: &Config, after: &Config) -> Result<(), String> {
-    let address = after.listener();
+    // As the panel sent it, not as Anchor would listen: a node that quietly
+    // left its address for loopback would be a node the panel lost.
+    let address = after.configured_listener();
     if address.port() == 0 {
         return Err(format!(
             "listen_addr \"{}\" has no fixed port",
@@ -512,7 +514,7 @@ fn check_listener(before: &Config, after: &Config) -> Result<(), String> {
     if after.tls != Tls::Off || address.ip().is_loopback() {
         return Ok(());
     }
-    if before.tls != Tls::Off || address.ip() != before.listener().ip() {
+    if before.tls != Tls::Off || address.ip() != before.configured_listener().ip() {
         return Err(format!(
             "tls = \"off\" would serve plain HTTP on {address}. Only an admin can set that, in anchor.toml on this host"
         ));
