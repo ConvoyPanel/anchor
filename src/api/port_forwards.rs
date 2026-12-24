@@ -1,10 +1,11 @@
-use axum::{Json, body::Body, extract::State, http::HeaderMap};
+use axum::{Extension, Json, body::Body, extract::State, http::HeaderMap};
 
 use super::{AppState, bearer, ensure_agent, read_body};
 use crate::{
     error::{Error, Result},
     port_forwards::{self, Applied, MAX_BODY_BYTES, PortForwards},
     protocol::decode_port_forwards,
+    server::Peer,
 };
 
 /// Replace every port forward on this node with the list in the body, less the
@@ -14,6 +15,7 @@ use crate::{
 /// token's `sha256` before it is parsed.
 pub async fn replace(
     State(state): State<AppState>,
+    peer: Option<Extension<Peer>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Applied>> {
@@ -24,6 +26,7 @@ pub async fn replace(
         return Err(Error::PortForwardsDisabled);
     }
     state.replay.admit(&claims)?;
+    state.heard_from_panel(peer);
 
     let body = read_body(&headers, body, MAX_BODY_BYTES, || {
         Error::PortForwardsTooLarge(MAX_BODY_BYTES)

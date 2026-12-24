@@ -101,7 +101,7 @@ bind_address = "100.64.0.7"
 
 If the address isn't there yet when the node boots, as when Tailscale starts after Anchor, Anchor exits and systemd starts it again every 5 seconds until it is.
 
-This keeps connections from the internet out, but not ones from the node's own guests, whose traffic to any address of the node arrives over their bridge. Use the Proxmox firewall or an input rule on that bridge for those.
+This keeps connections from the internet out, but not ones from the node's own guests, whose traffic to any address of the node arrives over their bridge. See [Guest networks](#guest-networks) for those.
 
 ## The panel's key
 
@@ -170,7 +170,22 @@ A forward answers on every address of the node, unless the panel names the addre
 
 The rules live in the kernel and are lost on reboot. Anchor saves the last list to `/etc/anchor/port-forwards.json` and applies it again when it starts. If that fails, Anchor logs the error and starts anyway.
 
-The rules need the `nft_chain_nat`, `nft_nat` and `nft_fib_ipv4` kernel modules. The systemd unit loads them with `modprobe` before Anchor starts. To turn port forwards off, set `port_forwards_enabled = false` under `[agent]` in `anchor.toml`.
+The rules need the `nft_chain_nat`, `nft_nat`, `nft_fib_ipv4` and, for guest networks, `nft_ct` kernel modules. The systemd unit loads them with `modprobe` before Anchor starts. To turn port forwards off, set `port_forwards_enabled = false` under `[agent]` in `anchor.toml`.
+
+## Guest networks
+
+A guest on an internal bridge uses the node as its router, so it can reach the services on all of the node's addresses, and the node's Tailscale network. The panel can block both, each with its own switch, for the bridges it names. Until it does, Anchor changes nothing.
+
+Anchor keeps the rules in the nftables table `inet convoy_guest_networks`:
+
+- **The node's ports.** Guests on the bridge can't connect to any TCP or UDP port of the node, on any of its addresses, including its Tailscale address. DHCP and ping still work. A DNS resolver that runs on the node for its guests is blocked too. The cluster's other nodes keep their access, and so does the address the panel's requests come from, for Anchor's port and 8006. So a panel in a VM on this node keeps working. The panel can name more such addresses.
+- **Tailscale.** Guests can't open connections into the tailnet through a `tailscale*` interface. Connections from the tailnet to a guest still work.
+- **DNS.** Queries from these guests to 100.100.100.100, Tailscale's resolver, go to the resolver the panel names.
+- **Firewall bridges.** Connections on the Proxmox firewall's `fwbr*` bridges are tracked separately (`ct zone set 1`), which source NAT needs for a guest that has its firewall on.
+
+Anchor doesn't block the node's ports on the bridge that has the node's default route, because the panel and the admin come in there. It also waits until the panel has sent it a request, to know which address to leave open. The heartbeat tells the panel what was left out and why.
+
+The panel sends these settings in its reply to a heartbeat, so it can undo them even when it can't connect to the node. Anchor saves them in `/etc/anchor/guest-networks.json`, applies them when it starts, and puts the table back within a minute if something flushes it. To remove the rules on the node itself, set `guest_networks_enabled = false` under `[agent]` in `anchor.toml` and run `systemctl restart anchor`.
 
 ## Consoles
 
@@ -218,6 +233,6 @@ Anchor never silently updates itself. Convoy reads `/api/v1/info` and reports co
 
 ## Removing Anchor
 
-`apt remove anchor` stops the agent and leaves its configuration, its Proxmox API token and the port forwards in place, so installing it again brings the node back as it was.
+`apt remove anchor` stops the agent and leaves its configuration, its Proxmox API token, the port forwards and the guest network rules in place, so installing it again brings the node back as it was.
 
-`apt purge anchor` also deletes `/etc/anchor`, the `convoy-anchor-` API token named in `anchor.toml`, the `ip convoy_port_forwards` table, and the systemd drop-in enrollment wrote. If `pveum` can't remove the token, as in a cluster without quorum, the purge still finishes and prints the command to run later. Remove the node in Convoy as well.
+`apt purge anchor` also deletes `/etc/anchor`, the `convoy-anchor-` API token named in `anchor.toml`, the `ip convoy_port_forwards` and `inet convoy_guest_networks` tables, and the systemd drop-in enrollment wrote. If `pveum` can't remove the token, as in a cluster without quorum, the purge still finishes and prints the command to run later. Remove the node in Convoy as well.

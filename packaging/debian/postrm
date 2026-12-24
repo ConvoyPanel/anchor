@@ -26,6 +26,7 @@ if [ "$1" = "purge" ]; then
 
     if command -v nft >/dev/null 2>&1; then
         nft delete table ip convoy_port_forwards >/dev/null 2>&1 || true
+        nft delete table inet convoy_guest_networks >/dev/null 2>&1 || true
     fi
 
     rm -rf "$config" "${DPKG_ROOT:-}/run/anchor"

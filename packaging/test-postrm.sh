@@ -63,6 +63,8 @@ grep -qxF 'pveum user token remove root@pam convoy-anchor-pve-1.lab-0a1b2c3d' "$
     fail "purge did not remove the token"
 grep -qxF 'nft delete table ip convoy_port_forwards' "$work/calls" ||
     fail "purge did not remove the port forwards"
+grep -qxF 'nft delete table inet convoy_guest_networks' "$work/calls" ||
+    fail "purge did not remove the guest networks' rules"
 
 # Again, with nothing left to purge.
 postrm purge

@@ -1,6 +1,7 @@
 //! `/api/v1/pve/*`: the panel's Proxmox API calls, forwarded to this node.
 
 use axum::{
+    Extension,
     body::Body,
     extract::State,
     http::{HeaderMap, Method, Uri},
@@ -12,6 +13,7 @@ use super::{AppState, bearer, ensure_agent};
 use crate::{
     error::{Error, Result},
     protocol::decode_pve,
+    server::Peer,
 };
 
 /// Everything after this in the request's path is the Proxmox path.
@@ -31,6 +33,7 @@ pub async fn forward(
     State(state): State<AppState>,
     method: Method,
     uri: Uri,
+    peer: Option<Extension<Peer>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response> {
@@ -52,6 +55,7 @@ pub async fn forward(
 
     let proxy = state.pve.as_deref().ok_or(Error::ProxmoxTokenMissing)?;
     state.replay.admit(&claims)?;
+    state.heard_from_panel(peer);
 
     // Read only once the token has checked out, so a caller without one cannot
     // make this node buffer anything.

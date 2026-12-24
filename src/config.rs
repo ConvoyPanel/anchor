@@ -234,6 +234,13 @@ pub struct AgentConfig {
     /// kernel.
     #[serde(default = "default_port_forwards_state_path")]
     pub port_forwards_state_path: String,
+    /// Whether the panel may set what guests reach on the node itself.
+    #[serde(default = "default_true")]
+    pub guest_networks_enabled: bool,
+    /// What the panel last set for that, for the same reason as the port
+    /// forwards.
+    #[serde(default = "default_guest_networks_state_path")]
+    pub guest_networks_state_path: String,
     /// Where this node's sockets, addresses, routes and interfaces are read
     /// from. Not settings: they are elsewhere only in tests.
     #[serde(skip, default = "default_proc_net_dir")]
@@ -298,6 +305,8 @@ impl Default for AgentConfig {
             port_forwards_enabled: default_true(),
             nft_path: default_nft_path(),
             port_forwards_state_path: default_port_forwards_state_path(),
+            guest_networks_enabled: default_true(),
+            guest_networks_state_path: default_guest_networks_state_path(),
             proc_net_dir: default_proc_net_dir(),
             sys_net_dir: default_sys_net_dir(),
         }
@@ -592,6 +601,10 @@ fn default_pve_api_url() -> Url {
 
 fn default_nft_path() -> String {
     "/usr/sbin/nft".to_owned()
+}
+
+fn default_guest_networks_state_path() -> String {
+    "/etc/anchor/guest-networks.json".into()
 }
 
 fn default_proc_net_dir() -> String {

@@ -23,6 +23,7 @@ use crate::{
     api::capabilities,
     config::{Config, Mode},
     error::chain,
+    guest_networks::{self, GuestNetworks},
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
     templates::Jobs,
     tls::{self, Certificates, PanelTls, PanelTlsMode, PanelTrust, Presented},
@@ -88,6 +89,10 @@ struct Heartbeat<'a> {
     /// changed and which name goes with which. Only while it serves HTTPS.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     api_certificates: Vec<Presented>,
+    /// What became of the guest network settings, once the panel has sent
+    /// some.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest_networks: Option<guest_networks::Status>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,12 +146,15 @@ struct Beat {
     identity_fetched: Option<Instant>,
     /// What the listener presents, while it serves HTTPS.
     certificates: Option<Arc<Certificates>>,
+    /// Applies the guest network settings, unless they are switched off.
+    guest_networks: Option<Arc<GuestNetworks>>,
 }
 
 impl Beat {
-    fn new(certificates: Option<Arc<Certificates>>) -> Self {
+    fn new(node: Node) -> Self {
         Self {
-            certificates,
+            certificates: node.certificates,
+            guest_networks: node.guest_networks,
             ..Self::default()
         }
     }
@@ -164,6 +172,13 @@ impl Beat {
             .filter(|(url, _)| url == endpoint)
             .map(|(_, tls)| tls.clone())
     }
+}
+
+/// The parts of the running agent that heartbeats report on.
+#[derive(Default)]
+pub struct Node {
+    pub certificates: Option<Arc<Certificates>>,
+    pub guest_networks: Option<Arc<GuestNetworks>>,
 }
 
 /// How heartbeats prove which installation sent them.
@@ -248,13 +263,13 @@ impl From<reqwest::Error> for Failure {
 pub async fn run(
     mut settings: Settings,
     jobs: Jobs,
-    certificates: Option<Arc<Certificates>>,
+    node: Node,
     mut check_ins: mpsc::Receiver<check_in::Request>,
 ) {
     let panel = Panel::new(settings.config());
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut state = Beat::new(certificates);
+    let mut state = Beat::new(node);
 
     loop {
         let request = tokio::select! {
@@ -264,7 +279,9 @@ pub async fn run(
         let busy = jobs.restart_blocker();
         let trialing = settings.trialing();
         let outcome = match request {
-            Some(request) => answer_check_in(&panel, &mut settings, busy, &mut state, request).await,
+            Some(request) => {
+                answer_check_in(&panel, &mut settings, busy, &mut state, request).await
+            }
             None => beat(&panel, &mut settings, busy, &mut state).await,
         };
 
@@ -289,7 +306,7 @@ async fn beat(
 ) -> Outcome {
     let endpoint = settings.endpoint().clone();
     match report_to(panel, settings, &endpoint, state).await {
-        Ok(reply) => act_on(reply, settings, busy, &endpoint).await,
+        Ok(reply) => act_on(reply, settings, busy, state, &endpoint).await,
         Err(error) if settings.trialing() => settings.trial_failed(&error.to_string()).await,
         Err(error) => {
             tracing::warn!(%error, "could not report heartbeat to the panel");
@@ -331,7 +348,7 @@ async fn answer_check_in(
     let (outcome, answer) = match reply {
         Ok(reply) => {
             settings.retry_now();
-            let outcome = act_on(reply, settings, busy, &endpoint).await;
+            let outcome = act_on(reply, settings, busy, state, &endpoint).await;
             let status = settings.status();
             let settled = check_in::Settled {
                 revision: status.revision.map(str::to_owned),
@@ -407,6 +424,7 @@ async fn act_on(
     reply: Reply,
     settings: &mut Settings,
     busy: Option<String>,
+    state: &Beat,
     endpoint: &Url,
 ) -> Outcome {
     // The panel answered at the address it is moving to, signed with the
@@ -414,6 +432,10 @@ async fn act_on(
     // next beat, once that address is in effect.
     if settings.trialing() && settings.endpoint() == endpoint {
         return settings.trial_succeeded(busy).await;
+    }
+
+    if let (Some(offer), Some(guests)) = (reply.guest_networks, &state.guest_networks) {
+        guests.offer(offer).await;
     }
 
     match reply.config {
@@ -441,6 +463,9 @@ async fn send(
     let mut report = heartbeat(settings, ca, state.send_ca, state.tls_for(endpoint));
     if let Some(certificates) = &state.certificates {
         report.api_certificates = certificates.presented();
+    }
+    if let Some(guests) = &state.guest_networks {
+        report.guest_networks = guests.status().await;
     }
     let body = serde_json::to_vec(&report).expect("a heartbeat serializes");
 
@@ -780,6 +805,7 @@ fn heartbeat<'a>(
         panel_key: config.pinned_key().map(|key| key.id()),
         panel_tls,
         api_certificates: Vec::new(),
+        guest_networks: None,
     }
 }
 
@@ -916,7 +942,10 @@ mod tests {
         leaf.install(pve.path(), "pve-ssl");
         let certificates = Certificates::load(pve.path()).await.unwrap();
 
-        let mut state = Beat::new(Some(certificates));
+        let mut state = Beat {
+            certificates: Some(certificates),
+            ..Beat::default()
+        };
         beat(&plain(), &mut settings, None, &mut state).await;
         beat(&plain(), &mut settings, None, &mut Beat::default()).await;
 
@@ -927,6 +956,38 @@ mod tests {
         );
         // On plain HTTP there is none to report.
         assert_eq!(requests[1].get("api_certificates"), None);
+    }
+
+    #[tokio::test]
+    async fn applies_the_guest_networks_in_a_reply_and_reports_them_next() {
+        let (url, seen) = panel(
+            StatusCode::OK,
+            Some(json!({ "guest_networks": {
+                "revision": "g1",
+                "zone_firewall_bridges": true,
+            }})),
+        )
+        .await;
+        let nft = crate::port_forwards::testing::FakeNft::recording();
+        let mut config = nft.config();
+        config.panel_url = url;
+        config.agent.guest_networks_state_path =
+            nft.dir.path().join("guests.json").display().to_string();
+        let guests = GuestNetworks::open(Arc::new(config.clone())).await;
+        let (_dir, _path, mut settings) = on_disk(config).await;
+        let mut state = Beat {
+            guest_networks: guests,
+            ..Beat::default()
+        };
+
+        beat(&plain(), &mut settings, None, &mut state).await;
+        beat(&plain(), &mut settings, None, &mut state).await;
+
+        assert_eq!(nft.scripts().len(), 1);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0].get("guest_networks"), None);
+        assert_eq!(requests[1]["guest_networks"]["revision"], "g1");
+        assert_eq!(requests[1]["guest_networks"]["error"], json!(null));
     }
 
     #[tokio::test]
@@ -1933,8 +1994,7 @@ mod tests {
             answer,
         };
         let panel = Panel::new(settings.config());
-        let outcome =
-            answer_check_in(&panel, settings, None, &mut Beat::default(), request).await;
+        let outcome = answer_check_in(&panel, settings, None, &mut Beat::default(), request).await;
 
         (outcome, answered.try_recv().unwrap())
     }

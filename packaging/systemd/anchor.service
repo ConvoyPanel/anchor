@@ -10,11 +10,11 @@ AssertPathExists=/etc/anchor/anchor.toml
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/anchor validate --config /etc/anchor/anchor.toml
-# Port forwards need the nftables NAT and FIB modules, which a stock node does
+# Port forwards and guest networks need nftables modules that a stock node does
 # not have loaded, and ProtectKernelModules=yes below stops Anchor from loading
 # them. `+` runs modprobe outside the sandbox, and `-` lets Anchor start even if
-# it fails; only port forwards depend on it.
-ExecStartPre=-+/usr/sbin/modprobe -a nft_chain_nat nft_nat nft_fib_ipv4
+# it fails; only those two depend on it.
+ExecStartPre=-+/usr/sbin/modprobe -a nft_chain_nat nft_nat nft_fib_ipv4 nft_ct
 ExecStart=/usr/bin/anchor serve --config /etc/anchor/anchor.toml
 # Also how new settings from the panel take effect: Anchor writes them and
 # exits non-zero, and this starts it again with the new file.
@@ -145,8 +145,9 @@ ProtectKernelTunables=no
 #                         and anchor.rejected.json, the files it rolls back a
 #                         failed change with. Read-only, a new panel address or
 #                         listener fails as a refused write and never applies.
-#                         Also port-forwards.json, the last set of port
-#                         forwards, applied again at startup
+#                         Also port-forwards.json and guest-networks.json,
+#                         the last port forwards and guest network settings,
+#                         applied again at startup
 #
 # Proxmox creates /var/run/qemu-server and /var/log/vzdump only when it first
 # needs them: the first is on tmpfs and gone after every boot until a guest

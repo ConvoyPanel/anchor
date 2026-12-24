@@ -1,4 +1,4 @@
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{Extension, Json, extract::State, http::HeaderMap};
 use serde::Serialize;
 use url::Url;
 
@@ -7,6 +7,7 @@ use crate::{
     error::{Error, Result},
     panel::settings::Rejection,
     protocol::decode_check_in,
+    server::Peer,
 };
 
 /// The settings in effect once the heartbeat went through, as the next one
@@ -29,10 +30,12 @@ struct Config {
 /// one, and take up the settings in the reply. Answers once that is done.
 pub async fn check_in(
     State(state): State<AppState>,
+    peer: Option<Extension<Peer>>,
     headers: HeaderMap,
 ) -> Result<Json<CheckedIn>> {
     let claims = decode_check_in(bearer(&headers)?, &state.config)?;
     state.replay.admit(&claims)?;
+    state.heard_from_panel(peer);
 
     let panel_url = claims
         .check_in

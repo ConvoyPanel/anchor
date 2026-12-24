@@ -1,0 +1,853 @@
+//! What guests on a bridge may reach on the node itself.
+//!
+//! A guest on an internal bridge uses the node as its router, so it reaches
+//! every service the node has on any of its addresses, and every network the
+//! node is on, a tailnet included. The Proxmox firewall doesn't filter that
+//! unless an admin writes rules for it. The panel sends which bridges have
+//! guests and what to block there, and Anchor keeps it in an nftables table
+//! of its own, `inet convoy_guest_networks`.
+//!
+//! It is off until the panel sends it. It comes with a signed heartbeat reply
+//! rather than a request, so a panel that shut itself out can still take it
+//! back.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    net::{IpAddr, Ipv4Addr},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    Result,
+    addresses::{Route, routes},
+    config::{Config, Mode, write_private},
+    nft,
+};
+
+/// The nftables table Anchor owns. Nothing outside it is touched.
+pub const TABLE: &str = "convoy_guest_networks";
+const FAMILY: &str = "inet";
+
+/// Tailscale's resolver. A node that got it from Tailscale used to hand it on
+/// to its guests, which can't use it once they are kept off the tailnet.
+const TAILSCALE_RESOLVER: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+
+/// pveproxy's port, which the panel's address keeps next to Anchor's own.
+const PROXMOX_PORT: u16 = 8006;
+
+/// How often the table is looked for and worked out again. The networks, the
+/// cluster's nodes and the panel's address can all change under it.
+const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long an address keeps its access after the panel was last seen there,
+/// once it is seen somewhere else.
+const FORGET_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+const MAX_NETWORKS: usize = 256;
+
+/// The setting as the panel sends it. All of it, every time.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Wanted {
+    pub revision: String,
+    /// Where DNS queries to 100.100.100.100 go instead.
+    #[serde(default)]
+    pub resolver: Option<Ipv4Addr>,
+    /// Track connections separately on the bridges of the Proxmox firewall.
+    /// Without it, the source NAT of a guest with the firewall on is lost.
+    #[serde(default)]
+    pub zone_firewall_bridges: bool,
+    #[serde(default)]
+    pub networks: Vec<Network>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Network {
+    pub bridge: String,
+    /// Keep the guests from the node's own TCP and UDP ports, on any of its
+    /// addresses.
+    #[serde(default)]
+    pub block_node: bool,
+    /// Keep the guests from starting connections into the node's tailnet.
+    #[serde(default)]
+    pub block_tailscale: bool,
+    /// Guests that keep their access to Anchor and Proxmox. The address the
+    /// panel's requests come from keeps it anyway.
+    #[serde(default)]
+    pub allow: Vec<IpAddr>,
+}
+
+/// What the heartbeat reports.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Status {
+    /// The last revision received.
+    pub revision: Option<String>,
+    /// What was left out, and why. Tried again every minute.
+    pub refused: Vec<Refused>,
+    /// The addresses Anchor left open for the panel by itself.
+    pub allowed: Vec<Allowed>,
+    /// Why the revision is not in effect. What was in effect before still is.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Refused {
+    pub bridge: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Allowed {
+    pub bridge: String,
+    pub address: IpAddr,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+struct Saved {
+    wanted: Wanted,
+    /// Where the panel's requests came from. `None` until there was one.
+    #[serde(default)]
+    panel: Option<Vec<IpAddr>>,
+}
+
+#[derive(Default)]
+struct State {
+    saved: Option<Saved>,
+    /// The script last applied.
+    applied: Option<String>,
+    status: Status,
+}
+
+pub struct GuestNetworks {
+    config: Arc<Config>,
+    state: tokio::sync::Mutex<State>,
+    /// Where the panel's requests came from, and when each address last did.
+    panel: Mutex<HashMap<IpAddr, Instant>>,
+}
+
+impl GuestNetworks {
+    /// Take up what the last run saved. `None` where there are no guests, or
+    /// the admin switched this off, and then what was in place is removed.
+    pub async fn open(config: Arc<Config>) -> Option<Arc<Self>> {
+        if config.mode != Mode::Agent {
+            return None;
+        }
+        let path = Path::new(&config.agent.guest_networks_state_path);
+        let saved = match tokio::fs::read(path).await {
+            Ok(contents) => serde_json::from_slice::<Saved>(&contents)
+                .inspect_err(|error| {
+                    tracing::warn!(path = %path.display(), %error, "ignoring unreadable guest network settings");
+                })
+                .ok(),
+            Err(_) => None,
+        };
+
+        if !config.agent.guest_networks_enabled {
+            if saved.is_some() {
+                match nft::apply(&config.agent.nft_path, removal()).await {
+                    Ok(()) => {
+                        let _ = tokio::fs::remove_file(path).await;
+                        tracing::info!("guest networks are switched off; removed their rules");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not remove the rules for guest networks");
+                    }
+                }
+            }
+            return None;
+        }
+
+        let now = Instant::now();
+        let panel = saved
+            .iter()
+            .filter_map(|saved| saved.panel.as_ref())
+            .flatten()
+            .map(|address| (*address, now))
+            .collect();
+        let status = Status {
+            revision: saved.as_ref().map(|saved| saved.wanted.revision.clone()),
+            ..Status::default()
+        };
+        Some(Arc::new(Self {
+            config,
+            state: tokio::sync::Mutex::new(State {
+                saved,
+                applied: None,
+                status,
+            }),
+            panel: Mutex::new(panel),
+        }))
+    }
+
+    /// A request with a token only the panel can mint came from `address`.
+    pub fn heard_from(&self, address: IpAddr) {
+        let address = address.to_canonical();
+        // A proxy on this node, which leaves the panel's own address unknown.
+        if address.is_loopback() {
+            return;
+        }
+
+        self.panel
+            .lock()
+            .expect("panel address lock")
+            .insert(address, Instant::now());
+    }
+
+    /// `None` until the panel has sent the setting once.
+    pub async fn status(&self) -> Option<Status> {
+        let state = self.state.lock().await;
+        state.saved.as_ref().map(|_| state.status.clone())
+    }
+
+    /// Take up the setting in a heartbeat reply.
+    pub async fn offer(&self, value: Value) {
+        let mut state = self.state.lock().await;
+        let wanted = match serde_json::from_value::<Wanted>(value) {
+            Ok(wanted) if wanted.networks.len() <= MAX_NETWORKS => wanted,
+            Ok(_) => {
+                state.status.error = Some(format!(
+                    "a node can have at most {MAX_NETWORKS} guest networks"
+                ));
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read the guest networks in the panel's reply");
+                state.status.error = Some(format!("the setting is not valid: {error}"));
+                return;
+            }
+        };
+        if state
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.wanted == wanted)
+        {
+            return;
+        }
+
+        tracing::info!(
+            revision = wanted.revision,
+            networks = wanted.networks.len(),
+            "new guest network settings from the panel"
+        );
+        let panel = state.saved.take().and_then(|saved| saved.panel);
+        state.saved = Some(Saved { wanted, panel });
+        self.save(&state).await;
+        self.settle(&mut state).await;
+    }
+
+    /// Put the rules in place when Anchor starts, and keep them there.
+    pub async fn keep_applied(self: Arc<Self>) {
+        let mut ticker = tokio::time::interval(CHECK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let mut state = self.state.lock().await;
+            self.settle(&mut state).await;
+        }
+    }
+
+    /// Bring the kernel in line with what the panel sent, as far as this node
+    /// can follow it now.
+    async fn settle(&self, state: &mut State) {
+        let Some(saved) = &mut state.saved else {
+            return;
+        };
+        let known = self.panel_addresses();
+        if known.is_some() && known != saved.panel {
+            saved.panel = known;
+            self.save(state).await;
+        }
+        let Some(saved) = &state.saved else {
+            return;
+        };
+
+        let host = Host::read(&self.config).await;
+        let plan = host.plan(&saved.wanted, saved.panel.as_deref());
+        let error = self
+            .apply(&mut state.applied, plan.script)
+            .await
+            .err()
+            .map(|error| error.to_string());
+
+        let status = Status {
+            revision: Some(saved.wanted.revision.clone()),
+            refused: plan.refused,
+            allowed: plan.allowed,
+            error,
+        };
+        // Once, not every minute.
+        if status != state.status {
+            for refused in &status.refused {
+                tracing::warn!(
+                    bridge = refused.bridge,
+                    reason = refused.reason,
+                    "left out a rule for a guest network"
+                );
+            }
+            if let Some(error) = &status.error {
+                tracing::warn!(error, "could not apply the rules for guest networks");
+            }
+        }
+        state.status = status;
+    }
+
+    /// Run `script` unless its table is there already.
+    async fn apply(&self, applied: &mut Option<String>, script: String) -> Result<()> {
+        let nft_path = &self.config.agent.nft_path;
+        if applied.as_ref() == Some(&script)
+            && (script == removal() || nft::table_present(nft_path, FAMILY, TABLE).await?)
+        {
+            return Ok(());
+        }
+
+        nft::apply(nft_path, script.clone()).await?;
+        *applied = Some(script);
+        tracing::info!("applied the rules for guest networks");
+        Ok(())
+    }
+
+    /// Where the panel is, in a fixed order. `None` when it hasn't sent a
+    /// request yet.
+    fn panel_addresses(&self) -> Option<Vec<IpAddr>> {
+        let mut panel = self.panel.lock().expect("panel address lock");
+        let latest = panel.values().max().copied()?;
+        panel.retain(|_, seen| latest.duration_since(*seen) < FORGET_AFTER);
+        let mut addresses: Vec<_> = panel.keys().copied().collect();
+        addresses.sort();
+
+        Some(addresses)
+    }
+
+    /// Best effort: what can't be saved still applies until a restart, and the
+    /// panel sends it again after one.
+    async fn save(&self, state: &State) {
+        let path = Path::new(&self.config.agent.guest_networks_state_path);
+        let contents = serde_json::to_vec(&state.saved).expect("guest networks serialize");
+        if let Err(error) = write_private(path, &contents).await {
+            tracing::warn!(path = %path.display(), %error, "could not save the guest network settings");
+        }
+    }
+}
+
+/// What the rules depend on besides the setting.
+struct Host {
+    anchor_port: u16,
+    routes: Vec<Route>,
+    /// The cluster's nodes. Losing one of them to a rule would cost the
+    /// cluster its quorum.
+    nodes: Vec<IpAddr>,
+}
+
+struct Plan {
+    script: String,
+    refused: Vec<Refused>,
+    allowed: Vec<Allowed>,
+}
+
+impl Host {
+    async fn read(config: &Config) -> Self {
+        Self {
+            anchor_port: config.listener().port(),
+            routes: routes(Path::new(&config.agent.proc_net_dir)).await,
+            nodes: cluster_nodes(Path::new(&config.agent.pve_dir)).await,
+        }
+    }
+
+    fn plan(&self, wanted: &Wanted, panel: Option<&[IpAddr]>) -> Plan {
+        let mut refused = Vec::new();
+        let mut allowed = Vec::new();
+        let mut bridges = Vec::new();
+        let mut input = String::new();
+        let mut forward = String::new();
+        let mut refuse = |bridge: &str, reason: String| {
+            refused.push(Refused {
+                bridge: bridge.to_owned(),
+                reason,
+            });
+        };
+
+        let mut seen = HashSet::new();
+        for network in &wanted.networks {
+            let bridge = network.bridge.as_str();
+            if !is_interface_name(bridge) {
+                refuse(bridge, "it is not the name of a network interface".into());
+                continue;
+            }
+            if !seen.insert(bridge) {
+                refuse(bridge, "it is in the list more than once".into());
+                continue;
+            }
+            bridges.push(format!("\"{bridge}\""));
+
+            if network.block_tailscale {
+                let _ = writeln!(
+                    forward,
+                    "        iifname \"{bridge}\" oifname \"tailscale*\" ct state != {{ established, related }} drop"
+                );
+            }
+            if !network.block_node {
+                continue;
+            }
+            if self
+                .routes
+                .iter()
+                .any(|route| route.length == 0 && route.interface == bridge)
+            {
+                refuse(
+                    bridge,
+                    "this node's own connection to the internet is on it, so blocking the node's ports there would cut the node off".into(),
+                );
+                continue;
+            }
+            let Some(panel) = panel else {
+                refuse(
+                    bridge,
+                    "Anchor doesn't know the panel's address, which has to stay open: the panel hasn't sent this node a request, or its requests come through a proxy on the node".into(),
+                );
+                continue;
+            };
+
+            let found: Vec<_> = panel
+                .iter()
+                .filter(|address| self.is_on(bridge, **address))
+                .collect();
+            allowed.extend(found.iter().map(|address| Allowed {
+                bridge: bridge.to_owned(),
+                address: **address,
+            }));
+            let ports = format!("tcp dport {{ {}, {PROXMOX_PORT} }}", self.anchor_port);
+            let _ = writeln!(
+                input,
+                "        iifname \"{bridge}\" ct state established,related accept"
+            );
+            for (family, addresses) in by_family(network.allow.iter().chain(found)) {
+                let _ = writeln!(
+                    input,
+                    "        iifname \"{bridge}\" {family} saddr {{ {addresses} }} {ports} accept"
+                );
+            }
+            for (family, addresses) in by_family(self.nodes.iter()) {
+                let _ = writeln!(
+                    input,
+                    "        iifname \"{bridge}\" {family} saddr {{ {addresses} }} accept"
+                );
+            }
+            // DHCP, which the node itself may serve.
+            let _ = writeln!(
+                input,
+                "        iifname \"{bridge}\" udp dport {{ 67, 547 }} accept\n        \
+                 iifname \"{bridge}\" meta l4proto {{ tcp, udp }} drop"
+            );
+        }
+
+        let mut chains = String::new();
+        let mut chain = |name: &str, hook: &str, rules: &str| {
+            if !rules.is_empty() {
+                let _ = writeln!(
+                    chains,
+                    "    chain {name} {{\n        type {hook}; policy accept;\n{rules}    }}"
+                );
+            }
+        };
+        if wanted.zone_firewall_bridges {
+            chain(
+                "zones",
+                "filter hook prerouting priority raw",
+                "        iifname \"fwbr*\" ct zone set 1\n",
+            );
+        }
+        if let Some(resolver) = wanted.resolver.filter(|_| !bridges.is_empty()) {
+            let from = bridges.join(", ");
+            let rules: String = ["udp", "tcp"]
+                .map(|protocol| {
+                    format!(
+                        "        iifname {{ {from} }} ip daddr {TAILSCALE_RESOLVER} {protocol} dport 53 dnat ip to {resolver}\n"
+                    )
+                })
+                .concat();
+            chain("dns", "nat hook prerouting priority dstnat", &rules);
+        }
+        chain("input", "filter hook input priority filter - 10", &input);
+        chain(
+            "forward",
+            "filter hook forward priority filter - 10",
+            &forward,
+        );
+
+        let mut script = removal();
+        if !chains.is_empty() {
+            let _ = writeln!(script, "table {FAMILY} {TABLE} {{\n{chains}}}");
+        }
+        Plan {
+            script,
+            refused,
+            allowed,
+        }
+    }
+
+    /// Whether `address` is on a network of `bridge`. There is no telling for
+    /// an IPv6 address, and letting the panel's in costs nothing.
+    fn is_on(&self, bridge: &str, address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(address) => self.routes.iter().any(|route| {
+                route.interface == bridge
+                    && route.gateway.is_none()
+                    && route.length > 0
+                    && route.contains(address)
+            }),
+            IpAddr::V6(address) => !address.is_loopback(),
+        }
+    }
+}
+
+/// The script that leaves no table. `add` first, so that `delete` has
+/// something to delete.
+fn removal() -> String {
+    format!("add table {FAMILY} {TABLE}\ndelete table {FAMILY} {TABLE}\n")
+}
+
+/// Linux allows more than this, but nothing Proxmox names an interface.
+fn is_interface_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// `addresses` as the inside of an nftables set, for each family there is.
+fn by_family<'a>(addresses: impl Iterator<Item = &'a IpAddr>) -> Vec<(&'static str, String)> {
+    let (mut v4, mut v6): (Vec<_>, Vec<_>) = addresses
+        .map(IpAddr::to_canonical)
+        .partition(IpAddr::is_ipv4);
+
+    [("ip", &mut v4), ("ip6", &mut v6)]
+        .into_iter()
+        .filter(|(_, addresses)| !addresses.is_empty())
+        .map(|(family, addresses)| {
+            addresses.sort();
+            addresses.dedup();
+            let addresses: Vec<_> = addresses.iter().map(IpAddr::to_string).collect();
+            (family, addresses.join(", "))
+        })
+        .collect()
+}
+
+/// The addresses of the cluster's nodes: those Proxmox uses, and each link of
+/// corosync's, which can be on a network of its own. None on a node that isn't
+/// in a cluster.
+async fn cluster_nodes(pve_dir: &Path) -> Vec<IpAddr> {
+    let mut nodes = Vec::new();
+    if let Ok(members) = tokio::fs::read(pve_dir.join(".members")).await
+        && let Ok(members) = serde_json::from_slice::<Value>(&members)
+        && let Some(members) = members["nodelist"].as_object()
+    {
+        nodes.extend(
+            members
+                .values()
+                .filter_map(|member| member["ip"].as_str()?.parse::<IpAddr>().ok()),
+        );
+    }
+    if let Ok(corosync) = tokio::fs::read_to_string(pve_dir.join("corosync.conf")).await {
+        nodes.extend(corosync.lines().filter_map(|line| {
+            let (key, value) = line.trim().split_once(':')?;
+            (key.starts_with("ring") && key.ends_with("_addr"))
+                .then(|| value.trim().parse::<IpAddr>().ok())?
+        }));
+    }
+    nodes.sort();
+    nodes.dedup();
+
+    nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::{addresses::testing::ROUTES, port_forwards::testing::FakeNft};
+
+    const REMOVAL: &str =
+        "add table inet convoy_guest_networks\ndelete table inet convoy_guest_networks\n";
+
+    /// A node with guests on vmbr1 and its uplink on vmbr0.
+    fn node(nft: &FakeNft) -> Config {
+        let mut config = nft.config();
+        std::fs::write(nft.dir.path().join("route"), ROUTES).unwrap();
+        config.agent.guest_networks_state_path = nft
+            .dir
+            .path()
+            .join("guest-networks.json")
+            .display()
+            .to_string();
+        config.agent.pve_dir = nft.dir.path().display().to_string();
+        config
+    }
+
+    async fn open(config: &Config) -> Arc<GuestNetworks> {
+        GuestNetworks::open(Arc::new(config.clone())).await.unwrap()
+    }
+
+    fn block(bridge: &str) -> Value {
+        json!({ "bridge": bridge, "block_node": true, "block_tailscale": true })
+    }
+
+    #[tokio::test]
+    async fn applies_what_the_panel_sends_and_reports_it() {
+        let nft = FakeNft::recording();
+        let guests = open(&node(&nft)).await;
+        assert_eq!(guests.status().await, None);
+        guests.heard_from("198.51.100.4".parse().unwrap());
+
+        guests
+            .offer(json!({
+                "revision": "g1",
+                "resolver": "1.1.1.1",
+                "zone_firewall_bridges": true,
+                "networks": [{
+                    "bridge": "vmbr1",
+                    "block_node": true,
+                    "block_tailscale": true,
+                    "allow": ["10.30.10.5"],
+                }],
+            }))
+            .await;
+
+        assert_eq!(
+            nft.scripts(),
+            [format!(
+                "{REMOVAL}table inet convoy_guest_networks {{
+    chain zones {{
+        type filter hook prerouting priority raw; policy accept;
+        iifname \"fwbr*\" ct zone set 1
+    }}
+    chain dns {{
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname {{ \"vmbr1\" }} ip daddr 100.100.100.100 udp dport 53 dnat ip to 1.1.1.1
+        iifname {{ \"vmbr1\" }} ip daddr 100.100.100.100 tcp dport 53 dnat ip to 1.1.1.1
+    }}
+    chain input {{
+        type filter hook input priority filter - 10; policy accept;
+        iifname \"vmbr1\" ct state established,related accept
+        iifname \"vmbr1\" ip saddr {{ 10.30.10.5 }} tcp dport {{ 2115, 8006 }} accept
+        iifname \"vmbr1\" udp dport {{ 67, 547 }} accept
+        iifname \"vmbr1\" meta l4proto {{ tcp, udp }} drop
+    }}
+    chain forward {{
+        type filter hook forward priority filter - 10; policy accept;
+        iifname \"vmbr1\" oifname \"tailscale*\" ct state != {{ established, related }} drop
+    }}
+}}
+"
+            )]
+        );
+        assert_eq!(
+            serde_json::to_value(guests.status().await).unwrap(),
+            json!({ "revision": "g1", "refused": [], "allowed": [], "error": null })
+        );
+
+        // Off again: nothing but the removal.
+        guests.offer(json!({ "revision": "g2" })).await;
+        assert_eq!(nft.scripts()[1], REMOVAL);
+    }
+
+    /// Each block is a switch of its own.
+    #[tokio::test]
+    async fn blocks_only_what_is_switched_on() {
+        let nft = FakeNft::recording();
+        let guests = open(&node(&nft)).await;
+        guests.heard_from("198.51.100.4".parse().unwrap());
+
+        guests
+            .offer(json!({ "revision": "g1", "networks": [
+                { "bridge": "vmbr1", "block_tailscale": true },
+            ]}))
+            .await;
+        guests
+            .offer(json!({ "revision": "g2", "networks": [
+                { "bridge": "vmbr1", "block_node": true },
+            ]}))
+            .await;
+
+        let scripts = nft.scripts();
+        assert!(scripts[0].contains("tailscale") && !scripts[0].contains("chain input"));
+        assert!(!scripts[1].contains("tailscale") && scripts[1].contains("chain input"));
+        assert!(!scripts[1].contains("dnat") && !scripts[1].contains("zone"));
+    }
+
+    /// The panel can be a VM on the network it is about to block.
+    #[tokio::test]
+    async fn keeps_the_panels_own_way_in() {
+        let nft = FakeNft::recording();
+        let config = node(&nft);
+        let guests = open(&config).await;
+        let setting = json!({ "revision": "g1", "networks": [block("vmbr1")] });
+
+        // Which address that is, only a request can tell.
+        guests.offer(setting.clone()).await;
+        assert!(!nft.scripts()[0].contains("chain input"));
+        assert!(
+            guests.status().await.unwrap().refused[0]
+                .reason
+                .contains("address")
+        );
+        // Nor one that came through a proxy on the node.
+        guests.heard_from("127.0.0.1".parse().unwrap());
+        guests.settle(&mut *guests.state.lock().await).await;
+        assert!(!nft.scripts().last().unwrap().contains("chain input"));
+
+        guests.heard_from("10.30.10.7".parse().unwrap());
+        guests.settle(&mut *guests.state.lock().await).await;
+        let accept = "iifname \"vmbr1\" ip saddr { 10.30.10.7 } tcp dport { 2115, 8006 } accept";
+        assert!(nft.scripts().last().unwrap().contains(accept));
+        let status = guests.status().await.unwrap();
+        assert_eq!(status.refused, []);
+        assert_eq!(
+            status.allowed,
+            [Allowed {
+                bridge: "vmbr1".into(),
+                address: "10.30.10.7".parse().unwrap()
+            }]
+        );
+
+        // After a reboot the rules come before the panel's first request.
+        let again = open(&config).await;
+        again.settle(&mut *again.state.lock().await).await;
+        assert!(nft.scripts().last().unwrap().contains(accept));
+    }
+
+    /// The admin, the panel and the internet come in there.
+    #[tokio::test]
+    async fn never_blocks_the_nodes_ports_on_its_uplink() {
+        let nft = FakeNft::recording();
+        let guests = open(&node(&nft)).await;
+        guests.heard_from("198.51.100.4".parse().unwrap());
+
+        guests
+            .offer(json!({ "revision": "g1", "networks": [
+                block("vmbr0"), block("vmbr1"), block("vmbr1"), block("x\" accept; #"),
+            ]}))
+            .await;
+
+        let script = &nft.scripts()[0];
+        assert!(!script.contains("\"vmbr0\" meta l4proto"));
+        assert!(script.contains("\"vmbr1\" meta l4proto"));
+        assert!(!script.contains('#'));
+        let refused: Vec<_> = guests
+            .status()
+            .await
+            .unwrap()
+            .refused
+            .into_iter()
+            .map(|refused| refused.bridge)
+            .collect();
+        assert_eq!(refused, ["vmbr0", "vmbr1", "x\" accept; #"]);
+    }
+
+    #[tokio::test]
+    async fn leaves_the_cluster_its_network() {
+        let nft = FakeNft::recording();
+        std::fs::write(
+            nft.dir.path().join(".members"),
+            r#"{"nodename":"a","nodelist":{"a":{"id":1,"online":1,"ip":"10.0.0.10"},"b":{"id":2,"online":0,"ip":"10.0.0.11"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nft.dir.path().join("corosync.conf"),
+            "nodelist {\n  node {\n    name: b\n    ring0_addr: 10.30.10.9\n    ring1_addr: b.example.com\n  }\n}\n",
+        )
+        .unwrap();
+        let guests = open(&node(&nft)).await;
+        guests.heard_from("198.51.100.4".parse().unwrap());
+
+        guests
+            .offer(json!({ "revision": "g1", "networks": [block("vmbr1")] }))
+            .await;
+
+        assert!(
+            nft.scripts()[0]
+                .contains("iifname \"vmbr1\" ip saddr { 10.0.0.10, 10.0.0.11, 10.30.10.9 } accept")
+        );
+    }
+
+    #[tokio::test]
+    async fn puts_a_missing_table_back() {
+        let nft = FakeNft::recording();
+        let guests = open(&node(&nft)).await;
+        guests
+            .offer(json!({ "revision": "g1", "zone_firewall_bridges": true }))
+            .await;
+        let table = nft.dir.path().join(format!("table.{TABLE}"));
+
+        std::fs::write(&table, "").unwrap();
+        guests.settle(&mut *guests.state.lock().await).await;
+        assert_eq!(nft.scripts().len(), 1);
+
+        std::fs::remove_file(&table).unwrap();
+        guests.settle(&mut *guests.state.lock().await).await;
+        assert_eq!(nft.scripts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reports_a_ruleset_nft_refuses_and_a_setting_it_cannot_read() {
+        let nft = FakeNft::failing();
+        let guests = open(&node(&nft)).await;
+        guests
+            .offer(json!({ "revision": "g1", "zone_firewall_bridges": true }))
+            .await;
+        let status = guests.status().await.unwrap();
+        assert_eq!(status.revision.as_deref(), Some("g1"));
+        assert!(status.error.unwrap().contains("Could not process rule"));
+
+        guests.offer(json!({ "networks": "all" })).await;
+        assert!(
+            guests
+                .status()
+                .await
+                .unwrap()
+                .error
+                .unwrap()
+                .contains("not valid")
+        );
+    }
+
+    /// The admin's way out, on the node itself.
+    #[tokio::test]
+    async fn switching_it_off_removes_the_rules() {
+        let nft = FakeNft::recording();
+        let mut config = node(&nft);
+        open(&config)
+            .await
+            .offer(json!({ "revision": "g1", "zone_firewall_bridges": true }))
+            .await;
+
+        config.agent.guest_networks_enabled = false;
+        assert!(
+            GuestNetworks::open(Arc::new(config.clone()))
+                .await
+                .is_none()
+        );
+
+        assert_eq!(nft.scripts()[1], REMOVAL);
+        assert!(!Path::new(&config.agent.guest_networks_state_path).exists());
+    }
+
+    #[tokio::test]
+    async fn forgets_where_the_panel_used_to_be() {
+        let nft = FakeNft::recording();
+        let guests = open(&node(&nft)).await;
+        let (old, new) = ("10.30.10.7".parse().unwrap(), "10.30.10.8".parse().unwrap());
+        guests.heard_from(old);
+        guests.heard_from(new);
+        assert_eq!(guests.panel_addresses(), Some(vec![old, new]));
+
+        let later = Instant::now() + FORGET_AFTER + Duration::from_secs(1);
+        guests.panel.lock().unwrap().insert(new, later);
+        assert_eq!(guests.panel_addresses(), Some(vec![new]));
+    }
+}

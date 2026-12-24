@@ -8,7 +8,7 @@ mod snippets;
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{Path, State, WebSocketUpgrade, ws::WebSocket},
     http::{HeaderMap, StatusCode, header},
@@ -23,6 +23,7 @@ use crate::{
     config::{Config, Mode, Tls},
     console::{self, OpenSession, Sessions},
     error::{Error, Result},
+    guest_networks::GuestNetworks,
     panel::check_in::CheckIns,
     protocol::{
         PROTOCOL_MAX, PROTOCOL_MIN, ReplayGuard, SESSION_PROTOCOL_PREFIX, SchemaRequest,
@@ -32,6 +33,7 @@ use crate::{
         proxy::PveProxy,
         schema::{self, QemuCreateSchema},
     },
+    server::Peer,
     templates::{
         Job, Jobs,
         space::{self, Spaces},
@@ -50,6 +52,19 @@ pub(crate) struct AppState {
     sessions: Sessions,
     /// Asks the heartbeat task for one now.
     check_ins: CheckIns,
+    /// Has to know where the panel is.
+    guest_networks: Option<Arc<GuestNetworks>>,
+}
+
+impl AppState {
+    /// A request with a token only the panel can mint came from `peer`. Not
+    /// said of a console's or a download's: somebody else sends those.
+    fn heard_from_panel(&self, peer: Option<Extension<Peer>>) {
+        if let (Some(guest_networks), Some(Extension(Peer(address)))) = (&self.guest_networks, peer)
+        {
+            guest_networks.heard_from(address);
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +122,9 @@ pub const PORT_FORWARDS_CAPABILITY: &str = "networking.port_forwards";
 /// `address` only to an agent that reports this: an older one refuses the
 /// whole list over a field it doesn't know.
 pub const PORT_FORWARD_ADDRESS_CAPABILITY: &str = "networking.port_forwards.address";
+/// This node applies the `guest_networks` of a heartbeat reply: what guests on
+/// a bridge may reach on the node and its tailnet.
+pub const GUEST_NETWORKS_CAPABILITY: &str = "networking.guest_networks";
 pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// This build applies the settings the panel sends in its heartbeat reply, so
 /// the panel is free to send them. Reported by agents and relays alike, and in
@@ -202,6 +220,9 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
                 capabilities.push(PORT_FORWARDS_CAPABILITY);
                 capabilities.push(PORT_FORWARD_ADDRESS_CAPABILITY);
             }
+            if config.agent.guest_networks_enabled {
+                capabilities.push(GUEST_NETWORKS_CAPABILITY);
+            }
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
             capabilities.push(CHECK_IN_CAPABILITY);
             capabilities.push(PANEL_IDENTITY_CAPABILITY);
@@ -228,6 +249,7 @@ pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
         Arc::new(config),
         ReplayGuard::default(),
         CheckIns::channel().0,
+        None,
     )
 }
 
@@ -236,7 +258,12 @@ pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
 /// `serve` needs the registry itself — to clear scratch space left by a
 /// previous run before anything can queue new work — so the two are handed back
 /// together rather than the registry being buried in router state.
-pub fn build(config: Arc<Config>, replay: ReplayGuard, check_ins: CheckIns) -> (Router, Jobs) {
+pub fn build(
+    config: Arc<Config>,
+    replay: ReplayGuard,
+    check_ins: CheckIns,
+    guest_networks: Option<Arc<GuestNetworks>>,
+) -> (Router, Jobs) {
     let jobs = Jobs::new(Arc::clone(&config));
     let pve = match config.mode {
         Mode::Agent => PveProxy::new(&config.agent).unwrap_or_else(|error| {
@@ -287,6 +314,7 @@ pub fn build(config: Arc<Config>, replay: ReplayGuard, check_ins: CheckIns) -> (
             replay: Arc::new(replay),
             sessions: Sessions::default(),
             check_ins,
+            guest_networks,
         })
         .layer(tower_http::request_id::SetRequestIdLayer::new(
             axum::http::HeaderName::from_static("x-request-id"),
@@ -2933,6 +2961,55 @@ esac
         assert_eq!(node.nft.scripts().len(), 1);
     }
 
+    /// Only what the panel itself signed and sent says where the panel is.
+    #[tokio::test]
+    async fn remembers_where_the_panels_requests_come_from() {
+        let nft = FakeNft::recording();
+        let mut config = nft.config();
+        config.installation_id = "anchor_1".into();
+        config.secret = SECRET.into();
+        config.agent.guest_networks_state_path =
+            nft.dir.path().join("guests.json").display().to_string();
+        let config = Arc::new(config);
+        let guests = GuestNetworks::open(Arc::clone(&config)).await.unwrap();
+        let (router, _) = build(
+            config,
+            ReplayGuard::default(),
+            CheckIns::channel().0,
+            Some(Arc::clone(&guests)),
+        );
+        let from = |address: &str, mut request: Request<Body>| {
+            request
+                .extensions_mut()
+                .insert(Peer(address.parse().unwrap()));
+            request
+        };
+
+        let forged = put_forwards(
+            Some(port_forward_token(digest_of(FORWARDS), "anchor_2")),
+            FORWARDS,
+        );
+        assert_eq!(
+            status_of(router.clone(), from("10.98.0.9", forged)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_of(router, from("::ffff:10.98.0.7", signed_forwards(FORWARDS))).await,
+            StatusCode::OK
+        );
+        guests
+            .offer(json!({ "revision": "g1", "networks": [
+                { "bridge": "vmbr1", "block_node": true },
+            ]}))
+            .await;
+
+        let script = nft.scripts().pop().unwrap();
+        assert!(
+            script.contains("ip saddr { 10.98.0.7 } tcp dport"),
+            "{script}"
+        );
+    }
+
     fn check_in_request(claim: serde_json::Value, audience: &str) -> Request<Body> {
         let claims = json!({
             "iss": "https://panel.example.com",
@@ -2963,7 +3040,12 @@ esac
     async fn passes_a_check_in_to_the_heartbeat_and_its_outcome_back() {
         for mode in [Mode::Agent, Mode::Relay] {
             let (check_ins, mut requested) = CheckIns::channel();
-            let (router, _) = build(Arc::new(config(mode)), ReplayGuard::default(), check_ins);
+            let (router, _) = build(
+                Arc::new(config(mode)),
+                ReplayGuard::default(),
+                check_ins,
+                None,
+            );
             let seen = tokio::spawn(async move {
                 let first = requested.recv().await.unwrap();
                 let named = first.panel_url;

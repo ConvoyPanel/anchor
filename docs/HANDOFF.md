@@ -111,6 +111,12 @@ Rules are sorted by protocol, then port. An empty list produces only the first t
 
 Status codes: `401` for the token, `400` for a body that does not match its digest or is not a valid list, `409` when `agent.port_forwards_enabled` is off, `413` over 4 MiB, `500` when `nft` cannot be run, times out after 30 seconds or refuses the script (its stderr is in Anchor's log). The capability is `networking.port_forwards`, reported in `/api/v1/info` and the heartbeat.
 
+A forward is refused, by name in the reply, when its destination is not on a network attached to the node: the most specific route in `/proc/net/route` has to have no gateway, not be the default route, and lead to an Ethernet interface. So is one on a port that a NAT rule outside Anchor's tables takes (`nft -j list ruleset`, `iptables-nft-save` and `iptables-legacy-save`). Both apply to new forwards only.
+
+## Guest networks
+
+The heartbeat reply may carry `guest_networks` (capability `networking.guest_networks`): `{"revision", "resolver"?, "zone_firewall_bridges"?, "networks": [{"bridge", "block_node"?, "block_tailscale"?, "allow"?: [ip]}]}`. It is the whole setting every time; absent leaves things as they are, and no networks with no flags removes the table. The next heartbeat reports `{"guest_networks": {"revision", "refused": [{"bridge", "reason"}], "allowed": [{"bridge", "address"}], "error"}}`. `src/guest_networks.rs` renders the table `inet convoy_guest_networks` and works it out again every minute. It is in the reply rather than a request so that a panel that locked itself out can undo it. The address of every request with a panel-signed token (Proxmox proxy, port forwards, check-in) is remembered in `guest-networks.json` and kept open on the bridge it is on. Not yet exercised against a live node.
+
 The rules need the `nft_chain_nat`, `nft_nat` and `nft_fib_ipv4` modules. The unit loads them in an `ExecStartPre` that runs outside the sandbox, because `ProtectKernelModules=yes` stops Anchor from loading them. Not yet exercised against a live node.
 
 ## Current Implementation

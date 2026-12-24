@@ -115,6 +115,15 @@ nft_path = "/usr/sbin/nft"
 # a reboot.
 port_forwards_state_path = "/etc/anchor/port-forwards.json"
 
+# What guests on a bridge may reach on this node: the panel can block the
+# node's own ports and its Tailscale network there. Nothing is blocked until
+# the panel sends it. Anchor keeps the rules in the nftables table
+# `inet convoy_guest_networks`, and what the panel sent in
+# `guest_networks_state_path`. If they get in the way, set
+# `guest_networks_enabled = false` and restart Anchor, and it removes them.
+guest_networks_enabled = true
+guest_networks_state_path = "/etc/anchor/guest-networks.json"
+
 # Where `tls = "proxmox"` finds this node's certificate and key. Also where the
 # agent finds the certificate pveproxy serves, the only one it accepts from
 # `pve_api_url`.

@@ -35,6 +35,10 @@ pub struct Reply {
     /// for. Read apart from the rest, so a malformed one costs only itself.
     #[serde(default)]
     pub panel_identity: Option<serde_json::Value>,
+    /// What guests may reach on this node. Left as it is when absent. Read
+    /// apart as well.
+    #[serde(default)]
+    pub guest_networks: Option<serde_json::Value>,
 }
 
 impl Reply {
@@ -354,9 +358,7 @@ impl Settings {
             && let Err(error) =
                 tls::load_proxmox_certificate(Path::new(&candidate.agent.pve_local_dir)).await
         {
-            return self
-                .reject_for_now(offer.revision, error.to_string())
-                .await;
+            return self.reject_for_now(offer.revision, error.to_string()).await;
         }
 
         // Jobs and exports live in memory only, so a restart now would fail a

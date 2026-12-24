@@ -27,7 +27,12 @@ use std::{
 };
 
 use axum::{Router, serve::Listener};
-use hyper::server::conn::http1;
+use hyper::{
+    Request,
+    body::Incoming,
+    server::conn::http1,
+    service::{Service, service_fn},
+};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
@@ -273,6 +278,10 @@ pub async fn pause_after(error: &io::Error) {
     }
 }
 
+/// Who a request came from, as an extension of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Peer(pub IpAddr);
+
 /// Serve `router` on `listener` until `shutdown` resolves, then wait for the
 /// requests in flight. A connection that became a WebSocket is not waited
 /// for; it ends when the process does.
@@ -306,7 +315,11 @@ where
             () = &mut shutdown => break,
         };
 
-        let service = TowerToHyperService::new(router.clone());
+        let router = TowerToHyperService::new(router.clone());
+        let service = service_fn(move |mut request: Request<Incoming>| {
+            request.extensions_mut().insert(Peer(peer.ip()));
+            router.call(request)
+        });
         let mut signaled = signaled.clone();
         let open = connections.clone();
         tokio::spawn(async move {

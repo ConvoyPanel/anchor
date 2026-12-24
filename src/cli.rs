@@ -7,6 +7,7 @@ use tracing::info;
 use crate::{
     Error, Result, api,
     config::{Config, Mode, Tls},
+    guest_networks::GuestNetworks,
     panel::{
         check_in::CheckIns,
         enrollment, heartbeat, identity,
@@ -174,10 +175,12 @@ async fn serve(path: PathBuf) -> Result<()> {
 
     let config = Arc::new(config);
     let (check_ins, requested) = CheckIns::channel();
+    let guest_networks = GuestNetworks::open(Arc::clone(&config)).await;
     let (router, jobs) = api::build(
         Arc::clone(&config),
         ReplayGuard::from_environment(),
         check_ins,
+        guest_networks.clone(),
     );
     // Template jobs do not survive a restart, so a job directory still in the
     // scratch directory is an orphaned partial download on the dump volume.
@@ -197,6 +200,9 @@ async fn serve(path: PathBuf) -> Result<()> {
     // the ruleset. Put back in the background, so a failing `nft` never holds
     // up the listener, and kept there.
     let forwards = tokio::spawn(port_forwards::keep_applied(Arc::clone(&config)));
+    let blocks = guest_networks
+        .clone()
+        .map(|guest_networks| tokio::spawn(guest_networks.keep_applied()));
 
     let certificates = match &listener {
         Bound::Plain(_) => None,
@@ -209,13 +215,18 @@ async fn serve(path: PathBuf) -> Result<()> {
             .as_deref(),
     );
 
+    let node = heartbeat::Node {
+        certificates,
+        guest_networks,
+    };
+
     // The heartbeat only returns when the panel's settings need a restart.
     let settings = Settings::open(path, (*config).clone()).await;
     let (restart, restarting) = watch::channel(false);
     let heartbeat = tokio::spawn({
         let jobs = jobs.clone();
         async move {
-            heartbeat::run(settings, jobs, certificates, requested).await;
+            heartbeat::run(settings, jobs, node, requested).await;
             let _ = restart.send(true);
         }
     });
@@ -275,6 +286,9 @@ async fn serve(path: PathBuf) -> Result<()> {
     sweeper.abort();
     forwards.abort();
     unfinished.abort();
+    if let Some(blocks) = blocks {
+        blocks.abort();
+    }
 
     // Jobs outlive the listener. Their canceling is what lets vzdump and
     // qmrestore unlock and clean up before the process goes.
