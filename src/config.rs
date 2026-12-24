@@ -974,7 +974,8 @@ panel_url = "mailto:admin@example.com"
         assert!(!with_suffix(&path, ".tmp").exists());
     }
 
-    /// `/dev/full` takes no bytes, like a full disk.
+    /// `/dev/full` takes no bytes, like a full disk. Only root may change its
+    /// mode, so for anyone else the write fails one step earlier.
     #[tokio::test]
     async fn a_full_disk_keeps_the_file_that_was_there() {
         let dir = tempfile::tempdir().unwrap();
@@ -985,7 +986,13 @@ panel_url = "mailto:admin@example.com"
         let error = write_private(&path, b"secret = \"y\"").await.unwrap_err();
 
         assert!(
-            matches!(&error, Error::Io(error) if error.kind() == std::io::ErrorKind::StorageFull),
+            matches!(
+                &error,
+                Error::Io(error) if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::PermissionDenied
+                )
+            ),
             "{error}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"secret = \"x\"");
