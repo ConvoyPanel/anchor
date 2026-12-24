@@ -1,14 +1,14 @@
 use std::{
     ffi::OsStr,
     fmt,
+    io::Write,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     str::FromStr,
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use crate::{
@@ -485,29 +485,44 @@ impl Config {
 /// or the new ones and never half of either. The temporary is created `0600`
 /// rather than narrowed after the write, because the contents are a secret
 /// from the first byte.
+///
+/// Blocking calls on another thread rather than `tokio::fs::File`, whose
+/// `sync_all` waits for a pending write but doesn't return its error. On a
+/// full disk that would rename an empty file over the only copy of the
+/// installation's credentials.
 pub async fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
+    let path = path.to_path_buf();
+    let contents = contents.to_vec();
 
-    let temporary = with_suffix(path, ".tmp");
-    let mut file = tokio::fs::OpenOptions::new()
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temporary = with_suffix(&path, ".tmp");
+        let written =
+            write_synced(&temporary, &contents).and_then(|()| std::fs::rename(&temporary, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        written
+    })
+    .await
+    .map_err(|error| Error::Io(std::io::Error::other(error)))??;
+    Ok(())
+}
+
+fn write_synced(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&temporary)
-        .await?;
+        .open(path)?;
     // `mode` only applies to a file this call creates. A temporary left behind
     // by a crash keeps whatever it had.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .await?;
-    file.write_all(contents).await?;
-    file.sync_all().await?;
-    drop(file);
-
-    tokio::fs::rename(&temporary, path).await?;
-    Ok(())
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)?;
+    file.sync_all()
 }
 
 /// `path` with `suffix` added to its file name: `anchor.toml` becomes
@@ -826,6 +841,24 @@ panel_url = "mailto:admin@example.com"
             0o600
         );
         assert!(!with_suffix(&path, ".tmp").exists());
+    }
+
+    /// `/dev/full` takes no bytes, like a full disk.
+    #[tokio::test]
+    async fn a_full_disk_keeps_the_file_that_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchor.toml");
+        std::fs::write(&path, "secret = \"x\"").unwrap();
+        std::os::unix::fs::symlink("/dev/full", with_suffix(&path, ".tmp")).unwrap();
+
+        let error = write_private(&path, b"secret = \"y\"").await.unwrap_err();
+
+        assert!(
+            matches!(&error, Error::Io(error) if error.kind() == std::io::ErrorKind::StorageFull),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret = \"x\"");
+        assert!(!with_suffix(&path, ".tmp").is_symlink());
     }
 
     #[test]
