@@ -41,6 +41,13 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result
         None => None,
     };
 
+    let cut_off = state
+        .guest_networks
+        .as_ref()
+        .and_then(|guests| guests.exposed())
+        .map(|exposed| exposed.cut_off)
+        .unwrap_or_default();
+
     Ok(Json(Status {
         version: env!("CARGO_PKG_VERSION").into(),
         listening: config.listener(),
@@ -54,6 +61,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result
         proxmox,
         port_forwards: port_forwards.map(|(count, error)| PortForwards { count, error }),
         guest_networks,
+        cut_off,
     }))
 }
 

@@ -75,7 +75,7 @@ Port forwards: 3 applied
 Anchor 0.1.0-alpha.7
 ```
 
-`anchor status` asks the running service, so run it as root. It exits non-zero when something is wrong and names it: the service isn't running, the panel didn't answer the last heartbeat, a change from the panel couldn't be applied, or Proxmox refuses the API token. `anchor health` only checks that the service answers. `journalctl -u anchor` has the service's log, with the reason for every request that failed. For a relay in Docker, run `docker compose exec anchor anchor status`.
+`anchor status` asks the running service, so run it as root. It exits non-zero when something is wrong and names it: the service isn't running, the panel didn't answer the last heartbeat, a change from the panel couldn't be applied, or Proxmox refuses the API token. It also names a NAT rule without `-o` that keeps servers with the Proxmox firewall on from the internet. `anchor health` only checks that the service answers. `journalctl -u anchor` has the service's log, with the reason for every request that failed. For a relay in Docker, run `docker compose exec anchor anchor status`.
 
 `man anchor` describes the commands, and bash, zsh and fish complete them. On Debian, bash needs the `bash-completion` package for that.
 

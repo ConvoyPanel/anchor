@@ -252,6 +252,13 @@ impl GuestNetworks {
                     "a NAT rule lets this bridge's guests into the node's tailnet with the node's address, because it doesn't name the interface they leave by"
                 );
             }
+            for Exposed { bridge, rule } in &found.cut_off {
+                tracing::warn!(
+                    bridge,
+                    rule,
+                    "a NAT rule cuts this bridge's guests that have the Proxmox firewall on off from the internet, because it doesn't name the interface they leave by"
+                );
+            }
             for tunnel in found.tunnels.iter().flatten() {
                 tracing::warn!(
                     bridge = tunnel.bridge,
@@ -888,7 +895,7 @@ mod tests {
         };
         *guests.exposed.lock().unwrap() = Some(Exposure {
             tunnels: Some(vec![tunnel("vmbr1", "wg0"), tunnel("vmbr3", "wg0")]),
-            tailnet: None,
+            ..Exposure::default()
         });
 
         guests

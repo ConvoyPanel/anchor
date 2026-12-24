@@ -32,6 +32,9 @@ pub struct Status {
     pub proxmox: Option<Proxmox>,
     pub port_forwards: Option<PortForwards>,
     pub guest_networks: Option<guest_networks::Status>,
+    /// The bridges whose guests a NAT rule keeps from the internet.
+    #[serde(default)]
+    pub cut_off: Vec<guest_networks::Exposed>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -212,6 +215,13 @@ impl Status {
             }
         }
 
+        // The admin's own rule, and nothing Anchor does fails for it.
+        for guest_networks::Exposed { bridge, rule } in &self.cut_off {
+            lines.push(format!(
+                "NAT rules: servers on {bridge} with the Proxmox firewall on can't reach the internet, because `{rule}` doesn't name the interface they leave by. Add it, such as `-o vmbr0`"
+            ));
+        }
+
         let installed = env!("CARGO_PKG_VERSION");
         lines.push(if self.version == installed {
             format!("Anchor {installed}")
@@ -325,6 +335,7 @@ mod tests {
                 error: None,
             }),
             guest_networks: None,
+            cut_off: Vec::new(),
         }
     }
 
@@ -342,6 +353,23 @@ mod tests {
                 "Port forwards: 3 applied",
                 concat!("Anchor ", env!("CARGO_PKG_VERSION")),
             ]
+        );
+    }
+
+    #[test]
+    fn names_the_nat_rule_that_cuts_servers_off() {
+        let mut status = well();
+        status.cut_off = vec![guest_networks::Exposed {
+            bridge: "vmbr1".into(),
+            rule: "-A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE".into(),
+        }];
+
+        let (lines, healthy) = status.describe();
+
+        assert!(healthy);
+        assert_eq!(
+            lines[4],
+            "NAT rules: servers on vmbr1 with the Proxmox firewall on can't reach the internet, because `-A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE` doesn't name the interface they leave by. Add it, such as `-o vmbr0`"
         );
     }
 

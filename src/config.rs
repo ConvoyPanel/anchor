@@ -247,6 +247,10 @@ pub struct AgentConfig {
     pub proc_net_dir: String,
     #[serde(skip, default = "default_sys_net_dir")]
     pub sys_net_dir: String,
+    /// Whether what only crosses a bridge passes the iptables rules, as the
+    /// Proxmox firewall sets it.
+    #[serde(skip, default = "default_bridge_filter_path")]
+    pub bridge_filter_path: String,
     #[serde(skip, default = "default_ip_path")]
     pub ip_path: String,
     /// Where `vzdump` keeps its lock and a log of each guest's last backup.
@@ -320,6 +324,7 @@ impl Default for AgentConfig {
             guest_networks_state_path: default_guest_networks_state_path(),
             proc_net_dir: default_proc_net_dir(),
             sys_net_dir: default_sys_net_dir(),
+            bridge_filter_path: default_bridge_filter_path(),
             ip_path: default_ip_path(),
             vzdump_lock_path: default_vzdump_lock_path(),
             vzdump_log_dir: default_vzdump_log_dir(),
@@ -658,6 +663,10 @@ fn default_proc_net_dir() -> String {
 
 fn default_sys_net_dir() -> String {
     "/sys/class/net".into()
+}
+
+fn default_bridge_filter_path() -> String {
+    "/proc/sys/net/bridge/bridge-nf-call-iptables".into()
 }
 
 fn default_ip_path() -> String {

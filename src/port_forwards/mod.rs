@@ -608,8 +608,9 @@ pub(crate) mod testing {
             agent.proc_net_dir = self.dir.path().display().to_string();
             agent.sys_net_dir = self.dir.path().display().to_string();
             agent.pve_dir = self.dir.path().display().to_string();
+            agent.bridge_filter_path = self.tool("bridge-nf-call-iptables");
             agent.ip_path = self.dir.path().join("ip").display().to_string();
-            // Neither is there until a test writes it.
+            // Neither is there until a test writes it, like the one above.
             agent.iptables_nft_save_path = self.tool("iptables-nft-save");
             agent.iptables_legacy_save_path = self.tool("iptables-legacy-save");
         }

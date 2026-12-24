@@ -7,7 +7,7 @@
 
 use std::{net::Ipv4Addr, path::Path};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -23,8 +23,12 @@ const TAILNET: Network = (Ipv4Addr::new(100, 64, 0, 0), 10);
 
 const TAILSCALE: &str = "tailscale";
 
-/// A bridge whose guests leave through Tailscale's interface as the node.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+/// Any address out there.
+const INTERNET: Network = (Ipv4Addr::new(1, 1, 1, 1), 32);
+
+/// A bridge whose guests a NAT rule does something to that its admin didn't
+/// mean.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Exposed {
     pub bridge: String,
     /// The rule that does it, to be shown as it is.
@@ -41,11 +45,15 @@ pub struct ExposedTunnel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Exposure {
-    /// `None` when none was found, but not every rule could be read.
+    /// The bridges whose guests leave through Tailscale's interface as the
+    /// node. `None` when none was found, but not every rule could be read.
     pub tailnet: Option<Vec<Exposed>>,
     /// Without the tunnels guests may be meant to use. `None` when there is
     /// no telling.
     pub tunnels: Option<Vec<ExposedTunnel>>,
+    /// The bridges whose guests don't get out at all if they have the Proxmox
+    /// firewall on.
+    pub cut_off: Vec<Exposed>,
 }
 
 /// An interface that leads somewhere, and the networks there.
@@ -96,10 +104,12 @@ pub async fn read(agent: &AgentConfig) -> Exposure {
             tunnels.push(name);
         }
     }
-    if tailscale.is_none() && tunnels.is_empty() {
+    let firewalled = firewalled(agent, &names).await;
+    if tailscale.is_none() && tunnels.is_empty() && firewalled.is_empty() {
         return Exposure {
             tailnet: Some(Vec::new()),
             tunnels: Some(Vec::new()),
+            cut_off: Vec::new(),
         };
     }
 
@@ -114,6 +124,22 @@ pub async fn read(agent: &AgentConfig) -> Exposure {
     rules.extend(nftables(&nat.nftables));
     let routes = routes(proc_net).await;
     let bridges = guest_networks(&routes, interfaces);
+
+    // What such a guest sends passes the rules on its own bridge first, which
+    // has no address to give it.
+    let behind: Vec<_> = bridges
+        .iter()
+        .filter(|(bridge, _)| {
+            let bridge = bridge.split('.').next().unwrap_or(bridge);
+            firewalled.iter().any(|name| name == bridge)
+        })
+        .cloned()
+        .collect();
+    let way = Way {
+        interface: FIREWALL_BRIDGE.into(),
+        networks: vec![INTERNET],
+    };
+    let cut_off = exposed_to(&way, &behind, &rules);
 
     let tailnet: Vec<_> = tailscale
         .map(|interface| Way {
@@ -130,6 +156,7 @@ pub async fn read(agent: &AgentConfig) -> Exposure {
         return Exposure {
             tailnet,
             tunnels: None,
+            cut_off,
         };
     }
     let tables = match tunnels.is_empty() {
@@ -164,7 +191,38 @@ pub async fn read(agent: &AgentConfig) -> Exposure {
         }
     };
 
-    Exposure { tailnet, tunnels }
+    Exposure {
+        tailnet,
+        tunnels,
+        cut_off,
+    }
+}
+
+/// How Proxmox names the bridge between a guest that has its firewall on and
+/// the guest's own bridge, and that bridge's end of the link.
+const FIREWALL_BRIDGE: &str = "fwbr";
+const FIREWALL_PORT: &str = "fwpr";
+
+/// The bridges with guests that have the Proxmox firewall on, if frames that
+/// only cross a bridge pass the NAT rules here. They still do after the
+/// firewall is off again, until a reboot.
+async fn firewalled(agent: &AgentConfig, names: &[String]) -> Vec<String> {
+    let filtered = tokio::fs::read_to_string(&agent.bridge_filter_path).await;
+    if !filtered.is_ok_and(|filtered| filtered.trim() == "1") {
+        return Vec::new();
+    }
+
+    let mut bridges = Vec::new();
+    for name in names.iter().filter(|name| name.starts_with(FIREWALL_PORT)) {
+        let master = Path::new(&agent.sys_net_dir).join(name).join("master");
+        if let Ok(bridge) = tokio::fs::read_link(master).await
+            && let Some(bridge) = bridge.file_name()
+        {
+            bridges.push(bridge.to_string_lossy().into_owned());
+        }
+    }
+
+    bridges
 }
 
 /// Each bridge once, with the first rule that lets its guests out by `way`.
@@ -646,6 +704,59 @@ mod tests {
                 rule: "nftables table ip nat, chain post: ip saddr 10.30.0.0/16 masquerade".into(),
             }])
         );
+    }
+
+    /// One of vmbr1's guests has the Proxmox firewall on, and none of vmbr2's.
+    #[tokio::test]
+    async fn names_the_rule_that_cuts_guests_with_the_firewall_off() {
+        let nft = FakeNft::recording();
+        let config = nft.config();
+        let dir = nft.dir.path();
+        std::fs::write(
+            dir.join("route"),
+            format!("{ROUTES}vmbr2\t00141E0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"),
+        )
+        .unwrap();
+        for folder in ["vmbr1/bridge", "vmbr2/bridge", "fwpr101p0"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink("../vmbr1", dir.join("fwpr101p0/master")).unwrap();
+        let filtered = dir.join("bridge-nf-call-iptables");
+        std::fs::write(&filtered, "1\n").unwrap();
+
+        for (rule, cuts) in [
+            ("-A POSTROUTING -s 10.30.0.0/16 -j MASQUERADE", true),
+            (
+                "-A POSTROUTING -s 10.30.10.0/24 ! -d 10.30.10.0/24 -j MASQUERADE",
+                true,
+            ),
+            (
+                "-A POSTROUTING -s 10.30.10.0/24 ! -o vmbr1 -j MASQUERADE",
+                true,
+            ),
+            (
+                "-A POSTROUTING -s 10.30.10.0/24 -o vmbr0 -j MASQUERADE",
+                false,
+            ),
+            ("-A POSTROUTING -s 10.40.0.0/24 -j MASQUERADE", false),
+        ] {
+            nft.write_tool("iptables-nft-save", &format!("echo '{rule}'"));
+            let expected: Vec<_> = cuts
+                .then(|| Exposed {
+                    bridge: "vmbr1".into(),
+                    rule: rule.into(),
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(read(&config.agent).await.cut_off, expected, "{rule}");
+        }
+
+        nft.write_tool(
+            "iptables-nft-save",
+            "echo '-A POSTROUTING -s 10.30.0.0/16 -j MASQUERADE'",
+        );
+        std::fs::write(&filtered, "0\n").unwrap();
+        assert_eq!(read(&config.agent).await.cut_off, []);
     }
 
     /// Without CAP_NET_RAW `iptables-legacy-save` fails, and an empty list

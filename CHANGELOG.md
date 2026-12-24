@@ -36,7 +36,7 @@ a proxy on another machine needs `bind_address` first, see below.
 
 - **`anchor status`.** Shows the panel Anchor is enrolled at and when it last answered, the address Anchor listens on,
   whether Proxmox answers, the port forwards and the version. It exits non-zero and says what is wrong when something
-  is.
+  is. It also names a NAT rule without `-o` that keeps servers with the Proxmox firewall on from the internet.
 - **A man page and tab completion.** `man anchor` describes each command, and bash, zsh and fish complete them.
 - **Guests can be kept off the node and its tailnet.** The panel can send which bridges to block, separately for the
   node's own ports and for Tailscale. The Tailscale block also holds when a NAT rule on the node gives guests the
