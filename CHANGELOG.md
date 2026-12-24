@@ -24,7 +24,8 @@ a proxy on another machine needs `bind_address` first, see below.
 - **A public certificate counts only for the node's name.** Relays and migrations took any certificate the cluster CA
   or a public CA signed. A public one now has to name the host in the address. The agent shows its uploaded or ACME
   certificate only to clients that ask for a name in it, and Proxmox's own to the rest, so an expired one doesn't cut
-  the node off.
+  the node off. One from a company's CA isn't shown any more. If a node has an agent URL override and the panel
+  verified it by such a certificate, update the panel before Anchor.
 - **Without HTTPS, the agent listens on 127.0.0.1.** With `tls = "off"` it did what `listen_addr` said, and could
   serve plain HTTP on every address. Before updating a node whose proxy runs on another machine, set `bind_address`
   under `[agent]` to the address the proxy connects to. Relays don't change.
