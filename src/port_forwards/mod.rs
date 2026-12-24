@@ -321,8 +321,18 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// anyone running `nft flush ruleset` by hand. The forwards would then stay
 /// gone until the panel next changed them. So every [`CHECK_INTERVAL`] the
 /// table is looked for, and the saved set applied again when it is missing.
+///
+/// Where the admin switched port forwards off, the table is removed instead.
 pub async fn keep_applied(config: Arc<Config>) {
-    if config.mode != Mode::Agent || !config.agent.port_forwards_enabled {
+    if config.mode != Mode::Agent {
+        return;
+    }
+    if !config.agent.port_forwards_enabled {
+        match switch_off(&config.agent).await {
+            Ok(true) => tracing::info!("port forwards are switched off; removed their rules"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "could not remove the rules of port forwards"),
+        }
         return;
     }
 
@@ -351,6 +361,19 @@ pub async fn keep_applied(config: Arc<Config>) {
             Err(_) => {}
         }
     }
+}
+
+/// Remove the table. The saved set stays for when port forwards are switched
+/// on again: the panel sends its own only when something in it changes.
+async fn switch_off(agent: &AgentConfig) -> Result<bool> {
+    let _applying = APPLYING.lock().await;
+
+    if !table_present(&agent.nft_path, "ip", TABLE).await? {
+        return Ok(false);
+    }
+    apply(agent, &PortForwards(Vec::new())).await?;
+
+    Ok(true)
 }
 
 /// Apply the saved set if the table is missing. `Some` with the number of
@@ -1003,6 +1026,25 @@ mod tests {
         std::fs::write(nft.dir.path().join("table"), b"").unwrap();
         assert_eq!(reconcile(&nft.config()).await.unwrap(), None);
         assert_eq!(nft.scripts().len(), 1);
+    }
+
+    /// The admin's way out, on the node itself.
+    #[tokio::test]
+    async fn switching_port_forwards_off_removes_the_table() {
+        let nft = FakeNft::recording();
+        let body = br#"{"forwards":[{"protocol":"tcp","port":20022,"destination":"10.98.0.5","destination_port":22}]}"#;
+        save(&nft, body);
+        let mut config = nft.config();
+        config.agent.port_forwards_enabled = false;
+        let config = Arc::new(config);
+
+        keep_applied(Arc::clone(&config)).await;
+        assert!(nft.scripts().is_empty());
+
+        std::fs::write(nft.dir.path().join("table"), b"").unwrap();
+        keep_applied(config).await;
+        assert_eq!(nft.scripts(), [PortForwards(Vec::new()).render()]);
+        assert_eq!(std::fs::read(nft.state_path()).unwrap(), body);
     }
 
     #[tokio::test]

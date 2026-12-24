@@ -202,7 +202,7 @@ A forward answers on every address of the node, unless the panel names the addre
 
 The rules live in the kernel and are lost on reboot. Anchor saves the last list to `/etc/anchor/port-forwards.json` and applies it again when it starts. If that fails, Anchor logs the error and starts anyway.
 
-The rules need the `nft_chain_nat`, `nft_nat`, `nft_fib_ipv4` and, for guest networks, `nft_ct` kernel modules. The systemd unit loads them with `modprobe` before Anchor starts. To turn port forwards off, set `port_forwards_enabled = false` under `[agent]` in `anchor.toml`.
+The rules need the `nft_chain_nat`, `nft_nat`, `nft_fib_ipv4` and, for guest networks, `nft_ct` kernel modules. The systemd unit loads them with `modprobe` before Anchor starts. To turn port forwards off, set `port_forwards_enabled = false` under `[agent]` in `anchor.toml` and run `systemctl restart anchor`. Anchor removes its rules and keeps the list for when you turn them on again.
 
 ## Guest networks
 
