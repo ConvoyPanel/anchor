@@ -1,0 +1,233 @@
+#compdef anchor
+
+autoload -U is-at-least
+
+_anchor() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+":: :_anchor_commands" \
+"*::: :->anchor" \
+&& ret=0
+    case $state in
+    (anchor)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:anchor-command-$line[1]:"
+        case $line[1] in
+            (serve)
+_arguments "${_arguments_options[@]}" : \
+'-c+[Anchor'\''s configuration file]:CONFIG:_files' \
+'--config=[Anchor'\''s configuration file]:CONFIG:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(enroll)
+_arguments "${_arguments_options[@]}" : \
+'--panel-url=[The panel'\''s address, as you open it in a browser]:URL:_default' \
+'--token=[The token in the command Convoy shows. It works once and expires]:TOKEN:_default' \
+'--mode=[What this machine is\: a Proxmox node (agent), or a relay for consoles]:MODE:(agent relay)' \
+'-c+[Where to write the configuration]:CONFIG:_files' \
+'--config=[Where to write the configuration]:CONFIG:_files' \
+'--panel-key=[The fingerprint of the panel'\''s key, as Convoy'\''s command and \`convoy panel-key\` on the panel give it. Every reply from the panel has to be signed with this key. \`first-use\` takes the key the panel presents, for a link that never leaves the host]:sha256:<hex>|first-use:_default' \
+'--panel-tls-sha256=[Deprecated, replaced by --panel-key\: the SHA-256 of a panel certificate no public CA issued]:PANEL_TLS_SHA256:_default' \
+'--bind-address=[Listen only on this address of the node, such as its Tailscale address, instead of on every address. The panel has to reach the node there. Written as \`agent.bind_address\`, which the panel never changes and enrolling again keeps]:IP:_default' \
+'--insecure-skip-tls-verify[Accept any certificate from the panel. Anyone on the network path can then read the token, the installation secret in the panel'\''s reply, and all later traffic. Replies still have to be signed with the panel'\''s key]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(pin-panel-key)
+_arguments "${_arguments_options[@]}" : \
+'-c+[Anchor'\''s configuration file]:CONFIG:_files' \
+'--config=[Anchor'\''s configuration file]:CONFIG:_files' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':key -- `sha256\:<64 hex digits>`, as `convoy panel-key` prints it on the panel, or `first-use` to take the key the panel presents when none is pinned yet:_default' \
+&& ret=0
+;;
+(validate)
+_arguments "${_arguments_options[@]}" : \
+'-c+[Anchor'\''s configuration file]:CONFIG:_files' \
+'--config=[Anchor'\''s configuration file]:CONFIG:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+'-c+[Anchor'\''s configuration file]:CONFIG:_files' \
+'--config=[Anchor'\''s configuration file]:CONFIG:_files' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(health)
+_arguments "${_arguments_options[@]}" : \
+'-c+[Anchor'\''s configuration file]:CONFIG:_files' \
+'--config=[Anchor'\''s configuration file]:CONFIG:_files' \
+'(-c --config)--url=[Ask at this address instead, without reading the configuration]:URL:_default' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_anchor__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:anchor-help-command-$line[1]:"
+        case $line[1] in
+            (serve)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(enroll)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pin-panel-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(validate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(health)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+}
+
+(( $+functions[_anchor_commands] )) ||
+_anchor_commands() {
+    local commands; commands=(
+'serve:Run Anchor. anchor.service does this' \
+'enroll:Connect this machine to a panel' \
+'pin-panel-key:Trust the panel'\''s key on a machine that is already connected' \
+'validate:Check the configuration file without starting Anchor' \
+'status:Show how the Anchor on this machine is doing' \
+'health:Check that Anchor is running and answers' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'anchor commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__enroll_commands] )) ||
+_anchor__subcmd__enroll_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor enroll commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__health_commands] )) ||
+_anchor__subcmd__health_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor health commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help_commands] )) ||
+_anchor__subcmd__help_commands() {
+    local commands; commands=(
+'serve:Run Anchor. anchor.service does this' \
+'enroll:Connect this machine to a panel' \
+'pin-panel-key:Trust the panel'\''s key on a machine that is already connected' \
+'validate:Check the configuration file without starting Anchor' \
+'status:Show how the Anchor on this machine is doing' \
+'health:Check that Anchor is running and answers' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'anchor help commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help__subcmd__enroll_commands] )) ||
+_anchor__subcmd__help__subcmd__enroll_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor help enroll commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help__subcmd__health_commands] )) ||
+_anchor__subcmd__help__subcmd__health_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor help health commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help__subcmd__help_commands] )) ||
+_anchor__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor help help commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help__subcmd__pin-panel-key_commands] )) ||
+_anchor__subcmd__help__subcmd__pin-panel-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor help pin-panel-key commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help__subcmd__serve_commands] )) ||
+_anchor__subcmd__help__subcmd__serve_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor help serve commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help__subcmd__status_commands] )) ||
+_anchor__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor help status commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__help__subcmd__validate_commands] )) ||
+_anchor__subcmd__help__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor help validate commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__pin-panel-key_commands] )) ||
+_anchor__subcmd__pin-panel-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor pin-panel-key commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__serve_commands] )) ||
+_anchor__subcmd__serve_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor serve commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__status_commands] )) ||
+_anchor__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor status commands' commands "$@"
+}
+(( $+functions[_anchor__subcmd__validate_commands] )) ||
+_anchor__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'anchor validate commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_anchor" ]; then
+    _anchor "$@"
+else
+    compdef _anchor anchor
+fi

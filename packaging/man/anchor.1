@@ -1,0 +1,38 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH anchor 1   
+.SH NAME
+anchor \- Connects this machine to a Convoy panel
+.SH SYNOPSIS
+\fBanchor\fR [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+.SH DESCRIPTION
+Anchor connects this machine to a Convoy panel. On a Proxmox node it is the agent the panel manages the node through. On any other machine it is a relay that carries consoles.
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH SUBCOMMANDS
+.TP
+anchor\-serve(1)
+Run Anchor. anchor.service does this
+.TP
+anchor\-enroll(1)
+Connect this machine to a panel
+.TP
+anchor\-pin\-panel\-key(1)
+Trust the panel\*(Aqs key on a machine that is already connected
+.TP
+anchor\-validate(1)
+Check the configuration file without starting Anchor
+.TP
+anchor\-status(1)
+Show how the Anchor on this machine is doing
+.TP
+anchor\-health(1)
+Check that Anchor is running and answers
+.SH NOTES
+To connect a machine, run the `anchor enroll` command Convoy shows when you add a node or a relay.
+`anchor status` shows whether it works. The service is anchor.service, and its log is `journalctl \-u anchor`.

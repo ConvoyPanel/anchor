@@ -1,0 +1,18 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH anchor-status 1   
+.SH NAME
+anchor\-status \- Show how the Anchor on this machine is doing
+.SH SYNOPSIS
+\fBanchor status\fR [\fB\-c\fR|\fB\-\-config\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Show how the Anchor on this machine is doing.
+.PP
+The panel it is enrolled at and when that last answered, the address it listens on, whether Proxmox answers it, the port forwards, and the version. Exits non\-zero when something is wrong.
+.SH OPTIONS
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fI<CONFIG>\fR [default: /etc/anchor/anchor.toml]
+Anchor\*(Aqs configuration file
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)

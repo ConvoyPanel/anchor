@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH anchor-pin-panel-key 1   
+.SH NAME
+anchor\-pin\-panel\-key \- Trust the panel\*(Aqs key on a machine that is already connected
+.SH SYNOPSIS
+\fBanchor pin\-panel\-key\fR [\fB\-c\fR|\fB\-\-config\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIsha256:<hex>|first\-use\fR> 
+.SH DESCRIPTION
+Trust the panel\*(Aqs key on a machine that is already connected.
+.PP
+For a node enrolled before panels had a key, or after the panel\*(Aqs key was replaced. Needs no token. Anchor uses the key from its next heartbeat, without a restart.
+.SH OPTIONS
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fI<CONFIG>\fR [default: /etc/anchor/anchor.toml]
+Anchor\*(Aqs configuration file
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+<\fIsha256:<hex>|first\-use\fR>
+`sha256:<64 hex digits>`, as `convoy panel\-key` prints it on the panel, or `first\-use` to take the key the panel presents when none is pinned yet

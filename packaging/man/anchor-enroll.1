@@ -1,0 +1,58 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH anchor-enroll 1   
+.SH NAME
+anchor\-enroll \- Connect this machine to a panel
+.SH SYNOPSIS
+\fBanchor enroll\fR [\fB\-\-mode\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-panel\-key\fR] [\fB\-\-insecure\-skip\-tls\-verify\fR] [\fB\-\-bind\-address\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-panel\-url\fR> <\fB\-\-token\fR> 
+.SH DESCRIPTION
+Connect this machine to a panel.
+.PP
+Trades the token for this machine\*(Aqs own credentials, writes them to the configuration file, and starts Anchor. Run it again with a new token to connect to another panel or to replace the credentials. The settings under [agent] in the file are kept.
+.SH OPTIONS
+.TP
+\fB\-\-panel\-url\fR \fI<URL>\fR
+The panel\*(Aqs address, as you open it in a browser
+.TP
+\fB\-\-token\fR \fI<TOKEN>\fR
+The token in the command Convoy shows. It works once and expires
+.TP
+\fB\-\-mode\fR \fI<MODE>\fR [default: agent]
+What this machine is: a Proxmox node (agent), or a relay for consoles
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+agent
+.IP \(bu 2
+relay
+.RE
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fI<CONFIG>\fR [default: /etc/anchor/anchor.toml]
+Where to write the configuration
+.TP
+\fB\-\-panel\-key\fR \fI<sha256:<hex>|first\-use>\fR
+The fingerprint of the panel\*(Aqs key, as Convoy\*(Aqs command and `convoy panel\-key` on the panel give it. Every reply from the panel has to be signed with this key. `first\-use` takes the key the panel presents, for a link that never leaves the host
+.TP
+\fB\-\-insecure\-skip\-tls\-verify\fR
+Accept any certificate from the panel. Anyone on the network path can then read the token, the installation secret in the panel\*(Aqs reply, and all later traffic. Replies still have to be signed with the panel\*(Aqs key
+.TP
+\fB\-\-bind\-address\fR \fI<IP>\fR
+Listen only on this address of the node, such as its Tailscale address, instead of on every address. The panel has to reach the node there. Written as `agent.bind_address`, which the panel never changes and enrolling again keeps
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH NOTES
+Examples:
+  Connect a Proxmox node. Convoy shows this command, filled in, when you add a
+  node and on the node\*(Aqs Settings page:
+    anchor enroll \-\-panel\-url https://panel.example.com \\
+      \-\-token \*(Aqthe token from Convoy\*(Aq \-\-panel\-key sha256:<64 hex digits>
+
+  Connect a node the panel reaches over Tailscale only:
+    anchor enroll \-\-bind\-address 100.64.0.7 \-\-panel\-url ... \-\-token ... \-\-panel\-key ...
+
+  Connect a relay, on a machine that isn\*(Aqt a Proxmox node:
+    anchor enroll \-\-mode relay \-\-panel\-url ... \-\-token ... \-\-panel\-key ...

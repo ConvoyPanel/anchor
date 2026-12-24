@@ -1,0 +1,16 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH anchor-validate 1   
+.SH NAME
+anchor\-validate \- Check the configuration file without starting Anchor
+.SH SYNOPSIS
+\fBanchor validate\fR [\fB\-c\fR|\fB\-\-config\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Check the configuration file without starting Anchor
+.SH OPTIONS
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fI<CONFIG>\fR [default: /etc/anchor/anchor.toml]
+Anchor\*(Aqs configuration file
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

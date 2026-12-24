@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH anchor-health 1   
+.SH NAME
+anchor\-health \- Check that Anchor is running and answers
+.SH SYNOPSIS
+\fBanchor health\fR [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-url\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Check that Anchor is running and answers.
+.PP
+Asks it at the address in the configuration file, over HTTPS if it serves that. Exits non\-zero when it doesn\*(Aqt answer.
+.SH OPTIONS
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fI<CONFIG>\fR [default: /etc/anchor/anchor.toml]
+Anchor\*(Aqs configuration file
+.TP
+\fB\-\-url\fR \fI<URL>\fR
+Ask at this address instead, without reading the configuration
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)

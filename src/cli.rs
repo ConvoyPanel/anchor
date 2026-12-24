@@ -524,6 +524,11 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use clap::CommandFactory;
+    use clap_complete::Shell;
+
     use super::*;
     use crate::{
         panel::settings::{previous_path, rejected_path, testing::config},
@@ -532,8 +537,6 @@ mod tests {
 
     #[test]
     fn the_command_line_is_consistent() {
-        use clap::CommandFactory;
-
         Cli::command().debug_assert();
     }
 
@@ -556,6 +559,97 @@ mod tests {
 
         assert_eq!(enrollment_token(" abc\n").unwrap(), "abc");
         assert!(enrollment_token(" ").is_err());
+    }
+
+    /// The man page of `command` and of each of its own, by file name.
+    fn man_pages(command: &clap::Command, pages: &mut BTreeMap<String, Vec<u8>>) {
+        for subcommand in command.get_subcommands().filter(|one| !one.is_hide_set()) {
+            man_pages(subcommand, pages);
+        }
+
+        // Without the version, or a release would change every page.
+        let page = clap_mangen::Man::new(command.clone().version(None::<&'static str>)).source("");
+        let mut text = Vec::new();
+        page.render(&mut text).unwrap();
+        let text = String::from_utf8(text)
+            .unwrap()
+            .replace(".SH EXTRA\n", ".SH NOTES\n");
+        pages.insert(format!("man/{}", page.get_filename()), text.into());
+    }
+
+    /// The package has a man page for each command, and completions for three
+    /// shells. This writes them again when the command line changed, and fails
+    /// so that they are committed with it.
+    #[test]
+    fn the_man_pages_and_completions_are_up_to_date() {
+        let mut command = Cli::command().disable_help_subcommand(true);
+        command.build();
+        let mut expected = BTreeMap::new();
+        man_pages(&command, &mut expected);
+        for (shell, name) in [
+            (Shell::Bash, "completions/anchor.bash"),
+            (Shell::Fish, "completions/anchor.fish"),
+            (Shell::Zsh, "completions/_anchor"),
+        ] {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "anchor", &mut script);
+            expected.insert(name.to_owned(), script);
+        }
+
+        let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging");
+        let mut stale = Vec::new();
+        for (name, contents) in &expected {
+            let path = packaging.join(name);
+            if std::fs::read(&path).ok().as_ref() != Some(contents) {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, contents).unwrap();
+                stale.push(name.clone());
+            }
+        }
+        for folder in ["man", "completions"] {
+            for entry in std::fs::read_dir(packaging.join(folder)).unwrap() {
+                let entry = entry.unwrap();
+                let name = format!("{folder}/{}", entry.file_name().to_string_lossy());
+                if !expected.contains_key(&name) {
+                    std::fs::remove_file(entry.path()).unwrap();
+                    stale.push(name);
+                }
+            }
+        }
+
+        assert!(
+            stale.is_empty(),
+            "written again, commit them: {}",
+            stale.join(", ")
+        );
+    }
+
+    /// `cargo deb` only runs for a release.
+    #[test]
+    fn everything_the_package_takes_from_the_repository_is_there() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+        let assets = manifest["package"]["metadata"]["deb"]["assets"]
+            .as_array()
+            .unwrap();
+
+        for asset in assets {
+            let source = asset[0].as_str().unwrap();
+            if source.starts_with("target/") {
+                continue;
+            }
+            let source = root.join(source);
+            let there = match source.file_name().and_then(|name| name.to_str()) {
+                Some(name) if name.starts_with('*') => source
+                    .parent()
+                    .unwrap()
+                    .read_dir()
+                    .is_ok_and(|mut entries| entries.next().is_some()),
+                _ => source.is_file(),
+            };
+            assert!(there, "{}", source.display());
+        }
     }
 
     /// Over HTTPS with the node's certificate, which nothing else on the host
