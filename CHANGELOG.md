@@ -48,8 +48,9 @@ a proxy on another machine needs `bind_address` first, see below.
   `-o vmbr0` lets that bridge's guests reach the node's tailnet with the node's address. Anchor logs such a rule and
   reports it to the panel.
 - **Separated servers can't reach each other through the node.** With port isolation on, a guest could still send
-  another one's traffic to the node, which routed it back into the same bridge. The panel can have Anchor drop it.
-  Port forwards still work. The capability is `networking.guest_networks.isolate`.
+  another one's traffic to the node, which routed it back into the same bridge. The panel can have Anchor drop it,
+  except on the bridge with the node's default route. Port forwards still work. The capability is
+  `networking.guest_networks.isolate`.
 - **The same for WireGuard, ZeroTier and OpenVPN tunnels.** A NAT rule without `-o` lets guests into those as well.
   Anchor reports it, and blocks it if the panel asks. It leaves a tunnel alone that has a default route, a routing
   table of its own or a firewall rule that names it. The capability is `networking.guest_networks.tunnels`.

@@ -247,8 +247,10 @@ pub struct TableRoute {
     pub interface: String,
     /// The length of the network it is for, 0 for a default route.
     pub length: u8,
-    pub gateway: Option<IpAddr>,
     pub in_main_table: bool,
+    /// The kernel took it from a router advertisement, which a guest can send
+    /// as well.
+    pub advertised: bool,
 }
 
 /// Every route on this node, but for its own addresses' ones.
@@ -288,10 +290,8 @@ fn table_routes(entry: &Value, whole: u8) -> Vec<TableRoute> {
             Some(TableRoute {
                 interface: way["dev"].as_str()?.to_owned(),
                 length,
-                gateway: way["gateway"]
-                    .as_str()
-                    .and_then(|gateway| gateway.parse().ok()),
                 in_main_table: table.is_none_or(|table| table == "main"),
+                advertised: entry["protocol"] == "ra",
             })
         })
         .collect()
@@ -407,6 +407,7 @@ mod tests {
             {"dst":"203.0.113.7","dev":"vmbr0","scope":"link","flags":[]},
             {"type":"local","dst":"10.0.0.10","dev":"vmbr0","table":"local","flags":[]},
             {"type":"unreachable","dst":"10.9.0.0/16","flags":[]},
+            {"dst":"default","gateway":"fe80::2","dev":"vmbr1","protocol":"ra","flags":[]},
             {"dst":"10.60.0.0/16","flags":[],"nexthops":[
                 {"gateway":"10.0.0.2","dev":"vmbr0","weight":1,"flags":[]},
                 {"dev":"tun0","weight":1,"flags":[]},
@@ -418,28 +419,23 @@ mod tests {
             .unwrap()
             .iter()
             .flat_map(|entry| table_routes(entry, 32))
-            .map(|route| {
-                let gateway = route.gateway.map(|gateway| gateway.to_string());
-                (route.interface, route.length, gateway, route.in_main_table)
-            })
             .collect();
-        let route = |interface: &str, length, gateway: Option<&str>, main| {
-            (
-                interface.to_owned(),
-                length,
-                gateway.map(str::to_owned),
-                main,
-            )
+        let route = |interface: &str, length, in_main_table, advertised| TableRoute {
+            interface: interface.to_owned(),
+            length,
+            in_main_table,
+            advertised,
         };
         assert_eq!(
             routes,
             [
-                route("vmbr0", 0, Some("10.0.0.1"), true),
-                route("wg0", 0, None, false),
-                route("wg1", 16, None, true),
-                route("vmbr0", 32, None, true),
-                route("vmbr0", 16, Some("10.0.0.2"), true),
-                route("tun0", 16, None, true),
+                route("vmbr0", 0, true, false),
+                route("wg0", 0, false, false),
+                route("wg1", 16, true, false),
+                route("vmbr0", 32, true, false),
+                route("vmbr1", 0, true, true),
+                route("vmbr0", 16, true, false),
+                route("tun0", 16, true, false),
             ]
         );
     }

@@ -437,18 +437,11 @@ struct Host {
     /// one of them to a rule would cost the cluster its quorum.
     cluster: Result<Cluster, String>,
     /// For the bridges whose guests are kept apart: the hardware address the
-    /// node has there, or why there is no telling what it routes.
-    isolated: HashMap<String, Result<Routed, String>>,
+    /// node has there, or why they can't be.
+    isolated: HashMap<String, Result<String, String>>,
     /// The tunnels guests get into by accident. `None` when there is no
     /// telling.
     tunnels: Option<Vec<ExposedTunnel>>,
-}
-
-/// How the node routes on one bridge.
-struct Routed {
-    hardware_address: String,
-    /// Where its default routes go by way of this bridge.
-    gateways: Vec<IpAddr>,
 }
 
 struct Plan {
@@ -515,7 +508,9 @@ impl Host {
             }
             if network.isolate_guests {
                 match self.isolated.get(bridge) {
-                    Some(Ok(routed)) => isolate(&mut forward, bridge, routed),
+                    Some(Ok(hardware_address)) => {
+                        isolate(&mut forward, bridge, hardware_address);
+                    }
                     Some(Err(reason)) => refuse(
                         bridge,
                         format!(
@@ -647,7 +642,7 @@ impl Host {
     }
 }
 
-async fn isolated(agent: &AgentConfig, wanted: &Wanted) -> HashMap<String, Result<Routed, String>> {
+async fn isolated(agent: &AgentConfig, wanted: &Wanted) -> HashMap<String, Result<String, String>> {
     let bridges: Vec<_> = wanted
         .networks
         .iter()
@@ -662,32 +657,30 @@ async fn isolated(agent: &AgentConfig, wanted: &Wanted) -> HashMap<String, Resul
     let mut isolated = HashMap::new();
     for bridge in bridges {
         let address = Path::new(&agent.sys_net_dir).join(&bridge).join("address");
-        let routed = match (tokio::fs::read_to_string(address).await, &routes) {
+        let hardware_address = match (tokio::fs::read_to_string(address).await, &routes) {
             (Err(_), _) => Err("it has no interface with this name".to_owned()),
             (_, Err(error)) => Err(format!("could not read its routes: {error}")),
-            (Ok(address), Ok(routes)) if is_hardware_address(address.trim()) => Ok(Routed {
-                hardware_address: address.trim().to_owned(),
-                gateways: default_gateways(routes, &bridge),
-            }),
+            (_, Ok(routes)) if has_default_route(routes, &bridge) => Err(
+                "the node's default route is on the same bridge, so a block would also drop connections from the internet to them".to_owned(),
+            ),
+            (Ok(address), _) if is_hardware_address(address.trim()) => {
+                Ok(address.trim().to_owned())
+            }
             (Ok(_), _) => Err("the interface has no hardware address".to_owned()),
         };
-        isolated.insert(bridge, routed);
+        isolated.insert(bridge, hardware_address);
     }
 
     isolated
 }
 
-fn default_gateways(routes: &[TableRoute], bridge: &str) -> Vec<IpAddr> {
-    let mut gateways: Vec<_> = routes
+/// Of either family and in any table, or half of one: what comes from a router there and what
+/// guests send each other go the same way. An advertised one doesn't count, or
+/// a guest could end the separation by calling itself a router.
+fn has_default_route(routes: &[TableRoute], bridge: &str) -> bool {
+    routes
         .iter()
-        .filter(|route| route.length == 0 && route.interface == bridge)
-        .filter_map(|route| route.gateway)
-        .collect();
-    // The same one can be in several tables.
-    gateways.sort();
-    gateways.dedup();
-
-    gateways
+        .any(|route| route.length <= 1 && route.interface == bridge && !route.advertised)
 }
 
 /// Drop what the node would route from `bridge` back into it.
@@ -695,21 +688,11 @@ fn default_gateways(routes: &[TableRoute], bridge: &str) -> Vec<IpAddr> {
 /// With the Proxmox firewall on, what guests send each other or the internet
 /// across the bridge comes through this hook as well, with the same two
 /// interfaces. Only what is sent to the node's own hardware address is routed.
-fn isolate(forward: &mut String, bridge: &str, routed: &Routed) {
+fn isolate(forward: &mut String, bridge: &str, hardware_address: &str) {
     let back = way(bridge, bridge);
     // A port forward is open to everybody.
     let _ = writeln!(forward, "        {back} ct status dnat accept");
-    // Guests next to the node's router, with the node as their gateway.
-    for (family, gateways) in by_family(routed.gateways.iter()) {
-        let _ = writeln!(
-            forward,
-            "        {back} rt {family} nexthop {{ {gateways} }} accept"
-        );
-    }
-    drop_new(
-        forward,
-        &format!("{back} ether daddr {}", routed.hardware_address),
-    );
+    drop_new(forward, &format!("{back} ether daddr {hardware_address}"));
 }
 
 /// What comes in on `from` and is about to leave by `to`.
@@ -959,9 +942,12 @@ mod tests {
         let nft = FakeNft::recording();
         let config = node(&nft);
         let dir = nft.dir.path();
-        std::fs::create_dir(dir.join("vmbr0")).unwrap();
-        std::fs::write(dir.join("vmbr0/address"), "52:54:00:00:00:10\n").unwrap();
+        // vmbr0 has the way out over IPv4, and vmbr3 the one over IPv6.
         std::fs::write(dir.join("vmbr1/address"), "52:54:00:00:00:11\n").unwrap();
+        for bridge in ["vmbr0", "vmbr3"] {
+            std::fs::create_dir(dir.join(bridge)).unwrap();
+            std::fs::write(dir.join(bridge).join("address"), "52:54:00:00:00:10\n").unwrap();
+        }
         std::fs::write(
             dir.join("ip-4"),
             r#"[{"dst":"default","gateway":"10.0.0.1","dev":"vmbr0"},{"dst":"10.51.0.0/16","gateway":"10.30.10.2","dev":"vmbr1"}]"#,
@@ -969,7 +955,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("ip-6"),
-            r#"[{"dst":"default","gateway":"fe80::1","dev":"vmbr0"}]"#,
+            r#"[{"dst":"default","gateway":"fe80::1","dev":"vmbr3"},{"dst":"default","gateway":"fe80::2","dev":"vmbr1","protocol":"ra"}]"#,
         )
         .unwrap();
         let guests = open(&config).await;
@@ -980,6 +966,7 @@ mod tests {
                     { "bridge": "vmbr0", "isolate_guests": true },
                     { "bridge": "vmbr1", "isolate_guests": true },
                     { "bridge": "vmbr2", "isolate_guests": true },
+                    { "bridge": "vmbr3", "isolate_guests": true },
                 ]}),
             )
             .await;
@@ -990,11 +977,6 @@ mod tests {
                 "{REMOVAL}table inet convoy_guest_networks {{
     chain forward {{
         type filter hook forward priority filter - 10; policy accept;
-        iifname \"vmbr0\" oifname \"vmbr0\" ct status dnat accept
-        iifname \"vmbr0\" oifname \"vmbr0\" rt ip nexthop {{ 10.0.0.1 }} accept
-        iifname \"vmbr0\" oifname \"vmbr0\" rt ip6 nexthop {{ fe80::1 }} accept
-        iifname \"vmbr0\" oifname \"vmbr0\" ether daddr 52:54:00:00:00:10 ct state != {{ established, related }} drop
-        iifname \"vmbr0\" oifname \"vmbr0\" ether daddr 52:54:00:00:00:10 ct direction original drop
         iifname \"vmbr1\" oifname \"vmbr1\" ct status dnat accept
         iifname \"vmbr1\" oifname \"vmbr1\" ether daddr 52:54:00:00:00:11 ct state != {{ established, related }} drop
         iifname \"vmbr1\" oifname \"vmbr1\" ether daddr 52:54:00:00:00:11 ct direction original drop
@@ -1003,16 +985,23 @@ mod tests {
 "
             )]
         );
+        // Connections from the internet come in on the uplink and go back out
+        // on it, to guests the node routes.
         let refused = guests.status().await.unwrap().refused;
-        assert_eq!(refused.len(), 1);
-        assert_eq!(refused[0].bridge, "vmbr2");
-        assert!(refused[0].reason.contains("no interface with this name"));
+        for (refused, (bridge, reason)) in refused.iter().zip([
+            ("vmbr0", "the node's default route"),
+            ("vmbr2", "no interface with this name"),
+            ("vmbr3", "the node's default route"),
+        ]) {
+            assert_eq!(refused.bridge, bridge);
+            assert!(refused.reason.contains(reason), "{}", refused.reason);
+        }
 
-        // Without the routes, the way to the internet would be cut as well.
+        // Without the routes there is no telling which one that is.
         std::fs::write(dir.join("ip-4"), "not JSON").unwrap();
         guests.settle(&mut *guests.state.lock().await).await;
         assert_eq!(nft.scripts().last().unwrap(), REMOVAL);
-        assert_eq!(guests.status().await.unwrap().refused.len(), 3);
+        assert_eq!(guests.status().await.unwrap().refused.len(), 4);
     }
 
     /// `ROUTES` has 10.51.0.0/16 behind a router on vmbr1.
