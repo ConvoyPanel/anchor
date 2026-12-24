@@ -7,11 +7,14 @@ use std::{
 };
 
 use rustls::{
-    ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    server::{ClientHello, ResolvesServerCert},
+    RootCertStore, ServerConfig,
+    client::verify_server_name,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+    server::{ClientHello, ParsedCertificate, ResolvesServerCert},
     sign::CertifiedKey,
 };
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -34,15 +37,117 @@ const RELOAD_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// otherwise hold its task and socket for as long as it liked.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Read this node's certificate and key from `dir` (normally
-/// `/etc/pve/local`), choosing the files the way pveproxy does.
-///
-/// `pveproxy-ssl.*` is the certificate an admin uploaded or ACME issued, and
-/// takes over when both halves exist. Otherwise it is `pve-ssl.*`, the one the
-/// cluster CA signed when the node joined.
-pub async fn load_proxmox_certificate(dir: &Path) -> Result<Arc<CertifiedKey>> {
-    let (cert_path, key_path) = certificate_paths(dir).await;
+/// The certificates of this node that Anchor presents.
+#[derive(Clone, Debug)]
+pub struct NodeCertificates {
+    /// `pve-ssl.pem`, which the cluster CA signed when the node joined. The
+    /// panel holds that CA, so whoever it sends here can verify it, at any
+    /// address.
+    cluster: Arc<CertifiedKey>,
+    /// `pveproxy-ssl.pem`, which an admin uploaded or ACME issued, if a public
+    /// CA vouches for it. Verified by name, so it is presented only to a
+    /// client that asked for a name in it.
+    public: Option<Arc<CertifiedKey>>,
+    /// Why there is a `pveproxy-ssl.pem` that isn't presented.
+    unused: Option<String>,
+}
 
+impl NodeCertificates {
+    fn for_name(&self, name: Option<&str>) -> &Arc<CertifiedKey> {
+        self.public
+            .as_ref()
+            .filter(|key| {
+                name.is_some_and(|name| {
+                    key.cert
+                        .first()
+                        .is_some_and(|leaf| is_issued_for(leaf, name))
+                })
+            })
+            .unwrap_or(&self.cluster)
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        self.cluster.cert == other.cluster.cert
+            && self.public.as_ref().map(|key| &key.cert)
+                == other.public.as_ref().map(|key| &key.cert)
+    }
+}
+
+/// Which of the node's certificates one is, as the heartbeat reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CertificateKind {
+    Cluster,
+    Public,
+}
+
+/// One certificate this agent presents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Presented {
+    pub kind: CertificateKind,
+    /// SHA-256 of the certificate's DER, 64 lowercase hex digits.
+    pub sha256: String,
+}
+
+/// Read this node's certificates and keys from `dir`, normally
+/// `/etc/pve/local`.
+///
+/// The cluster's own certificate is always there and is what everybody gets
+/// by default. An uploaded one is left out unless a public CA vouches for it:
+/// nothing that connects here could verify a certificate from a company's own
+/// CA, or one that has expired.
+pub async fn load_proxmox_certificate(dir: &Path) -> Result<NodeCertificates> {
+    load_with(dir, super::public_roots).await
+}
+
+async fn load_with(dir: &Path, roots: fn() -> RootCertStore) -> Result<NodeCertificates> {
+    let cluster = read_pair(dir, "pve-ssl").await;
+    let uploaded = if exists(&dir.join("pveproxy-ssl.pem")).await
+        && exists(&dir.join("pveproxy-ssl.key")).await
+    {
+        Some(
+            read_pair(dir, "pveproxy-ssl")
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|key| match super::verify_chain(&key.cert, roots()) {
+                    Ok(()) => Ok(key),
+                    Err(error) => Err(format!(
+                        "no public CA vouches for {}: {error}",
+                        dir.join("pveproxy-ssl.pem").display()
+                    )),
+                }),
+        )
+    } else {
+        None
+    };
+    let (public, unused) = match uploaded {
+        None => (None, None),
+        Some(Ok(key)) => (Some(key), None),
+        Some(Err(reason)) => (None, Some(reason)),
+    };
+
+    Ok(match (cluster, public) {
+        (Ok(cluster), public) => NodeCertificates {
+            cluster,
+            public,
+            unused,
+        },
+        (Err(error), Some(public)) => {
+            tracing::warn!(%error, "serving only the uploaded certificate");
+            NodeCertificates {
+                cluster: Arc::clone(&public),
+                public: Some(public),
+                unused,
+            }
+        }
+        (Err(error), None) => return Err(error),
+    })
+}
+
+/// Read `<name>.pem` and `<name>.key` in `dir`.
+async fn read_pair(dir: &Path, name: &str) -> Result<Arc<CertifiedKey>> {
+    let cert_path = dir.join(format!("{name}.pem"));
+    let key_path = dir.join(format!("{name}.key"));
     let cert_pem = read(&cert_path).await?;
     let key_pem = read(&key_path).await?;
 
@@ -69,13 +174,15 @@ pub async fn load_proxmox_certificate(dir: &Path) -> Result<Arc<CertifiedKey>> {
     Ok(Arc::new(certified))
 }
 
-async fn certificate_paths(dir: &Path) -> (PathBuf, PathBuf) {
-    let custom = (dir.join("pveproxy-ssl.pem"), dir.join("pveproxy-ssl.key"));
-    if exists(&custom.0).await && exists(&custom.1).await {
-        return custom;
-    }
+fn is_issued_for(certificate: &CertificateDer<'_>, name: &str) -> bool {
+    let (Ok(certificate), Ok(name)) = (
+        ParsedCertificate::try_from(certificate),
+        ServerName::try_from(name),
+    ) else {
+        return false;
+    };
 
-    (dir.join("pve-ssl.pem"), dir.join("pve-ssl.key"))
+    verify_server_name(&certificate, &name).is_ok()
 }
 
 async fn exists(path: &Path) -> bool {
@@ -88,7 +195,8 @@ async fn read(path: &Path) -> Result<Vec<u8>> {
         .map_err(|error| Error::Tls(format!("could not read {}: {error}", path.display())))
 }
 
-/// The certificate the listener presents, swapped in place when it is renewed.
+/// The certificates the listener presents, swapped in place when one is
+/// renewed.
 ///
 /// A resolver rather than a fixed certificate in the `ServerConfig`, so a
 /// renewal reaches the next handshake without rebuilding the listener or
@@ -96,25 +204,57 @@ async fn read(path: &Path) -> Result<Vec<u8>> {
 #[derive(Debug)]
 pub struct Certificates {
     dir: PathBuf,
-    current: RwLock<Arc<CertifiedKey>>,
+    /// The public CAs an uploaded certificate is checked against.
+    roots: fn() -> RootCertStore,
+    current: RwLock<NodeCertificates>,
 }
 
 impl Certificates {
     pub async fn load(dir: impl Into<PathBuf>) -> Result<Arc<Self>> {
-        let dir = dir.into();
-        let current = load_proxmox_certificate(&dir).await?;
+        Self::load_with(dir.into(), super::public_roots).await
+    }
+
+    async fn load_with(dir: PathBuf, roots: fn() -> RootCertStore) -> Result<Arc<Self>> {
+        let current = load_with(&dir, roots).await?;
 
         Ok(Arc::new(Self {
             dir,
+            roots,
             current: RwLock::new(current),
         }))
+    }
+
+    /// Why the certificate an admin uploaded to Proxmox isn't presented.
+    pub fn unused(&self) -> Option<String> {
+        self.current
+            .read()
+            .expect("certificate lock")
+            .unused
+            .clone()
+    }
+
+    /// The certificates in use, for the heartbeat.
+    pub fn presented(&self) -> Vec<Presented> {
+        let current = self.current.read().expect("certificate lock");
+        [
+            (CertificateKind::Cluster, Some(&current.cluster)),
+            (CertificateKind::Public, current.public.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, key)| {
+            Some(Presented {
+                kind,
+                sha256: hex::encode(Sha256::digest(key?.cert.first()?)),
+            })
+        })
+        .collect()
     }
 
     /// Read the certificate again, keeping the one being served when the new
     /// one cannot be loaded -- a half-written renewal must not take the agent
     /// off the air. Returns whether anything changed.
     pub async fn reload(&self) -> bool {
-        let loaded = match load_proxmox_certificate(&self.dir).await {
+        let loaded = match load_with(&self.dir, self.roots).await {
             Ok(loaded) => loaded,
             Err(error) => {
                 tracing::warn!(%error, "could not reload the Proxmox certificate; still serving the previous one");
@@ -123,10 +263,14 @@ impl Certificates {
         };
 
         let mut current = self.current.write().expect("certificate lock");
-        if current.cert == loaded.cert {
+        if loaded.unused.is_some() && loaded.unused != current.unused {
+            log_unused(loaded.unused.as_deref());
+        }
+        let renewed = !current.same_as(&loaded);
+        *current = loaded;
+        if !renewed {
             return false;
         }
-        *current = loaded;
         tracing::info!(dir = %self.dir.display(), "serving a renewed Proxmox certificate");
 
         true
@@ -160,8 +304,20 @@ impl Certificates {
 }
 
 impl ResolvesServerCert for Certificates {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&self.current.read().expect("certificate lock")))
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let current = self.current.read().expect("certificate lock");
+        Some(Arc::clone(current.for_name(client_hello.server_name())))
+    }
+}
+
+/// Say that the certificate uploaded to Proxmox is passed over, and why. Not a
+/// problem in itself: the cluster's own certificate is presented instead.
+pub fn log_unused(reason: Option<&str>) {
+    if let Some(reason) = reason {
+        tracing::info!(
+            reason,
+            "presenting the cluster's own certificate instead of the one uploaded to Proxmox"
+        );
     }
 }
 
@@ -429,27 +585,146 @@ mod tests {
         assert_eq!(reply, tungstenite::Message::Text("hello".into()));
     }
 
-    /// pveproxy prefers an uploaded or ACME certificate over the cluster's own,
-    /// and so does Anchor.
-    #[tokio::test]
-    async fn prefers_the_certificate_pveproxy_serves() {
+    /// A node with the cluster's certificate and an uploaded one from `ca`, a
+    /// public CA to everything in the test.
+    struct Uploaded {
+        dir: tempfile::TempDir,
+        cluster: Ca,
+        address: SocketAddr,
+        certificates: Arc<Certificates>,
+    }
+
+    thread_local! {
+        static PUBLIC: std::cell::RefCell<RootCertStore> =
+            std::cell::RefCell::new(RootCertStore::empty());
+    }
+
+    fn test_roots() -> RootCertStore {
+        PUBLIC.with_borrow(Clone::clone)
+    }
+
+    async fn uploaded(public: &Ca, trusted: bool, leaf: &crate::tls::testing::Leaf) -> Uploaded {
         let dir = tempfile::tempdir().unwrap();
         let cluster = Ca::new("PVE Cluster Manager CA");
-        let acme = Ca::new("ACME");
         cluster.issue(&["pve1"]).install(dir.path(), "pve-ssl");
-        let custom = acme.issue(&["pve1.example.com"]);
-        custom.install(dir.path(), "pveproxy-ssl");
+        leaf.install(dir.path(), "pveproxy-ssl");
+        PUBLIC.set(if trusted {
+            public.roots()
+        } else {
+            RootCertStore::empty()
+        });
 
-        let loaded = load_proxmox_certificate(dir.path()).await.unwrap();
+        let certificates = Certificates::load_with(dir.path().to_path_buf(), test_roots)
+            .await
+            .unwrap();
+        let config = Arc::new(certificates.server_config().unwrap());
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TlsListener::new(tcp, config, Gate::new()).unwrap();
+        let address = axum::serve::Listener::local_addr(&listener).unwrap();
+        tokio::spawn(async move { axum::serve(listener, agent_router()).await.unwrap() });
+
+        Uploaded {
+            dir,
+            cluster,
+            address,
+            certificates,
+        }
+    }
+
+    impl Uploaded {
+        /// The certificate a client that trusts `config`'s CAs is presented
+        /// when it asks for `name`.
+        async fn presented_to(
+            &self,
+            name: &str,
+            config: rustls::ClientConfig,
+        ) -> std::io::Result<CertificateDer<'static>> {
+            let tcp = TcpStream::connect(self.address).await.unwrap();
+            let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from(name.to_owned()).unwrap(), tcp)
+                .await?;
+
+            Ok(stream.get_ref().1.peer_certificates().unwrap()[0]
+                .clone()
+                .into_owned())
+        }
+    }
+
+    /// Only somebody who asked for its name can verify a public certificate.
+    /// The panel reaches many nodes at a VPN address or a short name.
+    #[tokio::test]
+    async fn presents_an_acme_certificate_only_for_its_own_name() {
+        let acme = Ca::new("ACME");
+        let leaf = acme.issue(&["pve1.example.com"]);
+        let node = uploaded(&acme, true, &leaf).await;
+        let public = CertificateDer::from_pem_slice(leaf.cert_pem.as_bytes()).unwrap();
+        let trust =
+            || crate::tls::cluster_client_config_with(&node.cluster.pem, acme.roots()).unwrap();
 
         assert_eq!(
-            loaded.cert[0],
-            CertificateDer::from_pem_slice(custom.cert_pem.as_bytes()).unwrap()
+            node.presented_to("pve1.example.com", trust())
+                .await
+                .unwrap(),
+            public
+        );
+        for name in ["127.0.0.1", "pve1", "pve1.tailnet.ts.net"] {
+            assert_ne!(
+                node.presented_to(name, trust()).await.unwrap(),
+                public,
+                "{name}"
+            );
+        }
+
+        let presented = node.certificates.presented();
+        assert_eq!(presented.len(), 2);
+        assert_eq!(presented[0].kind, CertificateKind::Cluster);
+        assert_eq!(
+            serde_json::to_value(&presented[1]).unwrap(),
+            serde_json::json!({ "kind": "public", "sha256": leaf.sha256() })
+        );
+        assert_eq!(node.certificates.unused(), None);
+    }
+
+    /// From a company's own CA, or expired: nobody who connects could verify
+    /// it, and the node would go offline.
+    #[tokio::test]
+    async fn passes_over_an_uploaded_certificate_no_public_ca_vouches_for() {
+        let public = Ca::new("ACME");
+        let expired = public.issue_with(&["pve1.example.com"], |params| {
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        });
+        let company = Ca::new("Example Inc. CA").issue(&["pve1.example.com"]);
+
+        for leaf in [expired, company] {
+            let node = uploaded(&public, true, &leaf).await;
+            let trust = cluster_client_config(&node.cluster.pem).unwrap();
+
+            assert!(node.presented_to("pve1.example.com", trust).await.is_ok());
+            assert_eq!(node.certificates.presented().len(), 1);
+            assert!(
+                node.certificates
+                    .unused()
+                    .unwrap()
+                    .contains("pveproxy-ssl.pem")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_certificate_is_enough_without_the_clusters() {
+        let acme = Ca::new("ACME");
+        let node = uploaded(&acme, true, &acme.issue(&["pve1.example.com"])).await;
+        std::fs::remove_file(node.dir.path().join("pve-ssl.pem")).unwrap();
+
+        assert!(node.certificates.reload().await);
+        assert_eq!(
+            node.certificates.presented()[0].sha256,
+            node.certificates.presented()[1].sha256
         );
     }
 
-    /// Half of a custom certificate is not one. pveproxy falls back to the
-    /// cluster certificate in that case, and so does Anchor.
+    /// Half of a custom certificate is not one.
     #[tokio::test]
     async fn ignores_a_custom_certificate_without_its_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -465,9 +740,10 @@ mod tests {
         let loaded = load_proxmox_certificate(dir.path()).await.unwrap();
 
         assert_eq!(
-            loaded.cert[0],
+            loaded.cluster.cert[0],
             CertificateDer::from_pem_slice(node.cert_pem.as_bytes()).unwrap()
         );
+        assert!(loaded.public.is_none());
     }
 
     #[tokio::test]

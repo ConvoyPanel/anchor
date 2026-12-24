@@ -23,13 +23,14 @@ panel_url = "https://panel.example.com"
 # set. Leave it out to verify the panel.
 # tls_verify = false
 public_url = "https://anchor.example.com"
-# "proxmox" serves HTTPS with this node's own Proxmox certificate, the one
-# pveproxy serves on port 8006: `pveproxy-ssl.pem` and `pveproxy-ssl.key` in
-# `agent.pve_local_dir` when both exist, otherwise `pve-ssl.pem` and
-# `pve-ssl.key`. It is read again every hour, so a renewed ACME certificate
-# needs no restart. The panel verifies it with the cluster CA it received at
-# enrollment. "off", the default, serves plain HTTP for a proxy in front.
-# Agents only: a relay always serves plain HTTP behind its proxy.
+# "proxmox" serves HTTPS with the certificate Proxmox made for this node,
+# `pve-ssl.pem` and `pve-ssl.key` in `agent.pve_local_dir`. The panel verifies
+# it with the cluster CA it received at enrollment. An uploaded or ACME
+# certificate, `pveproxy-ssl.pem`, is presented to clients that connect with a
+# name in it, if a public CA vouches for it. Both are read again every hour,
+# so a renewal needs no restart. "off", the default, serves plain HTTP for a
+# proxy in front. Agents only: a relay always serves plain HTTP behind its
+# proxy.
 tls = "proxmox"
 # Anchor also writes `revision = "..."` here: which revision of the panel's
 # settings this file holds. Leave it to Anchor.

@@ -27,7 +27,7 @@ use rustls::{
 };
 
 use serde::Serialize;
-pub use server::{Certificates, TlsListener, load_proxmox_certificate};
+pub use server::{Certificates, Presented, TlsListener, load_proxmox_certificate, log_unused};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -54,16 +54,25 @@ pub fn install_default_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// A client config that trusts only the certificates in `ca` and does not
-/// check the name the server's certificate was issued for.
+/// A client config for another node's agent. It accepts
 ///
-/// Agents are reached by tailnet addresses and names that are not in the
-/// certificate Proxmox generated, and an admin should not have to reissue a
-/// node's certificate to use Anchor. The name check is what that would fail,
-/// and it protects nothing here: the cluster CA only signs that cluster's own
-/// nodes, so a chain that leads to it already says the peer is one of them.
+/// 1. a certificate that chains to `ca`, the node's cluster CA, whatever name
+///    it was issued for. Agents are reached by tailnet addresses and names
+///    that are not in the certificate Proxmox generated, and an admin should
+///    not have to reissue it to use Anchor. The name check protects nothing
+///    here: the cluster CA only signs that cluster's own nodes, so a chain
+///    that leads to it already says the peer is one of them.
+/// 2. a certificate a public CA issued for exactly the name connected to, as
+///    from an agent that serves the node's ACME certificate. Here the name is
+///    all that says which machine it is, so an IP address or any other name
+///    is refused.
 pub fn cluster_client_config(ca: &str) -> Result<ClientConfig> {
-    let verifier = cluster_verifier(ca)?;
+    cluster_client_config_with(ca, native_roots())
+}
+
+/// As [`cluster_client_config`], with `public` for the public CAs.
+pub(crate) fn cluster_client_config_with(ca: &str, public: RootCertStore) -> Result<ClientConfig> {
+    let verifier = cluster_verifier(ca, public)?;
 
     Ok(ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -73,7 +82,7 @@ pub fn cluster_client_config(ca: &str) -> Result<ClientConfig> {
         .with_no_client_auth())
 }
 
-fn cluster_verifier(ca: &str) -> Result<Arc<ClusterVerifier>> {
+fn cluster_verifier(ca: &str, public: RootCertStore) -> Result<Arc<ClusterVerifier>> {
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(ca.as_bytes()) {
         let certificate = certificate
@@ -90,18 +99,29 @@ fn cluster_verifier(ca: &str) -> Result<Arc<ClusterVerifier>> {
         .build()
         .map_err(|error| Error::Tls(format!("could not use the cluster CA: {error}")))?;
 
-    Ok(Arc::new(ClusterVerifier { inner }))
+    Ok(Arc::new(ClusterVerifier {
+        inner,
+        public: webpki_verifier(public)?,
+    }))
 }
 
-/// The standard verifier, less the name check.
-///
-/// rustls verifies the chain to a trust anchor before it compares names, and
-/// returns as soon as either fails. A name error therefore means the chain was
-/// good, and is the only error this lets through. Everything else -- an
-/// unknown issuer, an expired certificate, a bad signature -- still fails.
+/// The standard verifier for `roots`, or `None` when there are none.
+fn webpki_verifier(roots: RootCertStore) -> Result<Option<Arc<WebPkiServerVerifier>>> {
+    if roots.is_empty() {
+        return Ok(None);
+    }
+
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+        .build()
+        .map(Some)
+        .map_err(|error| Error::Tls(error.to_string()))
+}
+
+/// The two rules of [`cluster_client_config`].
 #[derive(Debug)]
 struct ClusterVerifier {
     inner: Arc<WebPkiServerVerifier>,
+    public: Option<Arc<WebPkiServerVerifier>>,
 }
 
 impl ServerCertVerifier for ClusterVerifier {
@@ -113,17 +133,27 @@ impl ServerCertVerifier for ClusterVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        match self.inner.verify_server_cert(
+        let error = match self.inner.verify_server_cert(
             end_entity,
             intermediates,
             server_name,
             ocsp_response,
             now,
         ) {
-            Err(rustls::Error::InvalidCertificate(
-                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-            )) => Ok(ServerCertVerified::assertion()),
-            other => other,
+            Err(error) if is_name_error(&error) => return Ok(ServerCertVerified::assertion()),
+            Err(error) => error,
+            verified => return verified,
+        };
+
+        let Some(public) = &self.public else {
+            return Err(error);
+        };
+        match public.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            // Not from a public CA at all, so what the cluster CA made of it
+            // says more.
+            Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => Err(error),
+            outcome => outcome,
         }
     }
 
@@ -147,6 +177,37 @@ impl ServerCertVerifier for ClusterVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
+    }
+}
+
+/// Whether the chain was good and only the name wasn't. rustls verifies the
+/// chain to a trust anchor before it compares names, and returns as soon as
+/// either fails.
+fn is_name_error(error: &rustls::Error) -> bool {
+    matches!(
+        error,
+        rustls::Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+        )
+    )
+}
+
+/// Whether `chain`, a certificate and its intermediates, leads to one of
+/// `roots` and is valid now, for whatever name.
+fn verify_chain(
+    chain: &[CertificateDer<'_>],
+    roots: RootCertStore,
+) -> std::result::Result<(), rustls::Error> {
+    let unknown = || rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
+    let (leaf, intermediates) = chain.split_first().ok_or_else(unknown)?;
+    let verifier = webpki_verifier(roots)
+        .map_err(|error| rustls::Error::General(error.to_string()))?
+        .ok_or_else(unknown)?;
+    let name = ServerName::try_from("name.invalid").expect("a valid DNS name");
+
+    match verifier.verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now()) {
+        Err(error) if !is_name_error(&error) => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -463,6 +524,32 @@ fn native_roots() -> RootCertStore {
     roots
 }
 
+/// The public CAs, without any an admin added to this host.
+///
+/// For deciding whether *others* can verify a certificate: the panel doesn't
+/// have the company CA somebody installed on the node. Debian keeps the public
+/// ones apart from those. Elsewhere this is the system's whole store.
+fn public_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    for entry in std::fs::read_dir("/usr/share/ca-certificates/mozilla")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(pem) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        for certificate in CertificateDer::pem_slice_iter(&pem).flatten() {
+            let _ = roots.add(certificate);
+        }
+    }
+
+    if roots.is_empty() {
+        return native_roots();
+    }
+    roots
+}
+
 /// The panel verifier with `roots` for rule 1. The system's CAs, except in
 /// tests.
 pub(crate) fn panel_client_config(
@@ -470,15 +557,7 @@ pub(crate) fn panel_client_config(
     roots: RootCertStore,
 ) -> Result<ClientConfig> {
     // With no system CAs at all, only the vouched list can verify the panel.
-    let webpki = if roots.is_empty() {
-        None
-    } else {
-        Some(
-            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
-                .build()
-                .map_err(|error| Error::Tls(error.to_string()))?,
-        )
-    };
+    let webpki = webpki_verifier(roots)?;
 
     Ok(ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -818,7 +897,7 @@ mod tests {
     ) -> std::result::Result<(), rustls::Error> {
         let leaf = CertificateDer::from_pem_slice(leaf.as_bytes()).unwrap();
 
-        cluster_verifier(ca)
+        cluster_verifier(ca, RootCertStore::empty())
             .unwrap()
             .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
             .map(|_| ())
@@ -877,6 +956,53 @@ mod tests {
                     CertificateError::ExpiredContext { .. }
                 ))
         ));
+    }
+
+    /// A node that serves its Let's Encrypt certificate, next to the cluster
+    /// CA the panel holds for it.
+    #[test]
+    fn accepts_a_public_certificate_for_exactly_the_name_asked_for() {
+        let cluster = Ca::new("PVE Cluster Manager CA");
+        let public = Ca::new("ACME");
+        let node = public.issue(&["pve1.example.com"]);
+        let leaf = CertificateDer::from_pem_slice(node.cert_pem.as_bytes()).unwrap();
+        let verifier = cluster_verifier(&cluster.pem, public.roots()).unwrap();
+        let verify = |name: ServerName<'static>| {
+            verifier.verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+        };
+
+        assert!(verify(ServerName::try_from("pve1.example.com").unwrap()).is_ok());
+        // Anyone can get one for a name of their own.
+        for name in [
+            ServerName::try_from("pve2.example.com").unwrap(),
+            tailnet_address(),
+        ] {
+            let error = verify(name).unwrap_err();
+            assert!(is_name_error(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_expired_public_certificate_is_not_accepted() {
+        let public = Ca::new("ACME");
+        let node = public.issue_with(&["pve1.example.com"], |params| {
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        });
+        let leaf = CertificateDer::from_pem_slice(node.cert_pem.as_bytes()).unwrap();
+
+        assert!(
+            cluster_verifier(&Ca::new("PVE Cluster Manager CA").pem, public.roots())
+                .unwrap()
+                .verify_server_cert(
+                    &leaf,
+                    &[],
+                    &ServerName::try_from("pve1.example.com").unwrap(),
+                    &[],
+                    UnixTime::now()
+                )
+                .is_err()
+        );
     }
 
     /// The panel sends whatever `/etc/pve/pve-root-ca.pem` holds, and a cluster

@@ -1,6 +1,7 @@
 use std::{
     fmt,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +23,7 @@ use crate::{
     error::chain,
     protocol::{PROTOCOL_MAX, PROTOCOL_MIN},
     templates::Jobs,
-    tls::{self, PanelTls, PanelTlsMode, PanelTrust},
+    tls::{self, Certificates, PanelTls, PanelTlsMode, PanelTrust, Presented},
 };
 
 /// The most one heartbeat may take, reply included. Without it a panel, or a
@@ -77,6 +78,10 @@ struct Heartbeat<'a> {
     /// when that can't be told yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     panel_tls: Option<PanelTls>,
+    /// The certificates this agent presents, so the panel can tell when one
+    /// changed and which name goes with which. Only while it serves HTTPS.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    api_certificates: Vec<Presented>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,8 +118,8 @@ impl Panel {
 }
 
 /// What one heartbeat hands the next.
-#[derive(Debug, Default)]
-pub struct Beat {
+#[derive(Default)]
+struct Beat {
     /// Send the cluster CA: the panel's last reply asked for it.
     send_ca: bool,
     auth: Auth,
@@ -128,9 +133,18 @@ pub struct Beat {
     ignored_rotation: Option<String>,
     /// When the identity document was last fetched for a refused certificate.
     identity_fetched: Option<Instant>,
+    /// What the listener presents, while it serves HTTPS.
+    certificates: Option<Arc<Certificates>>,
 }
 
 impl Beat {
+    fn new(certificates: Option<Arc<Certificates>>) -> Self {
+        Self {
+            certificates,
+            ..Self::default()
+        }
+    }
+
     /// `panel_tls` for a heartbeat to `endpoint`.
     fn tls_for(&self, endpoint: &Url) -> Option<PanelTls> {
         if endpoint.scheme() == "http" {
@@ -225,11 +239,15 @@ impl From<reqwest::Error> for Failure {
 /// Report to the panel every minute and apply whatever settings it answers
 /// with. Returns only when those settings need a restart, which the caller
 /// carries out by exiting.
-pub async fn run(mut settings: Settings, jobs: Jobs) {
+pub async fn run(
+    mut settings: Settings,
+    jobs: Jobs,
+    certificates: Option<Arc<Certificates>>,
+) {
     let panel = Panel::new(settings.config());
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut state = Beat::default();
+    let mut state = Beat::new(certificates);
 
     loop {
         interval.tick().await;
@@ -305,13 +323,11 @@ async fn send(
         .expect("validated panel URL accepts a relative endpoint");
     let pinned = settings.config().pinned_key();
     // Serialized here, not by reqwest, because the token signs these bytes.
-    let body = serde_json::to_vec(&heartbeat(
-        settings,
-        ca,
-        state.send_ca,
-        state.tls_for(endpoint),
-    ))
-    .expect("a heartbeat serializes");
+    let mut report = heartbeat(settings, ca, state.send_ca, state.tls_for(endpoint));
+    if let Some(certificates) = &state.certificates {
+        report.api_certificates = certificates.presented();
+    }
+    let body = serde_json::to_vec(&report).expect("a heartbeat serializes");
 
     let token = pinned.is_some() || state.auth.use_token();
     let request = post(&panel.client, &url, settings.config(), &body, token);
@@ -648,15 +664,13 @@ fn heartbeat<'a>(
         proxmox_ca_fingerprint: fingerprint,
         panel_key: config.pinned_key().map(|key| key.id()),
         panel_tls,
+        api_certificates: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        sync::{Arc, Mutex},
-    };
+    use std::{path::PathBuf, sync::Mutex};
 
     use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
     use serde_json::{Value, json};
@@ -776,6 +790,28 @@ mod tests {
         assert!(request["version"].is_string());
         assert!(request["protocol"]["min"].is_number());
         assert!(request["capabilities"].is_array());
+    }
+
+    #[tokio::test]
+    async fn reports_the_certificates_it_presents() {
+        let (url, seen) = panel(StatusCode::NO_CONTENT, None).await;
+        let (_dir, _path, mut settings) = agent_at(&url).await;
+        let pve = tempfile::tempdir().unwrap();
+        let leaf = Ca::new("PVE Cluster Manager CA").issue(&["pve1"]);
+        leaf.install(pve.path(), "pve-ssl");
+        let certificates = Certificates::load(pve.path()).await.unwrap();
+
+        let mut state = Beat::new(Some(certificates));
+        beat(&plain(), &mut settings, None, &mut state).await;
+        beat(&plain(), &mut settings, None, &mut Beat::default()).await;
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(
+            requests[0]["api_certificates"],
+            json!([{ "kind": "cluster", "sha256": leaf.sha256() }])
+        );
+        // On plain HTTP there is none to report.
+        assert_eq!(requests[1].get("api_certificates"), None);
     }
 
     #[tokio::test]

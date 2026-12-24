@@ -129,6 +129,13 @@ pub const RELAY_CA_CAPABILITY: &str = "console.relay.ca";
 /// that serves its Proxmox certificate.
 pub const MIGRATION_INSTALL_CA_CAPABILITY: &str = "migration.install.ca";
 
+/// This relay also accepts an agent with a certificate from a public CA, for
+/// exactly the name in the session's URL, next to one from the cluster CA. The
+/// panel can then use a console to a node that has a Let's Encrypt certificate.
+pub const RELAY_PUBLIC_CERTIFICATE_CAPABILITY: &str = "console.relay.public_certificate";
+/// The same for the source of a migration this agent installs from.
+pub const MIGRATION_INSTALL_PUBLIC_CERTIFICATE_CAPABILITY: &str =
+    "migration.install.public_certificate";
 /// This agent says how much room its export and download folders have, so the
 /// panel can check before it stops a guest to move it.
 pub const MIGRATION_SPACE_CAPABILITY: &str = "migration.space";
@@ -147,6 +154,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
         Mode::Relay => {
             let mut capabilities = RELAY_CAPABILITIES.to_vec();
             capabilities.push(RELAY_CA_CAPABILITY);
+            capabilities.push(RELAY_PUBLIC_CERTIFICATE_CAPABILITY);
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
             capabilities.push(PANEL_IDENTITY_CAPABILITY);
             capabilities
@@ -161,6 +169,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
                 // `finalize_as_template` may receive a migration.
                 capabilities.push(MIGRATION_INSTALL_CAPABILITY);
                 capabilities.push(MIGRATION_INSTALL_CA_CAPABILITY);
+                capabilities.push(MIGRATION_INSTALL_PUBLIC_CERTIFICATE_CAPABILITY);
                 capabilities.push(MIGRATION_SPACE_CAPABILITY);
                 if config.agent.exports_enabled {
                     capabilities.push(EXPORT_CAPABILITY);
@@ -1769,6 +1778,7 @@ esac
 
         assert!(capabilities.contains(&json!("console.relay")));
         assert!(capabilities.contains(&json!(RELAY_CA_CAPABILITY)));
+        assert!(capabilities.contains(&json!(RELAY_PUBLIC_CERTIFICATE_CAPABILITY)));
         assert!(!capabilities.contains(&json!(MIGRATION_INSTALL_CA_CAPABILITY)));
         assert!(!capabilities.contains(&json!(API_TLS_CAPABILITY)));
     }
@@ -1777,6 +1787,7 @@ esac
     async fn a_migration_destination_can_verify_its_source() {
         let capabilities = capabilities_of(config(Mode::Agent)).await;
         assert!(capabilities.contains(&json!(MIGRATION_INSTALL_CA_CAPABILITY)));
+        assert!(capabilities.contains(&json!(MIGRATION_INSTALL_PUBLIC_CERTIFICATE_CAPABILITY)));
         assert!(!capabilities.contains(&json!(RELAY_CA_CAPABILITY)));
 
         let mut config = config(Mode::Agent);

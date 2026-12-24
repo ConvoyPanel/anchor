@@ -65,7 +65,9 @@ Agent enrollment creates the API token the agent makes those calls with. Anchor 
 
 The agent checks that it is talking to pveproxy by comparing the certificate on port 8006 with `/etc/pve/local/pveproxy-ssl.pem` and `/etc/pve/local/pve-ssl.pem`. It forwards only paths under `/api2/json/`. Each call needs a token from the panel that names its method, path and query, and the SHA-256 of its body, and expires after two minutes. An agent enrolled before it carried API calls has no token in `anchor.toml`. Run the enrollment command from the panel again to give it one.
 
-An agent enrolled by a current panel serves HTTPS itself on `0.0.0.0:2115` (`tls = "proxmox"`), using the certificate Proxmox serves on port 8006. No Caddy or other proxy is needed on the node. Anchor uses `/etc/pve/local/pveproxy-ssl.pem` and `.key` when both exist, as pveproxy does for an uploaded or ACME certificate, and otherwise `/etc/pve/local/pve-ssl.pem` and `.key`. It reads the certificate again every hour, so a renewal needs no restart. The panel verifies the agent with the cluster CA it received at enrollment, and does not require the certificate to name the address it connects to, so a node can be reached at a tailnet address or name. Port 2115 has to be reachable from the panel, and from any relay or migration destination that connects to this node.
+An agent enrolled by a current panel serves HTTPS itself on `0.0.0.0:2115` (`tls = "proxmox"`). No Caddy or other proxy is needed on the node. Port 2115 has to be reachable from the panel, and from any relay or migration destination that connects to this node.
+
+It presents the certificate Proxmox made for the node, `/etc/pve/local/pve-ssl.pem`. The panel verifies it with the cluster CA it received at enrollment, and does not require the certificate to name the address it connects to, so a node can be reached at a tailnet address or name. If the node also has an uploaded or ACME certificate, `/etc/pve/local/pveproxy-ssl.pem`, Anchor presents that one to a client that connects with a name in it, as a browser does. It leaves out one that has expired or that no public CA issued, because nothing that connects could verify it, and logs the reason when it starts. Anchor reads both again every hour, so a renewal needs no restart, and reports their SHA-256 in each heartbeat.
 
 An agent configured before this, or set to `tls = "off"`, serves plain HTTP on `127.0.0.1:2115` and needs a WebSocket-capable proxy in front:
 
@@ -183,7 +185,7 @@ docker compose -f compose.example.yaml run --rm anchor enroll \
 docker compose -f compose.example.yaml up -d
 ```
 
-Caddy owns public TLS. Anchor serves HTTP within the private Compose network; `tls = "proxmox"` is refused for a relay. When a session's agent serves its Proxmox certificate, the panel includes that cluster's CA in the session and the relay trusts only that CA for the connection. Cloudflare may proxy the public hostname as long as WebSockets are enabled; Anchor emits WebSocket ping/pong traffic and Caddy forwards upgrades automatically.
+Caddy owns public TLS. Anchor serves HTTP within the private Compose network; `tls = "proxmox"` is refused for a relay. When a session's agent serves its own certificate, the panel includes that cluster's CA in the session. The relay then accepts a certificate from that CA, or one a public CA issued for exactly the name it connects to. Cloudflare may proxy the public hostname as long as WebSockets are enabled; Anchor emits WebSocket ping/pong traffic and Caddy forwards upgrades automatically.
 
 ## Updates and Rollback
 

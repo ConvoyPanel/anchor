@@ -192,13 +192,24 @@ async fn serve(path: PathBuf) -> Result<()> {
     // up the listener, and kept there.
     let forwards = tokio::spawn(port_forwards::keep_applied(Arc::clone(&config)));
 
+    let certificates = match &listener {
+        Bound::Plain(_) => None,
+        Bound::Tls(_, certificates) => Some(Arc::clone(certificates)),
+    };
+    tls::log_unused(
+        certificates
+            .as_ref()
+            .and_then(|certificates| certificates.unused())
+            .as_deref(),
+    );
+
     // The heartbeat only returns when the panel's settings need a restart.
     let settings = Settings::open(path, (*config).clone()).await;
     let (restart, restarting) = watch::channel(false);
     let heartbeat = tokio::spawn({
         let jobs = jobs.clone();
         async move {
-            heartbeat::run(settings, jobs).await;
+            heartbeat::run(settings, jobs, certificates).await;
             let _ = restart.send(true);
         }
     });
