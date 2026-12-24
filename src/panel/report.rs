@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::Serialize;
@@ -20,6 +20,10 @@ const PVE_ROOT_CA: &str = "pve-root-ca.pem";
 /// PVE's CA is about 2 KiB. Anything far past that is not the file we mean,
 /// and is not worth putting in an enrollment request.
 const MAX_CA_BYTES: usize = 64 * 1024;
+
+/// The most `hostname -f` may take. It waits for DNS when `/etc/hosts` doesn't
+/// have the name.
+const FQDN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PEM_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
 
@@ -47,6 +51,11 @@ const PEM_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
 pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    /// What `hostname -f` says, when it has a domain. The panel takes the
+    /// node's name from `hostname`, which is short on a Proxmox node, and can
+    /// try to reach the node at this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fqdn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pve_node_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +115,7 @@ impl Report {
                 // service starts.
                 .or_else(|| hostname.as_deref().and_then(short_hostname)),
             hostname,
+            fqdn: fqdn().await,
             cluster_name: read_trimmed("/etc/pve/corosync.conf")
                 .await
                 .as_deref()
@@ -153,6 +163,42 @@ fn capabilities(mode: Mode) -> Vec<&'static str> {
     // token: an Anchor that ignores signatures would take any reply.
     capabilities.push(PANEL_IDENTITY_CAPABILITY);
     capabilities
+}
+
+/// Asked of `hostname`, because the answer takes a lookup: in `/etc/hosts`,
+/// where the Proxmox installer puts it, or in DNS.
+async fn fqdn() -> Option<String> {
+    let output = tokio::time::timeout(
+        FQDN_TIMEOUT,
+        tokio::process::Command::new("hostname")
+            .arg("-f")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    output
+        .status
+        .success()
+        .then(|| full_name(&String::from_utf8_lossy(&output.stdout)))?
+}
+
+/// `name` if other hosts could look it up.
+fn full_name(name: &str) -> Option<String> {
+    let name = name.trim().trim_end_matches('.');
+    let usable = name.contains('.')
+        && name.len() <= 253
+        && !name.starts_with("localhost.")
+        && name.parse::<std::net::IpAddr>().is_err()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+
+    usable.then(|| name.to_ascii_lowercase())
 }
 
 async fn read_trimmed(path: &str) -> Option<String> {
@@ -310,6 +356,25 @@ pub(crate) mod tests {
     /// The panel reads this at enrollment to choose between the HTTPS
     /// configuration and the old loopback one, so it cannot wait for the
     /// first heartbeat.
+    #[test]
+    fn reports_only_a_name_others_could_look_up() {
+        assert_eq!(
+            full_name("PVE1.example.com\n").as_deref(),
+            Some("pve1.example.com")
+        );
+        assert_eq!(full_name("pve1.local.").as_deref(), Some("pve1.local"));
+        for useless in [
+            "pve1",
+            "localhost",
+            "localhost.localdomain",
+            "10.0.0.2",
+            "",
+            "a b.c",
+        ] {
+            assert_eq!(full_name(useless), None, "{useless}");
+        }
+    }
+
     #[test]
     fn says_at_enrollment_that_settings_come_from_the_panel() {
         for mode in [Mode::Agent, Mode::Relay] {

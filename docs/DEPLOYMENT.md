@@ -35,7 +35,9 @@ anchor enroll \
   --panel-key sha256:<64 hex digits>
 ```
 
-`--panel-key` is the fingerprint of the panel's identity key. See [The panel's key](#the-panels-key).
+Run it as root. `--panel-url` is the panel's address as you open it in a browser; only its scheme, host and port are used. `--panel-key` is the fingerprint of the panel's identity key. See [The panel's key](#the-panels-key).
+
+With an `http://` address, `anchor enroll` switches to HTTPS if the panel redirects there on the same host. If it doesn't, Anchor sends the token only to a private address, such as the bundled relay's `http://web:8081` or one on Tailscale.
 
 To keep the agent off the node's public interface, add `--bind-address`. See [Listening on one address](#listening-on-one-address).
 
@@ -49,7 +51,7 @@ Convoy reaches this node at 203.0.113.7 (pm didn't resolve).
 Anchor is running.
 ```
 
-If no address answered, it lists each address with the reason it failed, and the panel's advice on what to do next. A node the panel reaches only over Tailscale or a private network usually fails this check, because the panel tries the node's hostname and the address the enrollment came from. Open the node's Settings page in Convoy and set its FQDN to the node's Tailscale or private IP address. Don't use the agent URL override on the Connectivity card for this: it is for a proxy with a public certificate, and the panel then stops accepting the node's Proxmox certificate. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, `anchor enroll` says so and exits non-zero.
+If no address answered, it lists each address with the reason it failed, and the panel's advice on what to do next. A node the panel reaches only over Tailscale or a private network usually fails this check, because the panel tries the node's hostname and the address the enrollment came from. Open the node's Settings page in Convoy and set its FQDN to the node's Tailscale or private IP address. Don't use the agent URL override on the Connectivity card for this: it is for a proxy with a public certificate, and the panel then stops accepting the node's Proxmox certificate. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, `anchor enroll` says so and exits non-zero. `anchor health` asks the running service whether it is up, at the address and with the TLS setting in `anchor.toml`.
 
 The panel turns away a version of Anchor that can't answer the check, with a message to update Anchor.
 
@@ -99,7 +101,7 @@ On a node that is already enrolled, set it in `/etc/anchor/anchor.toml` and run 
 bind_address = "100.64.0.7"
 ```
 
-`bind_address` is an IP address without a port. It replaces the address in `listen_addr`, which the panel sets, and keeps its port. The panel never changes it, and enrolling again keeps it unless `--bind-address` names another. Then set the node's FQDN in Convoy to an address or name that leads there. The panel, its relays, and the destination of a migration from this node all connect to it.
+`bind_address` is an IP address without a port. It replaces the address in `listen_addr`, which the panel sets, and keeps its port. The panel never changes it, and enrolling again keeps it unless `--bind-address` names another. `anchor enroll` stops before it uses the token if the node doesn't have the address. Then set the node's FQDN in Convoy to an address or name that leads there. The panel, its relays, and the destination of a migration from this node all connect to it.
 
 If the address isn't there yet when the node boots, as when Tailscale starts after Anchor, Anchor exits and systemd starts it again every 5 seconds until it is.
 

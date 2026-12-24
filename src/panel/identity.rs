@@ -491,6 +491,8 @@ pub enum Expected<'a> {
 pub struct Fetched {
     pub key: PanelKey,
     pub identity: Identity,
+    /// Where the document came from, after any redirect.
+    pub url: Url,
 }
 
 impl Fetched {
@@ -537,7 +539,8 @@ pub async fn fetch(panel_url: &Url, expected: Expected<'_>) -> Result<Fetched> {
         .await
         .map_err(|error| {
             Error::PanelIdentity(format!(
-                "could not fetch the panel's identity from {url}: {}",
+                "could not reach the panel at {}: {}",
+                site(panel_url),
                 chain(&error)
             ))
         })?;
@@ -572,14 +575,52 @@ pub async fn fetch(panel_url: &Url, expected: Expected<'_>) -> Result<Fetched> {
     }
     let identity = document.map_err(|_| no_document(&url, answer.status))?;
 
-    Ok(Fetched { key, identity })
+    Ok(Fetched {
+        key,
+        identity,
+        url: answer.url,
+    })
 }
 
 fn no_document(url: &Url, status: StatusCode) -> Error {
-    Error::PanelIdentity(format!(
-        "the panel at {url} sent no identity document (HTTP {status}). A panel from before panel \
-         keys has none: update Convoy"
-    ))
+    Error::PanelIdentity(no_panel(url, status))
+}
+
+/// For an answer nothing in Convoy would give.
+pub fn no_panel(url: &Url, status: StatusCode) -> String {
+    if status.is_server_error() {
+        return format!(
+            "the panel at {} isn't working right now (HTTP {}). Try again when it is",
+            site(url),
+            status.as_u16()
+        );
+    }
+
+    format!(
+        "there's no Convoy panel at {}: it answered {} with HTTP {}. Check the address. If it is right, update Convoy, which is older than v6.0.0-alpha.5",
+        site(url),
+        url.path(),
+        status.as_u16()
+    )
+}
+
+/// `url` without its path: `https://panel.example.com`.
+pub fn site(url: &Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+/// Where a request to `panel_url` ends up after redirects, or `None` when
+/// nothing answers. Like [`fetch`], it sends nothing that is secret.
+pub async fn landing(panel_url: &Url) -> Option<Url> {
+    let client = tls::any_certificate_client()
+        .ok()?
+        .timeout(FETCH_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .ok()?;
+    let url = panel_url.join("api/anchor/identity").ok()?;
+
+    Some(client.get(url).send().await.ok()?.url().clone())
 }
 
 /// `anchor pin-panel-key`: pin the panel's key on an enrolled host, without a
@@ -900,6 +941,21 @@ mod tests {
             case["body"].as_str().unwrap().as_bytes(),
             now,
         )
+    }
+
+    #[test]
+    fn tells_a_panel_that_is_down_from_another_site() {
+        let url = Url::parse("https://panel.example.com/api/anchor/identity").unwrap();
+
+        let other = no_panel(&url, StatusCode::NOT_FOUND);
+        assert!(
+            other.starts_with("there's no Convoy panel at https://panel.example.com:"),
+            "{other}"
+        );
+        // Laravel's maintenance mode.
+        let down = no_panel(&url, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!down.contains("no Convoy panel"), "{down}");
+        assert!(down.contains("HTTP 503"), "{down}");
     }
 
     #[test]

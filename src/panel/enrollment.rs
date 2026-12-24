@@ -5,16 +5,17 @@ use std::{
     time::Duration,
 };
 
-use reqwest::StatusCode;
+use reqwest::{StatusCode, header::ACCEPT};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
+    addresses,
     config::{Config, Mode, Tls, default_pve_dir, default_pve_local_dir},
     error::{Error, Result},
     panel::{
         answer::Answering,
-        identity::{self, Expected, Identity, PanelKey, Pin},
+        identity::{self, Answer, Expected, Identity, PanelKey, Pin},
         report::{self, Report},
         service::{Service, State, Systemd},
         settings, storage_paths,
@@ -177,9 +178,21 @@ async fn enroll_with(
             "--bind-address is only for an agent. A relay listens on listen_addr".into(),
         ));
     }
-    let endpoint = panel_url
-        .join("api/anchor/enroll")
-        .map_err(|error| Error::Configuration(error.to_string()))?;
+
+    // What this host was enrolled with before, if anything. Its `[agent]`
+    // section is the admin's and is kept, and its token is the one this
+    // enrollment replaces.
+    let existing = read_existing(&path).await;
+
+    // An agent kept off the public interface stays off it while it enrolls.
+    let bind_address = host.bind_address.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|existing| existing.agent.bind_address)
+    });
+    if let Some(address) = bind_address {
+        check_bind_address(address).await?;
+    }
 
     // Both checked before anything is created, so a mistyped fingerprint
     // leaves nothing behind. The certificate one is written as Anchor
@@ -203,13 +216,23 @@ async fn enroll_with(
     // The panel's key, checked against the pin, and the certificates it
     // vouches for. A wrong key, or a machine between this node and the panel,
     // stops enrollment here, before the token is sent.
-    let identity = match &pin {
-        Some(pin) => {
-            let fetched = identity::fetch(&panel_url, Expected::Pin(pin)).await?;
-            Some((fetched.settled_key(), fetched.identity.certificates()))
-        }
+    let fetched = match &pin {
+        Some(pin) => Some(identity::fetch(&panel_url, Expected::Pin(pin)).await?),
         None => None,
     };
+    let panel_url = if panel_url.scheme() == "http" {
+        let landed = match &fetched {
+            Some(fetched) => Some(fetched.url.clone()),
+            None => identity::landing(&panel_url).await,
+        };
+        instead_of_plain_http(panel_url, landed).await?
+    } else {
+        panel_url
+    };
+    let endpoint = panel_url
+        .join("api/anchor/enroll")
+        .map_err(|error| Error::Configuration(error.to_string()))?;
+    let identity = fetched.map(|fetched| (fetched.settled_key(), fetched.identity.certificates()));
     let trust = PanelTrust::new(
         identity
             .iter()
@@ -222,17 +245,6 @@ async fn enroll_with(
         .build()?;
     let key = identity.as_ref().map(|(key, _)| *key);
 
-    // What this host was enrolled with before, if anything. Its `[agent]`
-    // section is the admin's and is kept, and its token is the one this
-    // enrollment replaces.
-    let existing = read_existing(&path).await;
-
-    // An agent kept off the public interface stays off it while it enrolls.
-    let bind_address = host.bind_address.or_else(|| {
-        existing
-            .as_ref()
-            .and_then(|existing| existing.agent.bind_address)
-    });
     let answer_on = match bind_address {
         Some(address) => SocketAddr::new(address, host.answer_on.port()),
         None => host.answer_on,
@@ -459,6 +471,72 @@ impl Enrolled {
     }
 }
 
+/// Fail while nothing has been done yet, rather than when the service that is
+/// left with this address doesn't start.
+async fn check_bind_address(address: IpAddr) -> Result<()> {
+    let Err(error) = tokio::net::TcpListener::bind((address, 0)).await else {
+        return Ok(());
+    };
+    if error.kind() != std::io::ErrorKind::AddrNotAvailable {
+        return Err(Error::Enrollment(format!(
+            "can't listen on {address}: {error}"
+        )));
+    }
+
+    let own: Vec<_> = addresses::own()
+        .await
+        .into_iter()
+        .filter(|address| match address {
+            IpAddr::V4(address) => !address.is_loopback(),
+            IpAddr::V6(address) => !address.is_loopback() && !address.is_unicast_link_local(),
+        })
+        .map(|address| address.to_string())
+        .collect();
+    Err(Error::Enrollment(format!(
+        "this node doesn't have the address {address}. Give --bind-address one of its own: {}",
+        own.join(", ")
+    )))
+}
+
+/// The address to use for a panel given as `http://`, where a request without
+/// secrets ended up at `landed`.
+///
+/// The token, and the installation secret in the reply, are readable to anyone
+/// between the two hosts over plain HTTP. That is fine inside the panel's
+/// Docker network or over a VPN, and not across the internet.
+async fn instead_of_plain_http(panel_url: Url, landed: Option<Url>) -> Result<Url> {
+    if let Some(landed) = landed.filter(|landed| landed.scheme() == "https") {
+        let secure = identity::site(&landed);
+        // Whoever can answer for http:// can send anybody anywhere.
+        if landed.host() != panel_url.host() {
+            return Err(Error::Enrollment(format!(
+                "{} redirects to {secure}. If that is your panel, run the command again with --panel-url {secure}",
+                identity::site(&panel_url)
+            )));
+        }
+        println!("{} uses HTTPS. Using {secure}.", identity::site(&panel_url));
+        return Url::parse(&secure).map_err(|error| Error::Configuration(error.to_string()));
+    }
+
+    let host = panel_url.host_str().unwrap_or_default();
+    let port = panel_url.port_or_known_default().unwrap_or(80);
+    // Without the brackets of an IPv6 address. A name that isn't found fails
+    // at the request, which says so.
+    let public = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+        .await
+        .into_iter()
+        .flatten()
+        .map(|address| address.ip())
+        .find(|address| !addresses::is_private(*address));
+    match public {
+        Some(address) => Err(Error::Enrollment(format!(
+            "Anchor doesn't send the token to {} over plain HTTP, because {address} is a public address. Set the panel up with HTTPS, then run the command again with https://",
+            identity::site(&panel_url)
+        ))),
+        None => Ok(panel_url),
+    }
+}
+
 /// Ask the panel to enroll this host, and hand back its answer: only if
 /// `key` signed it, when there is a key.
 async fn register(
@@ -470,11 +548,15 @@ async fn register(
     key: Option<&PanelKey>,
 ) -> Result<EnrollmentResponse> {
     let address = endpoint.clone();
-    let request = client.post(endpoint).json(&EnrollmentRequest {
-        token,
-        mode,
-        report: Report::gather(mode).await,
-    });
+    let request = client
+        .post(endpoint)
+        // Or a refusal comes back as a page, or as a redirect to one.
+        .header(ACCEPT, "application/json")
+        .json(&EnrollmentRequest {
+            token,
+            mode,
+            report: Report::gather(mode).await,
+        });
     trust.take_refusal();
     let answer = identity::exchange(request, key.map(PanelKey::id).as_deref())
         .await
@@ -495,16 +577,36 @@ async fn register(
     }
 
     if answer.status != StatusCode::OK {
-        // The panel's own words where it has any: "this key does not admit an
-        // agent" is the whole answer, and a bare status code sends an operator
-        // to the panel's logs to rediscover it.
-        return Err(Error::Configuration(match answer.message() {
-            Some(message) => format!("panel rejected enrollment: {message}"),
-            None => format!("panel rejected enrollment with HTTP {}", answer.status),
-        }));
+        return Err(Error::Enrollment(refusal(&answer, &address)));
     }
 
     read_reply(&answer.body, &address)
+}
+
+/// Why the panel didn't enroll this host, and what to do about it.
+fn refusal(answer: &Answer, address: &Url) -> String {
+    let message = answer.message().filter(|message| !message.is_empty());
+    match (answer.status, message) {
+        (StatusCode::TOO_MANY_REQUESTS, _) => {
+            "the panel has had too many enrollment attempts from this address. Wait a minute, then run the command again".into()
+        }
+        (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
+            identity::no_panel(address, answer.status)
+        }
+        // The panel's own words where it has any: "this key does not admit an
+        // agent" is the whole answer.
+        (_, Some(message)) if message.contains("expired") => format!(
+            "the panel refused: {}. A token works once. Get a new command in Convoy: on the node's Settings page, on Relays, or under Add node",
+            message.trim_end_matches('.')
+        ),
+        (status, Some(message)) if !status.is_server_error() => {
+            format!("the panel refused: {message}")
+        }
+        (status, _) => format!(
+            "the panel could not enroll this host (HTTP {}). Its log says why",
+            status.as_u16()
+        ),
+    }
 }
 
 /// The panel's answer to an enrollment it accepted. serde's own error says
@@ -1059,6 +1161,7 @@ mod tests {
             error.to_string().contains("this key has expired"),
             "{error}"
         );
+        assert!(error.to_string().contains("Get a new command"), "{error}");
         assert!(!error.to_string().contains(SECRET));
         assert!(!path.exists());
         let name = minted_name(&pveum);
@@ -1066,6 +1169,148 @@ mod tests {
             pveum.calls()[1..],
             [format!("user token remove root@pam {name}")]
         );
+    }
+
+    /// Each is a page in the panel's words, or a server's that isn't one.
+    #[tokio::test]
+    async fn says_what_to_do_about_a_refusal() {
+        for (status, body, expected) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "message": "Too Many Attempts." }),
+                "Wait a minute",
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                json!({ "message": "The route could not be found." }),
+                "no Convoy panel at http://127.0.0.1",
+            ),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "message": "This key doesn't admit an agent." }),
+                "the panel refused: This key doesn't admit an agent.",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "message": "Server Error" }),
+                "HTTP 500",
+            ),
+        ] {
+            let (url, _) = panel(status, body).await;
+            let dir = tempfile::tempdir().unwrap();
+
+            let error = enroll_with(
+                &host(&FakePveum::new(node), &FakeService::new(None)),
+                url,
+                "key".into(),
+                Mode::Agent,
+                dir.path().join("anchor.toml"),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("configuration error"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_the_panel_for_json() {
+        let fake = keyed_panel(Mode::Agent, Vec::new());
+        let url = fake.serve_http().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.panel_key = Some(SigningKey::old().public().fingerprint());
+
+        enroll_with(
+            &host,
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap();
+
+        let enroll = &fake.requests_to("/api/anchor/enroll")[0];
+        assert_eq!(
+            header(enroll, "accept").as_deref(),
+            Some("application/json")
+        );
+    }
+
+    /// Typed without a certificate, or with http:// out of habit.
+    #[tokio::test]
+    async fn the_token_does_not_cross_the_internet_in_clear() {
+        let url = |url: &str| Url::parse(url).unwrap();
+
+        // The panel redirects to HTTPS on its own name.
+        assert_eq!(
+            instead_of_plain_http(
+                url("http://panel.example.com"),
+                Some(url("https://panel.example.com/api/anchor/identity")),
+            )
+            .await
+            .unwrap(),
+            url("https://panel.example.com/")
+        );
+        // To another name, only the admin can say whether that's the panel.
+        let error = instead_of_plain_http(
+            url("http://panel.example.com"),
+            Some(url("https://evil.example.net/api/anchor/identity")),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("https://evil.example.net"));
+
+        for public in ["http://203.0.113.7", "http://[2001:db8::7]:8080"] {
+            for landed in [None, Some(url(public))] {
+                let error = instead_of_plain_http(url(public), landed)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("plain HTTP"), "{error}");
+            }
+        }
+        for private in [
+            "http://10.0.0.2:8081",
+            "http://100.64.0.7",
+            "http://localhost",
+        ] {
+            assert_eq!(
+                instead_of_plain_http(url(private), Some(url(private)))
+                    .await
+                    .unwrap(),
+                url(private)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_an_address_the_node_does_not_have_before_anything_else() {
+        let fake = keyed_panel(Mode::Agent, Vec::new());
+        let url = fake.serve_http().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pveum = FakePveum::new(node);
+        let service = FakeService::new(None);
+        let mut host = host(&pveum, &service);
+        host.bind_address = Some("203.0.113.99".parse().unwrap());
+
+        let error = enroll_with(
+            &host,
+            url,
+            "key".into(),
+            Mode::Agent,
+            dir.path().join("anchor.toml"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("203.0.113.99"), "{error}");
+        assert!(fake.requests().is_empty());
+        assert!(pveum.calls().is_empty());
     }
 
     #[tokio::test]

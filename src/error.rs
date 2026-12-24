@@ -27,6 +27,10 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
 pub enum Error {
     #[error("configuration error: {0}")]
     Configuration(String),
+    /// `anchor enroll` could not go on. Written for the admin who ran it: what
+    /// is wrong, and what to do.
+    #[error("{0}")]
+    Enrollment(String),
     #[error("invalid or expired session token")]
     InvalidSession,
     #[error("session is not valid for this Anchor installation")]
@@ -132,6 +136,9 @@ pub enum Error {
     /// apply, and exiting non-zero is how the supervisor is asked for one.
     #[error("{0}")]
     Restart(String),
+    /// `anchor health` got no answer.
+    #[error("{0}")]
+    Unhealthy(String),
     #[error("health check failed with HTTP {0}")]
     Health(reqwest::StatusCode),
     /// `anchor.service` could not be enabled or started once enrollment had

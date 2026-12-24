@@ -6,7 +6,10 @@ use std::{
 };
 
 use jsonwebtoken::{EncodingKey, Header, encode};
-use reqwest::{Client, RequestBuilder, StatusCode, header::CONTENT_TYPE};
+use reqwest::{
+    Client, RequestBuilder, StatusCode,
+    header::{ACCEPT, CONTENT_TYPE},
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, time::MissedTickBehavior};
@@ -748,6 +751,7 @@ fn post(client: &Client, url: &Url, config: &Config, body: &[u8], token: bool) -
         .post(url.clone())
         .bearer_auth(bearer)
         .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json")
         .body(body.to_vec())
 }
 

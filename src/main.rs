@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
 
 /// The error and each of its causes, for the admin who ran the command or is
 /// reading the journal. Returning the error from `main` would print its debug
-/// form instead, such as `Configuration("panel rejected enrollment: ...")`.
+/// form instead, such as `Enrollment("the panel refused it: ...")`.
 fn describe(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
     let mut source = error.source();

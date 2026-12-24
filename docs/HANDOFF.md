@@ -121,6 +121,7 @@ The rules need the `nft_chain_nat`, `nft_nat` and `nft_fib_ipv4` modules. The un
 
 ## Current Implementation
 
+- Enrollment also sends `fqdn`, from `hostname -f`, when it has a domain. `hostname` stays the kernel's, because the panel names the node after it.
 - Rust CLI with `serve`, `enroll`, `pin-panel-key`, `validate` and `health` commands.
 - TOML configuration for agent and relay modes.
 - Version, protocol range, mode, and capability discovery.

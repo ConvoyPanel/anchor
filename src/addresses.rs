@@ -27,6 +27,24 @@ async fn own_from(proc_net: &Path) -> Vec<IpAddr> {
         .collect()
 }
 
+/// Whether `address` is only reachable from this host or a private network:
+/// loopback, link-local, RFC 1918, a unique local IPv6 address, or
+/// 100.64.0.0/10, where a VPN such as Tailscale has its addresses.
+pub fn is_private(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || (first == 100 && second & 0xC0 == 64)
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+        }
+    }
+}
+
 /// The `host LOCAL` entries of `/proc/net/fib_trie`: each address is on a line
 /// of its own, followed by a line for each route it has. That is each address
 /// of the host, and 127.0.0.0/8.
@@ -132,7 +150,8 @@ fn parse_routes(contents: &str) -> Vec<Route> {
 pub(crate) mod testing {
     /// A node with 10.0.0.10/24 on vmbr0, a guest with a routed public address
     /// there, guests on 10.30.10.0/24, and a network behind one of them.
-    pub const ROUTES: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+    pub const ROUTES: &str =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
 vmbr0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0
 vmbr0\t0000000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
 vmbr1\t000A1E0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
@@ -174,6 +193,32 @@ mod tests {
             own_from(proc.path()).await,
             ["10.0.0.10", "::1", "2001:db8::7"].map(|address| address.parse::<IpAddr>().unwrap())
         );
+    }
+
+    #[test]
+    fn tells_private_addresses_from_public_ones() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.17.0.2",
+            "192.168.1.4",
+            "100.64.0.9",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(is_private(private.parse().unwrap()), "{private}");
+        }
+        for public in [
+            "203.0.113.7",
+            "100.128.0.1",
+            "2001:db8::1",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(!is_private(public.parse().unwrap()), "{public}");
+        }
     }
 
     #[tokio::test]

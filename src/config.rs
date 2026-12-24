@@ -363,6 +363,10 @@ impl Config {
                         "{} does not exist. Run the enrollment command from Convoy to create it",
                         path.display()
                     )),
+                    std::io::ErrorKind::PermissionDenied => Error::Configuration(format!(
+                        "could not read {}. Run this as root, or with sudo",
+                        path.display()
+                    )),
                     _ => {
                         Error::Configuration(format!("could not read {}: {error}", path.display()))
                     }
