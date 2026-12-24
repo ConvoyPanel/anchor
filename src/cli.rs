@@ -1,4 +1,9 @@
-use std::{net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::{Parser, Subcommand};
 use tokio::{net::TcpListener, sync::watch};
@@ -20,40 +25,69 @@ use crate::{
     tls::{self, Certificates, TlsListener},
 };
 
+/// Anchor connects this machine to a Convoy panel. On a Proxmox node it is the
+/// agent the panel manages the node through. On any other machine it is a relay
+/// that carries consoles.
 #[derive(Debug, Parser)]
-#[command(name = "anchor", version, about)]
+#[command(
+    name = "anchor",
+    version,
+    about = "Connects this machine to a Convoy panel",
+    long_about,
+    after_help = "To connect a machine, run the `anchor enroll` command Convoy shows when you add a node or a relay.\n\
+                  The service is anchor.service: `systemctl status anchor`, `journalctl -u anchor`."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+const ENROLL_EXAMPLES: &str = "\
+Examples:
+  Connect a Proxmox node. Convoy shows this command, filled in, when you add a
+  node and on the node's Settings page:
+    anchor enroll --panel-url https://panel.example.com \\
+      --token 'the token from Convoy' --panel-key sha256:<64 hex digits>
+
+  Connect a node the panel reaches over Tailscale only:
+    anchor enroll --bind-address 100.64.0.7 --panel-url ... --token ... --panel-key ...
+
+  Connect a relay, on a machine that isn't a Proxmox node:
+    anchor enroll --mode relay --panel-url ... --token ... --panel-key ...";
+
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the Anchor daemon.
+    /// Run Anchor. anchor.service does this.
     Serve {
-        #[arg(short, long, default_value = "/etc/anchor/anchor.toml")]
+        /// Anchor's configuration file.
+        #[arg(short, long, default_value = CONFIG)]
         config: PathBuf,
     },
-    /// Exchange a panel token for this installation's credentials.
+    /// Connect this machine to a panel.
     ///
-    /// Works with both kinds of token: one issued for an Anchor the panel
-    /// already has a row for, and an enrollment key that admits a machine the
-    /// panel has never seen. The panel tells them apart; nothing here has to.
+    /// Trades the token for this machine's own credentials, writes them to the
+    /// configuration file, and starts Anchor. Run it again with a new token to
+    /// connect to another panel or to replace the credentials. The settings
+    /// under [agent] in the file are kept.
+    #[command(after_help = ENROLL_EXAMPLES)]
     Enroll {
-        #[arg(long)]
+        /// The panel's address, as you open it in a browser.
+        #[arg(long, value_name = "URL", value_parser = panel_address)]
         panel_url: url::Url,
-        #[arg(long)]
+        /// The token in the command Convoy shows. It works once and expires.
+        #[arg(long, value_parser = enrollment_token)]
         token: String,
-        /// What this installation is going to run as. Only consulted when the
-        /// token is an enrollment key -- otherwise the panel already knows.
+        /// What this machine is: a Proxmox node (agent), or a relay for
+        /// consoles.
         #[arg(long, value_enum, default_value_t = Mode::Agent)]
         mode: Mode,
-        #[arg(short, long, default_value = "/etc/anchor/anchor.toml")]
+        /// Where to write the configuration.
+        #[arg(short, long, default_value = CONFIG)]
         config: PathBuf,
-        /// The panel's identity key: `sha256:<64 hex digits>`, as the panel's
-        /// enrollment command and `convoy panel-key` give it. Every reply from
-        /// the panel has to be signed with this key. `first-use` pins the key
-        /// the panel presents, for a link that never leaves the host.
+        /// The fingerprint of the panel's key, as Convoy's command and `convoy
+        /// panel-key` on the panel give it. Every reply from the panel has to
+        /// be signed with this key. `first-use` takes the key the panel
+        /// presents, for a link that never leaves the host.
         #[arg(long, value_name = "sha256:<hex>|first-use")]
         panel_key: Option<String>,
         /// Accept any certificate from the panel. Anyone on the network path
@@ -73,39 +107,86 @@ enum Command {
         #[arg(long, value_name = "IP")]
         bind_address: Option<IpAddr>,
     },
-    /// Pin the panel's identity key on an enrolled host, without a token or a
-    /// new enrollment.
+    /// Trust the panel's key on a machine that is already connected.
     ///
-    /// Fetches the panel's identity from the configured panel_url, checks it
-    /// against the fingerprint, and writes the key and the certificates the
-    /// panel vouches for to the configuration. A running Anchor uses them from
-    /// its next heartbeat.
+    /// For a node enrolled before panels had a key, or after the panel's key
+    /// was replaced. Needs no token. Anchor uses the key from its next
+    /// heartbeat, without a restart.
     PinPanelKey {
-        /// `sha256:<64 hex digits>`, as `convoy panel-key` prints it, or
-        /// `first-use` to pin the key the panel presents when none is pinned
-        /// yet.
+        /// `sha256:<64 hex digits>`, as `convoy panel-key` prints it on the
+        /// panel, or `first-use` to take the key the panel presents when none
+        /// is pinned yet.
         #[arg(value_name = "sha256:<hex>|first-use")]
         key: String,
-        #[arg(short, long, default_value = "/etc/anchor/anchor.toml")]
+        /// Anchor's configuration file.
+        #[arg(short, long, default_value = CONFIG)]
         config: PathBuf,
     },
-    /// Validate a configuration file without starting Anchor.
+    /// Check the configuration file without starting Anchor.
     Validate {
-        #[arg(short, long, default_value = "/etc/anchor/anchor.toml")]
+        /// Anchor's configuration file.
+        #[arg(short, long, default_value = CONFIG)]
         config: PathBuf,
     },
-    /// Check a running Anchor health endpoint.
+    /// Check that Anchor is running and answers.
+    ///
+    /// Asks it at the address in the configuration file, over HTTPS if it
+    /// serves that. Exits non-zero when it doesn't answer.
     Health {
-        #[arg(long, default_value = "http://127.0.0.1:2115/health")]
-        url: url::Url,
+        /// Anchor's configuration file.
+        #[arg(short, long, default_value = CONFIG)]
+        config: PathBuf,
+        /// Ask at this address instead, without reading the configuration.
+        #[arg(long, conflicts_with = "config")]
+        url: Option<url::Url>,
     },
+}
+
+const CONFIG: &str = "/etc/anchor/anchor.toml";
+
+/// `--panel-url`: the panel's scheme, host and port. Whatever page of it the
+/// admin had open when they copied the address doesn't matter.
+fn panel_address(text: &str) -> std::result::Result<url::Url, String> {
+    let mut url = url::Url::parse(text.trim())
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+        .ok_or("it has to start with https://, as in https://panel.example.com")?;
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+
+    Ok(url)
+}
+
+/// `--token`. An empty one is what a shell makes of an unset variable, and the
+/// panel's answer to it would be about the token's form.
+fn enrollment_token(text: &str) -> std::result::Result<String, String> {
+    match text.trim() {
+        "" => Err("it is empty. Copy the whole command from Convoy".into()),
+        token => Ok(token.to_owned()),
+    }
+}
+
+/// An agent's enrollment writes under /etc, runs `pveum` and starts a service.
+/// Without root it would only find out after it used up the token.
+fn require_root() -> Result<()> {
+    // SAFETY: geteuid(2) takes nothing and can't fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+
+    Err(Error::Enrollment(
+        "run this as root, or with sudo. Nothing was changed".into(),
+    ))
 }
 
 pub async fn run() -> Result<()> {
     tls::install_default_provider();
 
     match Cli::parse().command.unwrap_or(Command::Serve {
-        config: PathBuf::from("/etc/anchor/anchor.toml"),
+        config: PathBuf::from(CONFIG),
     }) {
         Command::Serve { config } => serve(config).await,
         Command::Enroll {
@@ -118,6 +199,10 @@ pub async fn run() -> Result<()> {
             panel_tls_sha256,
             bind_address,
         } => {
+            // A relay enrolls as the user its container runs as.
+            if mode == Mode::Agent {
+                require_root()?;
+            }
             if panel_tls_sha256.is_some() {
                 eprintln!(
                     "warning: --panel-tls-sha256 is deprecated and will be removed in the next release. Use \
@@ -137,14 +222,68 @@ pub async fn run() -> Result<()> {
             info!(path = %config.display(), "configuration is valid");
             Ok(())
         }
-        Command::Health { url } => {
-            let response = reqwest::get(url).await?;
-            if !response.status().is_success() {
-                return Err(Error::Health(response.status()));
-            }
+        Command::Health { config, url } => {
+            let url = match url {
+                Some(url) => {
+                    ask_health(reqwest::Client::builder(), &url).await?;
+                    url
+                }
+                None => health(&Config::load(&config).await?).await?,
+            };
+            println!("Anchor answers at {url}");
             Ok(())
         }
     }
+}
+
+/// Ask the Anchor `config` is for whether it is up, and return where.
+async fn health(config: &Config) -> Result<url::Url> {
+    let mut listener = config.listener();
+    if listener.ip().is_unspecified() {
+        listener.set_ip(match listener.ip() {
+            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+
+    let (scheme, client) = match config.tls {
+        Tls::Off => ("http", reqwest::Client::builder()),
+        // It serves this node's certificate, which is in no name the listener
+        // has and from no CA this node trusts, so it is compared with the file.
+        Tls::Proxmox => (
+            "https",
+            reqwest::Client::builder().use_preconfigured_tls(tls::local_proxmox_client_config(
+                Path::new(&config.agent.pve_local_dir),
+            )?),
+        ),
+    };
+    let url = url::Url::parse(&format!("{scheme}://{listener}/health"))
+        .expect("a socket address makes a URL");
+    ask_health(client, &url).await?;
+
+    Ok(url)
+}
+
+async fn ask_health(client: reqwest::ClientBuilder, url: &url::Url) -> Result<()> {
+    let response = client
+        .timeout(HEALTH_TIMEOUT)
+        // A proxy in the environment has nothing to do with this host.
+        .no_proxy()
+        .build()?
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|error| {
+            Error::Unhealthy(format!(
+                "Anchor doesn't answer at {url}: {}",
+                crate::error::chain(&error)
+            ))
+        })?;
+    if !response.status().is_success() {
+        return Err(Error::Health(response.status()));
+    }
+
+    Ok(())
 }
 
 async fn serve(path: PathBuf) -> Result<()> {
@@ -317,6 +456,8 @@ async fn serve(path: PathBuf) -> Result<()> {
 /// runs out, and inside the unit's `TimeoutStopSec`.
 const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(150);
 
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long a stop waits for requests in flight.
 const REQUEST_GRACE: Duration = Duration::from_secs(30);
 
@@ -331,19 +472,29 @@ async fn bind(config: &Config) -> Result<Bound> {
     let gate = Gate::new();
     match config.tls {
         Tls::Off => Ok(Bound::Plain(PlainListener::new(
-            TcpListener::bind(config.listener()).await?,
+            listen(config.listener()).await?,
             gate,
         ))),
         Tls::Proxmox => {
             let certificates = Certificates::load(&config.agent.pve_local_dir).await?;
             let server_config = Arc::new(certificates.server_config()?);
-            let listener = TcpListener::bind(config.listener()).await?;
+            let listener = listen(config.listener()).await?;
             Ok(Bound::Tls(
                 TlsListener::new(listener, server_config, gate)?,
                 certificates,
             ))
         }
     }
+}
+
+/// Bind `address`, with an error that says which one it was.
+async fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::bind(address).await.map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("could not listen on {address}: {error}"),
+        )
+    })
 }
 
 /// Resolves once the heartbeat has asked for a restart. Never resolves if the
@@ -385,6 +536,66 @@ mod tests {
         panel::settings::{previous_path, rejected_path, testing::config},
         port_forwards::{PortForwards, testing::FakeNft},
     };
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        use clap::CommandFactory;
+
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn takes_the_panels_address_from_any_of_its_pages() {
+        for (typed, used) in [
+            ("https://panel.example.com", "https://panel.example.com/"),
+            (
+                "https://panel.example.com/admin/nodes?page=2#x",
+                "https://panel.example.com/",
+            ),
+            (" https://203.0.113.7:8443/ ", "https://203.0.113.7:8443/"),
+            ("http://web:8081", "http://web:8081/"),
+        ] {
+            assert_eq!(panel_address(typed).unwrap().as_str(), used);
+        }
+        for wrong in ["panel.example.com", "panel.example.com:8443", "ftp://x", ""] {
+            assert!(panel_address(wrong).unwrap_err().contains("https://"));
+        }
+
+        assert_eq!(enrollment_token(" abc\n").unwrap(), "abc");
+        assert!(enrollment_token(" ").is_err());
+    }
+
+    /// Over HTTPS with the node's certificate, which nothing else on the host
+    /// trusts, and over plain HTTP.
+    #[tokio::test]
+    async fn health_asks_where_the_configuration_says() {
+        tls::install_default_provider();
+        let router = || axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+        let pve = tempfile::tempdir().unwrap();
+        let leaf = tls::testing::Ca::new("PVE Cluster Manager CA").issue(&["pve1"]);
+        leaf.install(pve.path(), "pve-ssl");
+        let mut secure = config(Mode::Agent);
+        secure.tls = Tls::Proxmox;
+        secure.agent.pve_local_dir = pve.path().display().to_string();
+        secure.listen_addr = SocketAddr::new(
+            Ipv4Addr::UNSPECIFIED.into(),
+            tls::testing::serve_https(&leaf, router()).await.port(),
+        );
+
+        let url = health(&secure).await.unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut plain = config(Mode::Agent);
+        plain.listen_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router()).await.unwrap() });
+        assert_eq!(health(&plain).await.unwrap().scheme(), "http");
+
+        plain.listen_addr = "127.0.0.1:9".parse().unwrap();
+        let error = health(&plain).await.unwrap_err();
+        assert!(error.to_string().contains("http://127.0.0.1:9"), "{error}");
+    }
 
     /// The settings a restart was meant to apply, written the way the
     /// heartbeat writes them: the old file kept beside the new one.
