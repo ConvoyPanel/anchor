@@ -108,12 +108,18 @@ pub async fn read(program: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
 const IPTABLES_NFT: &str = "/usr/sbin/iptables-nft-save";
 const IPTABLES_LEGACY: &str = "/usr/sbin/iptables-legacy-save";
 
+/// Whether Anchor made a table with this name.
+pub fn is_own_table(name: &str) -> bool {
+    name.starts_with("convoy_")
+}
+
 /// The NAT rules on this node, whoever made them.
 #[derive(Default)]
 pub struct NatRules {
     /// The output of `nft -j list ruleset`.
     pub nftables: Value,
-    /// The output of each `iptables-save -t nat` there is.
+    /// The output of each `iptables-save` there is. That of the old kernel
+    /// tables has the filter rules too, which nft shows for the new ones.
     pub iptables: Vec<String>,
 }
 
@@ -137,13 +143,13 @@ pub async fn nat_rules(nft_path: &str, proc_net: &Path) -> NatRules {
     if let Ok(saved) = read(IPTABLES_NFT, &["-t", "nat"]).await {
         save(saved);
     }
-    // The old kernel tables, which nft doesn't show. Only when they are in
-    // use, because asking for one creates it.
+    // The old kernel tables, which nft doesn't show. Without a name it shows
+    // those in use, and asking for another would create it.
     let legacy = tokio::fs::read_to_string(proc_net.join("ip_tables_names"))
         .await
         .unwrap_or_default();
-    if legacy.lines().any(|table| table.trim() == "nat")
-        && let Ok(saved) = read(IPTABLES_LEGACY, &["-t", "nat"]).await
+    if !legacy.trim().is_empty()
+        && let Ok(saved) = read(IPTABLES_LEGACY, &[]).await
     {
         save(saved);
     }

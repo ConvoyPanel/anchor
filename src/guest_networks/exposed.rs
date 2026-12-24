@@ -1,21 +1,27 @@
-//! Hand-made NAT that lets guests into the node's tailnet.
+//! Hand-made NAT that lets guests into a network the node is on by a tunnel.
 //!
 //! `iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE` is in many
-//! guides. Without `-o vmbr0` it also holds for what leaves through
-//! Tailscale's interface, so a guest reaches the tailnet with the node's own
-//! address, and whatever the tailnet lets the node do.
+//! guides. Without `-o vmbr0` it also holds for what leaves through Tailscale's
+//! interface or a WireGuard tunnel, so a guest reaches the other side with the
+//! node's own address, and whatever that lets the node do.
 
 use std::{net::Ipv4Addr, path::Path};
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{addresses::routes, config::AgentConfig, nft};
+use crate::{
+    addresses::{self, Route, TableRoute, routes},
+    config::AgentConfig,
+    nft,
+};
+
+type Network = (Ipv4Addr, u8);
 
 /// Tailscale's addresses.
-const TAILNET: (Ipv4Addr, u8) = (Ipv4Addr::new(100, 64, 0, 0), 10);
+const TAILNET: Network = (Ipv4Addr::new(100, 64, 0, 0), 10);
 
-const INTERFACE_PREFIX: &str = "tailscale";
+const TAILSCALE: &str = "tailscale";
 
 /// A bridge whose guests leave through Tailscale's interface as the node.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -25,20 +31,77 @@ pub struct Exposed {
     pub rule: String,
 }
 
-/// A rule that gives traffic to the tailnet the node's address.
+/// The same for a tunnel that isn't Tailscale's.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ExposedTunnel {
+    pub bridge: String,
+    pub interface: String,
+    pub rule: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exposure {
+    pub tailnet: Vec<Exposed>,
+    /// Without the tunnels guests may be meant to use. `None` when there is
+    /// no telling.
+    pub tunnels: Option<Vec<ExposedTunnel>>,
+}
+
+/// An interface that leads somewhere, and the networks there.
+struct Way {
+    interface: String,
+    networks: Vec<Network>,
+}
+
+/// A rule that gives traffic the node's address.
 #[derive(Debug, PartialEq, Eq)]
 struct Rule {
     /// The networks it is for. Empty for all of them.
-    sources: Vec<(Ipv4Addr, u8)>,
+    sources: Vec<Network>,
+    /// The way out it names, and whether it is for every other one instead.
+    out: Option<(String, bool)>,
+    /// The same for where the traffic goes.
+    destination: Option<(Network, bool)>,
     text: String,
 }
 
-/// Every bridge with such a rule, once. None on a node without Tailscale.
-pub async fn read(agent: &AgentConfig) -> Vec<Exposed> {
-    let interfaces = Path::new(&agent.sys_net_dir);
-    if !has_tailscale(interfaces).await {
-        return Vec::new();
+impl Rule {
+    fn is_for(&self, guests: Network, way: &Way) -> bool {
+        let from =
+            self.sources.is_empty() || self.sources.iter().any(|source| overlap(*source, guests));
+        let out = self
+            .out
+            .as_ref()
+            .is_none_or(|(name, others)| matches(name, &way.interface) != *others);
+        let to = self.destination.is_none_or(|(destination, others)| {
+            way.networks.iter().any(|network| match others {
+                false => overlap(destination, *network),
+                true => !contains(destination, *network),
+            })
+        });
+
+        from && out && to
     }
+}
+
+/// Look at every rule, bridge and tunnel there is.
+pub async fn read(agent: &AgentConfig) -> Exposure {
+    let interfaces = Path::new(&agent.sys_net_dir);
+    let names = names(interfaces).await;
+    let tailscale = names.iter().find(|name| name.starts_with(TAILSCALE));
+    let mut tunnels = Vec::new();
+    for name in &names {
+        if !name.starts_with(TAILSCALE) && is_tunnel(&interfaces.join(name)).await {
+            tunnels.push(name);
+        }
+    }
+    if tailscale.is_none() && tunnels.is_empty() {
+        return Exposure {
+            tunnels: Some(Vec::new()),
+            ..Exposure::default()
+        };
+    }
+
     let proc_net = Path::new(&agent.proc_net_dir);
     let nat = nft::nat_rules(&agent.nft_path, proc_net).await;
     // iptables first: its rules read like the ones an admin typed.
@@ -48,51 +111,201 @@ pub async fn read(agent: &AgentConfig) -> Vec<Exposed> {
         .flat_map(|saved| saved.lines().filter_map(iptables_rule))
         .collect();
     rules.extend(nftables(&nat.nftables));
-
     let routes = routes(proc_net).await;
+    let bridges = guest_networks(&routes, interfaces);
+
+    let tailnet = tailscale
+        .map(|interface| Way {
+            interface: interface.clone(),
+            networks: vec![TAILNET],
+        })
+        .iter()
+        .flat_map(|way| exposed_to(way, &bridges, &rules))
+        .collect();
+    let tables = match tunnels.is_empty() {
+        true => Ok(Vec::new()),
+        false => addresses::all_routes(&agent.ip_path).await,
+    };
+    let tunnels = match tables {
+        Ok(tables) => Some(
+            tunnels
+                .into_iter()
+                .filter(|name| !is_on_purpose(name, &tables, &nat))
+                .map(|name| Way {
+                    interface: name.clone(),
+                    networks: networks(&routes, name),
+                })
+                .filter(|way| !way.networks.is_empty())
+                .flat_map(|way| {
+                    exposed_to(&way, &bridges, &rules)
+                        .into_iter()
+                        .map(|Exposed { bridge, rule }| ExposedTunnel {
+                            bridge,
+                            interface: way.interface.clone(),
+                            rule,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "could not read this node's routes, so its tunnels stay open to guests");
+            None
+        }
+    };
+
+    Exposure { tailnet, tunnels }
+}
+
+/// Each bridge once, with the first rule that lets its guests out by `way`.
+fn exposed_to(way: &Way, bridges: &[(String, Network)], rules: &[Rule]) -> Vec<Exposed> {
     let mut exposed: Vec<Exposed> = Vec::new();
-    for route in &routes {
-        let attached = route.gateway.is_none() && route.length > 0;
-        if !attached
-            || exposed.iter().any(|found| found.bridge == route.interface)
-            || !interfaces.join(&route.interface).join("bridge").exists()
-        {
+    for (bridge, network) in bridges {
+        if exposed.iter().any(|found| found.bridge == *bridge) {
             continue;
         }
-        let network = (route.network, route.length);
-        if let Some(rule) = rules.iter().find(|rule| {
-            rule.sources.is_empty() || rule.sources.iter().any(|source| overlap(*source, network))
-        }) {
+        if let Some(rule) = rules.iter().find(|rule| rule.is_for(*network, way)) {
             exposed.push(Exposed {
-                bridge: route.interface.clone(),
+                bridge: bridge.clone(),
                 rule: rule.text.clone(),
             });
         }
     }
-    exposed.sort_by(|a, b| a.bridge.cmp(&b.bridge));
 
     exposed
 }
 
-async fn has_tailscale(interfaces: &Path) -> bool {
-    let Ok(mut entries) = tokio::fs::read_dir(interfaces).await else {
-        return false;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(INTERFACE_PREFIX)
-        {
-            return true;
+/// Whether guests may be meant to use this tunnel. What can't be told apart
+/// from that counts as well: a guest network that worked must go on working.
+fn is_on_purpose(tunnel: &str, tables: &[TableRoute], nat: &nft::NatRules) -> bool {
+    let carries_more = tables.iter().any(|route| {
+        // A default route, which some tunnels split into halves, or a table
+        // that only what a rule picks goes by.
+        route.interface == tunnel && (route.length <= 1 || !route.in_main_table)
+    });
+
+    carries_more
+        || nat
+            .iptables
+            .iter()
+            .flat_map(|saved| saved.lines())
+            .any(|line| iptables_names(line, tunnel))
+        || nftables_names(&nat.nftables, tunnel)
+}
+
+/// Whether a line of `iptables-save` is for what leaves by `interface`.
+fn iptables_names(line: &str, interface: &str) -> bool {
+    let words = nft::words(line);
+
+    words.windows(2).enumerate().any(|(index, pair)| {
+        let others = index > 0 && words[index - 1] == "!";
+        pair[0] == "-o" && !others && pair[1] != "+" && matches(&pair[1], interface)
+    })
+}
+
+/// Whether a rule of anybody but Anchor in `nft -j list ruleset` is for what
+/// leaves by `interface`.
+fn nftables_names(ruleset: &Value, interface: &str) -> bool {
+    objects(ruleset)
+        .filter_map(|object| object.get("rule"))
+        .filter(|rule| !rule["table"].as_str().is_some_and(nft::is_own_table))
+        .filter_map(|rule| rule["expr"].as_array())
+        .flatten()
+        .any(|expression| match expression.get("match") {
+            Some(test) if is_way_out(&test["left"]) => {
+                test["op"] != "!=" && mentions(&test["right"], interface)
+            }
+            // A verdict map or a set with more than the interface in it.
+            _ => has_way_out(expression) && mentions(expression, interface),
+        })
+}
+
+fn is_way_out(expression: &Value) -> bool {
+    matches!(expression["meta"]["key"].as_str(), Some("oifname" | "oif"))
+}
+
+fn has_way_out(value: &Value) -> bool {
+    is_way_out(value) || children(value).any(has_way_out)
+}
+
+/// Whether `interface` is in `value`. A named set isn't looked up, and could
+/// have it.
+fn mentions(value: &Value, interface: &str) -> bool {
+    match value.as_str() {
+        Some(text) => {
+            text.starts_with('@') || (!matches!(text, "*" | "+") && matches(text, interface))
+        }
+        None => children(value).any(|child| mentions(child, interface)),
+    }
+}
+
+fn children(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten().chain(
+        value
+            .as_object()
+            .into_iter()
+            .flat_map(|object| object.values()),
+    )
+}
+
+/// The names of this node's interfaces, sorted.
+async fn names(interfaces: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(interfaces).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            names.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
+    names.sort();
 
-    false
+    names
+}
+
+/// Whether `interface`, a folder of `/sys/class/net`, is WireGuard's or one a
+/// program such as ZeroTier or OpenVPN made. A guest's own is as well, but it
+/// is a port of a bridge.
+async fn is_tunnel(interface: &Path) -> bool {
+    if interface.join("master").exists() {
+        return false;
+    }
+
+    interface.join("tun_flags").exists()
+        || tokio::fs::read_to_string(interface.join("uevent"))
+            .await
+            .is_ok_and(|uevent| uevent.lines().any(|line| line == "DEVTYPE=wireguard"))
+}
+
+/// The networks guests are on: those of a bridge, or of a VLAN on one.
+fn guest_networks(routes: &[Route], interfaces: &Path) -> Vec<(String, Network)> {
+    let is_bridge = |name: &str| interfaces.join(name).join("bridge").exists();
+    let mut networks: Vec<_> = routes
+        .iter()
+        .filter(|route| route.gateway.is_none() && route.length > 0)
+        .filter(|route| {
+            is_bridge(&route.interface)
+                || route.interface.rsplit_once('.').is_some_and(|(bridge, _)| {
+                    let below = format!("lower_{bridge}");
+                    is_bridge(bridge) && interfaces.join(&route.interface).join(below).exists()
+                })
+        })
+        .map(|route| (route.interface.clone(), (route.network, route.length)))
+        .collect();
+    networks.sort();
+
+    networks
+}
+
+/// Where `interface` leads.
+fn networks(routes: &[Route], interface: &str) -> Vec<Network> {
+    routes
+        .iter()
+        .filter(|route| route.interface == interface)
+        .map(|route| (route.network, route.length))
+        .collect()
 }
 
 /// Whether two networks have an address in common.
-fn overlap(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
+fn overlap(a: Network, b: Network) -> bool {
     let length = a.1.min(b.1);
     let mask = u32::MAX
         .checked_shl(32 - u32::from(length))
@@ -101,7 +314,12 @@ fn overlap(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
     u32::from(a.0) & mask == u32::from(b.0) & mask
 }
 
-fn network(text: &str) -> Option<(Ipv4Addr, u8)> {
+/// Whether every address of `inner` is in `outer`.
+fn contains(outer: Network, inner: Network) -> bool {
+    outer.1 <= inner.1 && overlap(outer, inner)
+}
+
+fn network(text: &str) -> Option<Network> {
     let (address, length) = text.split_once('/').unwrap_or((text, "32"));
 
     Some((
@@ -110,20 +328,17 @@ fn network(text: &str) -> Option<(Ipv4Addr, u8)> {
     ))
 }
 
-/// Whether traffic leaving by an interface called `name` can be on its way to
-/// the tailnet. `+` and `*` end a prefix.
-fn is_tailscale(name: &str) -> bool {
+/// Whether `name` in a rule is for `interface`. `+` and `*` end a prefix.
+fn matches(name: &str, interface: &str) -> bool {
     match name.strip_suffix(['+', '*']) {
-        Some(prefix) => {
-            INTERFACE_PREFIX.starts_with(prefix) || prefix.starts_with(INTERFACE_PREFIX)
-        }
-        None => name.starts_with(INTERFACE_PREFIX),
+        Some(prefix) => interface.starts_with(prefix),
+        None => name == interface,
     }
 }
 
-/// A line of `iptables-save -t nat`. A rule with a match this doesn't know,
-/// such as Tailscale's own, which goes by a packet mark, is left out: it may
-/// not hold for guests at all.
+/// A line of `iptables-save`. A rule with a match this doesn't know, such as
+/// Tailscale's own, which goes by a packet mark, is left out: it may not hold
+/// for guests at all.
 fn iptables_rule(line: &str) -> Option<Rule> {
     let words = nft::words(line);
     let mut words = words.iter().map(String::as_str);
@@ -131,21 +346,32 @@ fn iptables_rule(line: &str) -> Option<Rule> {
         return None;
     }
 
-    let mut sources = Vec::new();
+    let mut rule = Rule {
+        sources: Vec::new(),
+        out: None,
+        destination: None,
+        text: line.trim().to_owned(),
+    };
     let mut translates = false;
     let mut negated = false;
     while let Some(option) = words.next() {
-        let applies = match option {
+        let known = match option {
             "!" => {
                 negated = true;
                 continue;
             }
             "-s" => {
-                sources.push(network(words.next()?)?);
+                rule.sources.push(network(words.next()?)?);
                 !negated
             }
-            "-d" => overlap(network(words.next()?)?, TAILNET) != negated,
-            "-o" => is_tailscale(words.next()?) != negated,
+            "-d" => {
+                rule.destination = Some((network(words.next()?)?, negated));
+                true
+            }
+            "-o" => {
+                rule.out = Some((words.next()?.to_owned(), negated));
+                true
+            }
             "-j" => {
                 translates = matches!(words.next()?, "MASQUERADE" | "SNAT");
                 true
@@ -156,39 +382,37 @@ fn iptables_rule(line: &str) -> Option<Rule> {
             "--random" | "--random-fully" | "--persistent" => true,
             _ => false,
         };
-        if !applies {
+        if !known {
             return None;
         }
         negated = false;
     }
 
-    translates.then(|| Rule {
-        sources,
-        text: line.trim().to_owned(),
-    })
+    translates.then_some(rule)
+}
+
+fn objects(ruleset: &Value) -> impl Iterator<Item = &serde_json::Map<String, Value>> {
+    ruleset["nftables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
 }
 
 /// The rules in the output of `nft -j list ruleset`, in chains on the
 /// postrouting hook. Again only those whose every match is known.
 fn nftables(ruleset: &Value) -> Vec<Rule> {
-    let objects = || {
-        ruleset["nftables"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_object)
-    };
     let chain_of = |object: &Value, name: &str| {
         [&object["family"], &object["table"], &object[name]]
             .map(|value| value.as_str().map(str::to_owned))
     };
-    let postrouting: Vec<_> = objects()
+    let postrouting: Vec<_> = objects(ruleset)
         .filter_map(|object| object.get("chain"))
         .filter(|chain| chain["hook"] == "postrouting")
         .map(|chain| chain_of(chain, "name"))
         .collect();
 
-    objects()
+    objects(ruleset)
         .filter_map(|object| object.get("rule"))
         .filter(|rule| matches!(rule["family"].as_str(), Some("ip" | "inet")))
         .filter(|rule| postrouting.contains(&chain_of(rule, "chain")))
@@ -197,25 +421,39 @@ fn nftables(ruleset: &Value) -> Vec<Rule> {
 }
 
 fn nftables_rule(rule: &Value) -> Option<Rule> {
-    let mut sources = Vec::new();
+    let mut found = Rule {
+        sources: Vec::new(),
+        out: None,
+        destination: None,
+        text: String::new(),
+    };
     let mut target = None;
     let mut matches = String::new();
     for expression in rule["expr"].as_array()? {
         if let Some(test) = expression.get("match") {
             let equal = matches!(test["op"].as_str(), Some("==" | "in"));
             let (left, right) = (&test["left"], &test["right"]);
-            if left["payload"]["protocol"] == "ip" && left["payload"]["field"] == "saddr" && equal {
+            let field = match left["payload"]["protocol"].as_str() {
+                Some("ip") => left["payload"]["field"].as_str(),
+                _ => None,
+            };
+            if field == Some("saddr") && equal {
                 let source = nftables_network(right)?;
                 matches.push_str(&format!("ip saddr {}/{} ", source.0, source.1));
-                sources.push(source);
-            } else if left["payload"]["protocol"] == "ip" && left["payload"]["field"] == "daddr" {
-                if overlap(nftables_network(right)?, TAILNET) != equal {
-                    return None;
-                }
+                found.sources.push(source);
+            } else if field == Some("daddr") {
+                let destination = nftables_network(right)?;
+                let not = if equal { "" } else { "!= " };
+                matches.push_str(&format!(
+                    "ip daddr {not}{}/{} ",
+                    destination.0, destination.1
+                ));
+                found.destination = Some((destination, !equal));
             } else if left["meta"]["key"] == "oifname" {
-                if is_tailscale(right.as_str()?) != equal {
-                    return None;
-                }
+                let name = right.as_str()?;
+                let not = if equal { "" } else { "!= " };
+                matches.push_str(&format!("oifname {not}\"{name}\" "));
+                found.out = Some((name.to_owned(), !equal));
             } else {
                 return None;
             }
@@ -227,20 +465,18 @@ fn nftables_rule(rule: &Value) -> Option<Rule> {
             return None;
         }
     }
+    found.text = format!(
+        "nftables table {} {}, chain {}: {matches}{}",
+        rule["family"].as_str()?,
+        rule["table"].as_str()?,
+        rule["chain"].as_str()?,
+        target?
+    );
 
-    Some(Rule {
-        sources,
-        text: format!(
-            "nftables table {} {}, chain {}: {matches}{}",
-            rule["family"].as_str()?,
-            rule["table"].as_str()?,
-            rule["chain"].as_str()?,
-            target?
-        ),
-    })
+    Some(found)
 }
 
-fn nftables_network(value: &Value) -> Option<(Ipv4Addr, u8)> {
+fn nftables_network(value: &Value) -> Option<Network> {
     if let Some(address) = value.as_str() {
         return network(address);
     }
@@ -259,15 +495,27 @@ mod tests {
     use super::*;
     use crate::{addresses::testing::ROUTES, port_forwards::testing::FakeNft};
 
-    fn sources(line: &str) -> Option<Vec<(Ipv4Addr, u8)>> {
-        iptables_rule(line).map(|rule| rule.sources)
+    const GUESTS: Network = (Ipv4Addr::new(10, 30, 10, 0), 24);
+
+    fn way(interface: &str, network: &str) -> Way {
+        Way {
+            interface: interface.into(),
+            networks: vec![super::network(network).unwrap()],
+        }
+    }
+
+    /// Whether `line` gives the guests the node's address in the tailnet.
+    fn lets_in(line: &str) -> bool {
+        iptables_rule(line).is_some_and(|rule| {
+            assert_eq!(rule.text, line);
+            rule.is_for(GUESTS, &way("tailscale0", "100.64.0.0/10"))
+        })
     }
 
     #[test]
     fn finds_the_iptables_rules_that_hold_for_every_way_out() {
-        let guests = Some(vec![("10.30.10.0".parse().unwrap(), 24)]);
-
         for line in [
+            "-A POSTROUTING -j MASQUERADE",
             "-A POSTROUTING -s 10.30.10.0/24 -j MASQUERADE",
             "-A POSTROUTING -s 10.30.10.0/24 ! -d 10.0.0.0/8 -j MASQUERADE",
             "-A POSTROUTING -s 10.30.10.0/24 ! -o vmbr1 -j MASQUERADE",
@@ -276,11 +524,11 @@ mod tests {
             "-A POSTROUTING -s 10.30.10.0/24 -p tcp -m tcp -j MASQUERADE --to-ports 1024-65535 --random",
             "-A POSTROUTING -s 10.30.10.0/24 -m comment --comment \"guests -o vmbr0\" -j SNAT --to-source 203.0.113.7",
         ] {
-            assert_eq!(sources(line), guests, "{line}");
+            assert!(lets_in(line), "{line}");
         }
-        assert_eq!(sources("-A POSTROUTING -j MASQUERADE"), Some(Vec::new()));
 
         for line in [
+            "-A POSTROUTING -s 10.40.0.0/16 -j MASQUERADE",
             "-A POSTROUTING -s 10.30.10.0/24 -o vmbr0 -j MASQUERADE",
             "-A POSTROUTING -s 10.30.10.0/24 ! -o tailscale0 -j MASQUERADE",
             "-A POSTROUTING -s 10.30.10.0/24 -d 192.168.0.0/16 -j MASQUERADE",
@@ -292,7 +540,7 @@ mod tests {
             "-A POSTROUTING -m mark --mark 0x40000/0xff0000 -j MASQUERADE",
             ":POSTROUTING ACCEPT [0:0]",
         ] {
-            assert_eq!(sources(line), None, "{line}");
+            assert!(!lets_in(line), "{line}");
         }
     }
 
@@ -320,17 +568,24 @@ mod tests {
         );
         let masquerade = json!({ "masquerade": null });
 
-        let found = nftables(&ruleset(&json!([
-            from,
-            { "counter": { "packets": 1, "bytes": 2 } },
-            masquerade,
-        ])));
+        let tailnet = way("tailscale0", "100.64.0.0/10");
+        let found = |expr: &Value| {
+            nftables(&ruleset(expr))
+                .into_iter()
+                .filter(|rule| rule.is_for(GUESTS, &tailnet))
+                .map(|rule| rule.text)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            found,
-            [Rule {
-                sources: vec![("10.30.10.0".parse().unwrap(), 24)],
-                text: "nftables table ip nat, chain post: ip saddr 10.30.10.0/24 masquerade".into(),
-            }]
+            found(&json!([
+                from,
+                matches("!=", &out, &json!("vmbr1")),
+                { "counter": { "packets": 1, "bytes": 2 } },
+                masquerade,
+            ])),
+            [
+                "nftables table ip nat, chain post: ip saddr 10.30.10.0/24 oifname != \"vmbr1\" masquerade"
+            ]
         );
 
         for expr in [
@@ -343,7 +598,7 @@ mod tests {
             ]),
             json!([from, { "accept": null }]),
         ] {
-            assert_eq!(nftables(&ruleset(&expr)), [], "{expr}");
+            assert!(found(&expr).is_empty(), "{expr}");
         }
     }
 
@@ -371,15 +626,183 @@ mod tests {
         }
 
         // Nowhere to get out to.
-        assert_eq!(read(&config.agent).await, []);
+        assert_eq!(read(&config.agent).await.tailnet, []);
 
         std::fs::create_dir(dir.join("tailscale0")).unwrap();
         assert_eq!(
-            read(&config.agent).await,
+            read(&config.agent).await.tailnet,
             [Exposed {
                 bridge: "vmbr1".into(),
                 rule: "nftables table ip nat, chain post: ip saddr 10.30.0.0/16 masquerade".into(),
             }]
         );
+    }
+
+    /// Guests on vmbr1 and a VLAN of it, masqueraded wherever they go, with a
+    /// WireGuard tunnel to an office and a ZeroTier network.
+    fn node_with_tunnels() -> (FakeNft, crate::config::Config) {
+        let nft = FakeNft::recording();
+        let config = nft.config();
+        let dir = nft.dir.path();
+        std::fs::write(
+            dir.join("route"),
+            format!(
+                "{ROUTES}wg0\t0000320A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+                 zt5u4y\t0000930A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+                 vmbr1.20\t00141E0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+            ),
+        )
+        .unwrap();
+        rules(&nft, &[json!([{ "masquerade": null }])]);
+        for folder in [
+            "vmbr1/bridge",
+            "vmbr1.20/lower_vmbr1",
+            "wg0",
+            "zt5u4y",
+            "tap100i0/master",
+        ] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        std::fs::write(dir.join("wg0/uevent"), "DEVTYPE=wireguard\nINTERFACE=wg0\n").unwrap();
+        for tap in ["zt5u4y", "tap100i0"] {
+            std::fs::write(dir.join(tap).join("tun_flags"), "0x1002\n").unwrap();
+        }
+
+        (nft, config)
+    }
+
+    fn rules(nft: &FakeNft, rules: &[Value]) {
+        let mut ruleset = ruleset(&json!([{ "accept": null }]));
+        let objects = ruleset["nftables"].as_array_mut().unwrap();
+        objects.extend(rules.iter().map(|expr| {
+            json!({ "rule": { "family": "ip", "table": "nat", "chain": "post", "expr": expr } })
+        }));
+        std::fs::write(nft.dir.path().join("ruleset"), ruleset.to_string()).unwrap();
+    }
+
+    async fn exposed_tunnels(config: &crate::config::Config) -> Option<Vec<(String, String)>> {
+        let found = read(&config.agent).await.tunnels?;
+        Some(
+            found
+                .into_iter()
+                .map(|tunnel| (tunnel.interface, tunnel.bridge))
+                .collect(),
+        )
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Option<Vec<(String, String)>> {
+        Some(
+            pairs
+                .iter()
+                .map(|(interface, bridge)| ((*interface).into(), (*bridge).into()))
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn names_the_tunnels_guests_get_into_by_accident() {
+        let (_nft, config) = node_with_tunnels();
+
+        assert_eq!(
+            exposed_tunnels(&config).await,
+            pairs(&[
+                ("wg0", "vmbr1"),
+                ("wg0", "vmbr1.20"),
+                ("zt5u4y", "vmbr1"),
+                ("zt5u4y", "vmbr1.20"),
+            ])
+        );
+    }
+
+    /// A tunnel guests are routed through has to go on working.
+    #[tokio::test]
+    async fn leaves_out_a_tunnel_guests_may_be_meant_to_use() {
+        let (nft, config) = node_with_tunnels();
+        let dir = nft.dir.path();
+        let everything = || json!([{ "masquerade": null }]);
+        let out = json!({ "meta": { "key": "oifname" } });
+        let others = pairs(&[("zt5u4y", "vmbr1"), ("zt5u4y", "vmbr1.20")]);
+
+        // The node's way to the internet, or that of the traffic a rule picks.
+        for (file, routes) in [
+            ("ip-4", r#"[{"dst":"default","dev":"wg0"}]"#),
+            ("ip-4", r#"[{"dst":"128.0.0.0/1","dev":"wg0"}]"#),
+            (
+                "ip-4",
+                r#"[{"dst":"10.50.0.0/16","dev":"wg0","table":"100"}]"#,
+            ),
+            ("ip-6", r#"[{"dst":"default","dev":"wg0","table":"51820"}]"#),
+        ] {
+            std::fs::write(dir.join(file), routes).unwrap();
+            assert_eq!(exposed_tunnels(&config).await, others, "{routes}");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+
+        // A rule for it, whatever it does.
+        for expression in [
+            matches("==", &out, &json!("wg0")),
+            matches("==", &out, &json!("wg*")),
+            matches("==", &out, &json!({ "set": ["vmbr0", "wg0"] })),
+            json!({ "vmap": { "key": out, "data": { "set": [["wg0", { "accept": null }]] } } }),
+        ] {
+            rules(
+                &nft,
+                &[everything(), json!([expression, { "accept": null }])],
+            );
+            assert_eq!(exposed_tunnels(&config).await, others, "{expression}");
+        }
+
+        // These say nothing about guests in the tunnel.
+        for expression in [
+            matches(
+                "==",
+                &json!({ "meta": { "key": "iifname" } }),
+                &json!("wg0"),
+            ),
+            matches("==", &out, &json!("vmbr0")),
+        ] {
+            rules(
+                &nft,
+                &[everything(), json!([expression, { "accept": null }])],
+            );
+            assert_eq!(
+                exposed_tunnels(&config).await.unwrap().len(),
+                4,
+                "{expression}"
+            );
+        }
+
+        // Guests arrive with their own address, or not at all.
+        rules(
+            &nft,
+            &[json!([matches("==", &out, &json!("vmbr0")), { "masquerade": null }])],
+        );
+        assert_eq!(exposed_tunnels(&config).await, pairs(&[]));
+    }
+
+    #[tokio::test]
+    async fn names_no_tunnel_when_it_cannot_read_the_routes() {
+        let (nft, config) = node_with_tunnels();
+        std::fs::write(nft.dir.path().join("ip-4"), "not JSON").unwrap();
+
+        assert_eq!(exposed_tunnels(&config).await, None);
+    }
+
+    #[test]
+    fn finds_an_interface_in_an_iptables_rule() {
+        for line in [
+            "-A FORWARD -o wg0 -j ACCEPT",
+            "-A POSTROUTING -s 10.30.10.0/24 -o wg+ -j MASQUERADE",
+        ] {
+            assert!(iptables_names(line, "wg0"), "{line}");
+        }
+        for line in [
+            "-A FORWARD -i wg0 -j ACCEPT",
+            "-A POSTROUTING ! -o wg0 -j MASQUERADE",
+            "-A POSTROUTING -o + -j MASQUERADE",
+            "-A POSTROUTING -o wg01 -j MASQUERADE",
+        ] {
+            assert!(!iptables_names(line, "wg0"), "{line}");
+        }
     }
 }

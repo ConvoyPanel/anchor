@@ -101,6 +101,10 @@ struct Heartbeat<'a> {
     /// address, through a NAT rule somebody made. Empty when there are none.
     #[serde(skip_serializing_if = "Option::is_none")]
     tailnet_exposed: Option<Vec<guest_networks::Exposed>>,
+    /// The same for the node's other tunnels, without those guests may be
+    /// meant to use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tunnels_exposed: Option<Vec<guest_networks::ExposedTunnel>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -508,7 +512,10 @@ async fn send(
     }
     if let Some(guests) = &state.guest_networks {
         report.guest_networks = guests.status().await;
-        report.tailnet_exposed = guests.exposed();
+        if let Some(exposed) = guests.exposed() {
+            report.tailnet_exposed = Some(exposed.tailnet);
+            report.tunnels_exposed = exposed.tunnels;
+        }
     }
     let body = serde_json::to_vec(&report).expect("a heartbeat serializes");
 
@@ -899,6 +906,7 @@ fn heartbeat<'a>(
         api_certificates: Vec::new(),
         guest_networks: None,
         tailnet_exposed: None,
+        tunnels_exposed: None,
     }
 }
 
@@ -1083,6 +1091,7 @@ mod tests {
         let requests = seen.lock().unwrap();
         assert_eq!(requests[0].get("tailnet_exposed"), None);
         assert_eq!(requests[1]["tailnet_exposed"], json!([]));
+        assert_eq!(requests[1]["tunnels_exposed"], json!([]));
         assert_eq!(requests[0].get("guest_networks"), None);
         assert_eq!(requests[1]["guest_networks"]["revision"], "g1");
         assert_eq!(requests[1]["guest_networks"]["error"], json!(null));

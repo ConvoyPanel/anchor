@@ -49,6 +49,9 @@ a proxy on another machine needs `bind_address` first, see below.
 - **Separated servers can't reach each other through the node.** With port isolation on, a guest could still send
   another one's traffic to the node, which routed it back into the same bridge. The panel can have Anchor drop it.
   Port forwards still work. The capability is `networking.guest_networks.isolate`.
+- **The same for WireGuard, ZeroTier and OpenVPN tunnels.** A NAT rule without `-o` lets guests into those as well.
+  Anchor reports it, and blocks it if the panel asks. It leaves a tunnel alone that has a default route, a routing
+  table of its own or a firewall rule that names it. The capability is `networking.guest_networks.tunnels`.
 - **A heartbeat on request.** The panel can ask a node or relay to report at once, also at the panel's new address,
   and gets the reason when that address can't be reached. The capability is `config.check_in`.
 - **Free space for migrations.** Anchor tells the panel how much room the export and download folders have. The

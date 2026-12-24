@@ -130,6 +130,9 @@ pub const PORT_FORWARD_ADDRESS_CAPABILITY: &str = "networking.port_forwards.addr
 pub const GUEST_NETWORKS_CAPABILITY: &str = "networking.guest_networks";
 /// It takes `isolate_guests` for a network.
 pub const ISOLATE_GUESTS_CAPABILITY: &str = "networking.guest_networks.isolate";
+/// It takes `block_tunnels` for a network, and its heartbeat has
+/// `tunnels_exposed`.
+pub const BLOCK_TUNNELS_CAPABILITY: &str = "networking.guest_networks.tunnels";
 pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// This build applies the settings the panel sends in its heartbeat reply, so
 /// the panel is free to send them. Reported by agents and relays alike, and in
@@ -228,6 +231,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             if config.agent.guest_networks_enabled {
                 capabilities.push(GUEST_NETWORKS_CAPABILITY);
                 capabilities.push(ISOLATE_GUESTS_CAPABILITY);
+                capabilities.push(BLOCK_TUNNELS_CAPABILITY);
             }
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
             capabilities.push(CHECK_IN_CAPABILITY);

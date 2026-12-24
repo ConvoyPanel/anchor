@@ -12,9 +12,6 @@ use serde_json::Value;
 use super::Protocol;
 use crate::nft;
 
-/// Tables with this prefix are Anchor's own.
-const OWN_PREFIX: &str = "convoy_";
-
 /// A rule that redirects traffic arriving at this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -71,11 +68,7 @@ fn nftables(ruleset: &Value) -> Vec<Rule> {
     objects()
         .filter_map(|object| object.get("rule"))
         .filter(|rule| matches!(rule["family"].as_str(), Some("ip" | "inet")))
-        .filter(|rule| {
-            !rule["table"]
-                .as_str()
-                .is_some_and(|table| table.starts_with(OWN_PREFIX))
-        })
+        .filter(|rule| !rule["table"].as_str().is_some_and(nft::is_own_table))
         .filter(|rule| {
             let chain = [&rule["family"], &rule["table"], &rule["chain"]].map(Value::as_str);
             !elsewhere.contains(&chain)

@@ -25,7 +25,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use exposed::Exposed;
+pub use exposed::{Exposed, ExposedTunnel};
+
+use exposed::Exposure;
 
 use crate::{
     Result,
@@ -83,6 +85,9 @@ pub struct Network {
     /// Keep the guests from starting connections into the node's tailnet.
     #[serde(default)]
     pub block_tailscale: bool,
+    /// The same for the tunnels in [`Exposure::tunnels`].
+    #[serde(default)]
+    pub block_tunnels: bool,
     /// Keep the guests from reaching each other by way of the node, which
     /// routes what one of them sends for another back into the bridge. Port
     /// isolation in Proxmox only stops what passes the bridge itself.
@@ -140,9 +145,9 @@ pub struct GuestNetworks {
     state: tokio::sync::Mutex<State>,
     /// Where the panel's requests came from, and when each address last did.
     panel: Mutex<HashMap<IpAddr, Instant>>,
-    /// The bridges whose guests get into the tailnet as the node. `None`
-    /// before the first look.
-    exposed: Mutex<Option<Vec<Exposed>>>,
+    /// The bridges whose guests get into the tailnet or a tunnel as the node.
+    /// `None` before the first look.
+    exposed: Mutex<Option<Exposure>>,
 }
 
 impl GuestNetworks {
@@ -220,21 +225,33 @@ impl GuestNetworks {
         state.saved.as_ref().map(|_| state.status.clone())
     }
 
-    /// Which bridges a NAT rule lets into the tailnet as the node, whatever the
-    /// setting is.
-    pub fn exposed(&self) -> Option<Vec<Exposed>> {
+    /// Which bridges a NAT rule lets into the tailnet or a tunnel as the node,
+    /// whatever the setting is.
+    pub fn exposed(&self) -> Option<Exposure> {
         self.exposed.lock().expect("exposed bridges lock").clone()
     }
 
     pub async fn look_for_exposed(&self) {
-        let found = exposed::read(&self.config.agent).await;
+        let mut found = exposed::read(&self.config.agent).await;
         let mut known = self.exposed.lock().expect("exposed bridges lock");
+        if found.tunnels.is_none() {
+            // What is blocked stays blocked.
+            found.tunnels = known.as_ref().and_then(|known| known.tunnels.clone());
+        }
         if known.as_ref() != Some(&found) {
-            for Exposed { bridge, rule } in &found {
+            for Exposed { bridge, rule } in &found.tailnet {
                 tracing::warn!(
                     bridge,
                     rule,
                     "a NAT rule lets this bridge's guests into the node's tailnet with the node's address, because it doesn't name the interface they leave by"
+                );
+            }
+            for tunnel in found.tunnels.iter().flatten() {
+                tracing::warn!(
+                    bridge = tunnel.bridge,
+                    interface = tunnel.interface,
+                    rule = tunnel.rule,
+                    "a NAT rule lets this bridge's guests into a tunnel of the node with the node's address, because it doesn't name the interface they leave by"
                 );
             }
         }
@@ -283,10 +300,11 @@ impl GuestNetworks {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for check in 0u32.. {
             ticker.tick().await;
-            self.settle(&mut *self.state.lock().await).await;
+            // First, because it says which tunnels to block.
             if check % NAT_CHECKS == 0 {
                 self.look_for_exposed().await;
             }
+            self.settle(&mut *self.state.lock().await).await;
         }
     }
 
@@ -305,7 +323,11 @@ impl GuestNetworks {
             return;
         };
 
-        let host = Host::read(&self.config, &saved.wanted).await;
+        let mut host = Host::read(&self.config, &saved.wanted).await;
+        host.tunnels = self
+            .exposed()
+            .and_then(|exposed| exposed.tunnels)
+            .unwrap_or_default();
         let plan = host.plan(&saved.wanted, saved.panel.as_deref());
         let error = self
             .apply(&mut state.applied, plan.script)
@@ -383,6 +405,8 @@ struct Host {
     /// For the bridges whose guests are kept apart: the hardware address the
     /// node has there, or why there is no telling what it routes.
     isolated: HashMap<String, Result<Routed, String>>,
+    /// The tunnels guests get into by accident.
+    tunnels: Vec<ExposedTunnel>,
 }
 
 /// How the node routes on one bridge.
@@ -405,6 +429,7 @@ impl Host {
             routes: routes(Path::new(&config.agent.proc_net_dir)).await,
             nodes: cluster_nodes(Path::new(&config.agent.pve_dir)).await,
             isolated: isolated(&config.agent, wanted).await,
+            tunnels: Vec::new(),
         }
     }
 
@@ -435,6 +460,13 @@ impl Host {
             if network.block_tailscale {
                 bridges.push(format!("\"{bridge}\""));
                 drop_new(&mut forward, &way(bridge, "tailscale*"));
+            }
+            if network.block_tunnels {
+                for tunnel in &self.tunnels {
+                    if tunnel.bridge == bridge && is_interface_name(&tunnel.interface) {
+                        drop_new(&mut forward, &way(bridge, &tunnel.interface));
+                    }
+                }
             }
             if network.isolate_guests {
                 match self.isolated.get(bridge) {
@@ -827,6 +859,57 @@ mod tests {
         assert!(scripts[0].contains("tailscale") && !scripts[0].contains("chain input"));
         assert!(!scripts[1].contains("tailscale") && scripts[1].contains("chain input"));
         assert!(!scripts[1].contains("dnat") && !scripts[1].contains("zone"));
+    }
+
+    #[tokio::test]
+    async fn blocks_the_tunnels_guests_get_into_by_accident() {
+        let nft = FakeNft::recording();
+        let config = node(&nft);
+        let guests = open(&config).await;
+        let tunnel = |bridge: &str, interface: &str| ExposedTunnel {
+            bridge: bridge.into(),
+            interface: interface.into(),
+            rule: "-A POSTROUTING -j MASQUERADE".into(),
+        };
+        *guests.exposed.lock().unwrap() = Some(Exposure {
+            tunnels: Some(vec![tunnel("vmbr1", "wg0"), tunnel("vmbr3", "wg0")]),
+            ..Exposure::default()
+        });
+
+        guests
+            .offer(json!({ "revision": "g1", "networks": [
+                { "bridge": "vmbr1", "block_tunnels": true },
+                { "bridge": "vmbr2", "block_tunnels": true },
+                { "bridge": "vmbr3", "block_tailscale": true },
+            ]}))
+            .await;
+
+        let script = nft.scripts().pop().unwrap();
+        let blocked: Vec<_> = script
+            .lines()
+            .filter(|line| line.contains("wg0"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            blocked,
+            [
+                "iifname \"vmbr1\" oifname \"wg0\" ct state != { established, related } drop",
+                "iifname \"vmbr1\" oifname \"wg0\" ct direction original drop",
+            ]
+        );
+
+        // It stays blocked while there is no telling, and no longer.
+        let dir = nft.dir.path();
+        std::fs::create_dir(dir.join("wg0")).unwrap();
+        std::fs::write(dir.join("wg0/uevent"), "DEVTYPE=wireguard\n").unwrap();
+        std::fs::write(dir.join("ip-4"), "not JSON").unwrap();
+        guests.look_for_exposed().await;
+        assert_eq!(guests.exposed().unwrap().tunnels.unwrap().len(), 2);
+        std::fs::remove_file(dir.join("ip-4")).unwrap();
+        guests.look_for_exposed().await;
+        assert_eq!(guests.exposed().unwrap().tunnels, Some(Vec::new()));
+        guests.settle(&mut *guests.state.lock().await).await;
+        assert!(!nft.scripts().pop().unwrap().contains("wg0"));
     }
 
     #[tokio::test]
