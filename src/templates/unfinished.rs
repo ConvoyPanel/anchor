@@ -53,6 +53,10 @@ struct Record {
     /// The volumes `storage` already had for this VMID, which are not the
     /// restore's. `None` when `pvesm` didn't say, and then none are removed.
     volumes: Option<Vec<String>>,
+    /// Its guest has been removed, and only disks can be left. Any guest that
+    /// has the VMID now is somebody else's.
+    #[serde(default)]
+    destroyed: bool,
 }
 
 /// A restore under way, recorded on disk.
@@ -82,6 +86,7 @@ impl Unfinished {
             vmid: spec.vmid,
             storage: spec.storage.clone(),
             volumes,
+            destroyed: false,
         })
         .expect("a restore record serializes");
 
@@ -117,8 +122,9 @@ pub(super) async fn forget(path: &Path) {
 /// the records [`records`] found before any new restore could add one.
 pub async fn clean_up(config: Arc<Config>, records: Vec<PathBuf>) {
     for path in records {
+        let mut destroyed = false;
         for attempt in 1..=ATTEMPTS {
-            match clean_up_one(&config.agent, &path).await {
+            match clean_up_one(&config.agent, &path, &mut destroyed).await {
                 Ok(()) => {
                     forget(&path).await;
                     break;
@@ -163,21 +169,20 @@ pub(super) async fn named(agent: &AgentConfig, suffix: &str) -> Vec<PathBuf> {
     records
 }
 
-async fn clean_up_one(agent: &AgentConfig, path: &Path) -> Result<()> {
+/// `destroyed` is set once the guest is gone, for the attempts after this one
+/// if the record can't take it.
+async fn clean_up_one(agent: &AgentConfig, path: &Path, destroyed: &mut bool) -> Result<()> {
     let contents = tokio::fs::read(path).await?;
-    let Ok(Record {
-        vmid,
-        storage,
-        volumes: before,
-    }) = serde_json::from_slice(&contents)
-    else {
+    let Ok(mut record) = serde_json::from_slice::<Record>(&contents) else {
         tracing::warn!(path = %path.display(), "ignoring a record of a restore that can't be read");
         return Ok(());
     };
+    *destroyed |= record.destroyed;
+    let vmid = record.vmid;
 
     // An error here is a cluster file system that isn't there yet, which must
     // not pass for a node without guests.
-    if vmid::taken(&agent.pve_dir).await?.contains(&vmid) {
+    if vmid::taken(&agent.pve_dir).await?.contains(&vmid) && !*destroyed {
         let guest = Path::new(&agent.qemu_config_dir).join(format!("{vmid}.conf"));
         let unfinished = match tokio::fs::read_to_string(&guest).await {
             Ok(guest) => live_setting(&guest, "lock") == Some("create"),
@@ -205,8 +210,21 @@ async fn clean_up_one(agent: &AgentConfig, path: &Path) -> Result<()> {
             vmid,
             "removed the unfinished guest of a restore that was interrupted"
         );
+        // What follows can fail and be tried again, and by then another guest
+        // can be on its way in with this VMID and the same lock.
+        *destroyed = true;
+        record.destroyed = true;
+        let contents = serde_json::to_vec(&record).expect("a restore record serializes");
+        if let Err(error) = write_private(path, &contents).await {
+            tracing::warn!(path = %path.display(), %error, "could not update the record of a restore");
+        }
     }
 
+    let Record {
+        storage,
+        volumes: before,
+        ..
+    } = record;
     let Some(before) = before else {
         tracing::warn!(
             vmid,
@@ -410,10 +428,37 @@ mod tests {
         node.write("images/vm-9000-disk-0", "");
         node.agent.pve_dir = node.dir.path().join("absent").display().to_string();
 
-        assert!(clean_up_one(&node.agent, &record).await.is_err());
+        assert!(
+            clean_up_one(&node.agent, &record, &mut false)
+                .await
+                .is_err()
+        );
 
         assert!(node.has("images/vm-9000-disk-0"));
         assert!(node.has("tmp/job.restore.json"));
+    }
+
+    /// The storage didn't answer after the guest was removed, and meanwhile
+    /// somebody creates another with the same VMID.
+    #[tokio::test]
+    async fn another_attempt_only_looks_at_the_disks() {
+        let mut node = Node::new();
+        let record = node.record().await;
+        node.write("qemu-server/9000.conf", "memory: 128\nlock: create\n");
+        node.write("images/vm-9000-disk-0", "");
+        let pvesm = std::mem::replace(&mut node.agent.pvesm_path, "/bin/false".into());
+
+        let first = clean_up_one(&node.agent, &record, &mut false).await;
+        assert!(first.is_err());
+        assert!(!node.has("qemu-server/9000.conf"));
+
+        node.agent.pvesm_path = pvesm;
+        let new = "name: customer\nlock: create\n";
+        node.write("qemu-server/9000.conf", new);
+        node.restart().await;
+        assert!(node.has("qemu-server/9000.conf"));
+        assert!(node.has("images/vm-9000-disk-0"));
+        assert!(!node.has("tmp/job.restore.json"));
     }
 
     #[tokio::test]
