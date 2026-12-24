@@ -11,6 +11,8 @@
 //! rather than a request, so a panel that shut itself out can still take it
 //! back.
 
+mod exposed;
+
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -22,6 +24,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use exposed::Exposed;
 
 use crate::{
     Result,
@@ -44,6 +48,9 @@ const PROXMOX_PORT: u16 = 8006;
 /// How often the table is looked for and worked out again. The networks, the
 /// cluster's nodes and the panel's address can all change under it.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How many of those checks go by between two looks at the node's NAT rules.
+const NAT_CHECKS: u32 = 10;
 
 /// How long an address keeps its access after the panel was last seen there,
 /// once it is seen somewhere else.
@@ -128,6 +135,9 @@ pub struct GuestNetworks {
     state: tokio::sync::Mutex<State>,
     /// Where the panel's requests came from, and when each address last did.
     panel: Mutex<HashMap<IpAddr, Instant>>,
+    /// The bridges whose guests get into the tailnet as the node. `None`
+    /// before the first look.
+    exposed: Mutex<Option<Vec<Exposed>>>,
 }
 
 impl GuestNetworks {
@@ -181,6 +191,7 @@ impl GuestNetworks {
                 status,
             }),
             panel: Mutex::new(panel),
+            exposed: Mutex::new(None),
         }))
     }
 
@@ -202,6 +213,27 @@ impl GuestNetworks {
     pub async fn status(&self) -> Option<Status> {
         let state = self.state.lock().await;
         state.saved.as_ref().map(|_| state.status.clone())
+    }
+
+    /// Which bridges a NAT rule lets into the tailnet as the node, whatever the
+    /// setting is.
+    pub fn exposed(&self) -> Option<Vec<Exposed>> {
+        self.exposed.lock().expect("exposed bridges lock").clone()
+    }
+
+    pub async fn look_for_exposed(&self) {
+        let found = exposed::read(&self.config.agent).await;
+        let mut known = self.exposed.lock().expect("exposed bridges lock");
+        if known.as_ref() != Some(&found) {
+            for Exposed { bridge, rule } in &found {
+                tracing::warn!(
+                    bridge,
+                    rule,
+                    "a NAT rule lets this bridge's guests into the node's tailnet with the node's address, because it doesn't name the interface they leave by"
+                );
+            }
+        }
+        *known = Some(found);
     }
 
     /// Take up the setting in a heartbeat reply.
@@ -244,10 +276,12 @@ impl GuestNetworks {
     pub async fn keep_applied(self: Arc<Self>) {
         let mut ticker = tokio::time::interval(CHECK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
+        for check in 0u32.. {
             ticker.tick().await;
-            let mut state = self.state.lock().await;
-            self.settle(&mut state).await;
+            self.settle(&mut *self.state.lock().await).await;
+            if check % NAT_CHECKS == 0 {
+                self.look_for_exposed().await;
+            }
         }
     }
 
@@ -387,7 +421,11 @@ impl Host {
             if network.block_tailscale {
                 let _ = writeln!(
                     forward,
-                    "        iifname \"{bridge}\" oifname \"tailscale*\" ct state != {{ established, related }} drop"
+                    // The second one is for connections from before the block.
+                    // What a guest answers goes the other way and gets through.
+                    // Both come before any NAT, which is done on the way out.
+                    "        iifname \"{bridge}\" oifname \"tailscale*\" ct state != {{ established, related }} drop\n        \
+                     iifname \"{bridge}\" oifname \"tailscale*\" ct direction original drop"
                 );
             }
             if !network.block_node {
@@ -641,6 +679,7 @@ mod tests {
     chain forward {{
         type filter hook forward priority filter - 10; policy accept;
         iifname \"vmbr1\" oifname \"tailscale*\" ct state != {{ established, related }} drop
+        iifname \"vmbr1\" oifname \"tailscale*\" ct direction original drop
     }}
 }}
 "

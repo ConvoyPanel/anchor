@@ -12,9 +12,6 @@ use serde_json::Value;
 use super::Protocol;
 use crate::nft;
 
-const IPTABLES_NFT: &str = "/usr/sbin/iptables-nft-save";
-const IPTABLES_LEGACY: &str = "/usr/sbin/iptables-legacy-save";
-
 /// Tables with this prefix are Anchor's own.
 const OWN_PREFIX: &str = "convoy_";
 
@@ -34,32 +31,13 @@ pub struct Rule {
 /// Every such rule there is. A tool that is missing or fails has no rules to
 /// report: port forwards worked before anybody looked.
 pub async fn rules(nft_path: &str, proc_net: &Path) -> Vec<Rule> {
-    let mut rules = Vec::new();
+    let nat = nft::nat_rules(nft_path, proc_net).await;
 
-    match nft::read(nft_path, &["-j", "list", "ruleset"]).await {
-        Ok(ruleset) => match serde_json::from_slice(&ruleset) {
-            Ok(ruleset) => rules.extend(nftables(&ruleset)),
-            Err(error) => tracing::warn!(%error, "could not read this node's nftables ruleset"),
-        },
-        Err(error) => tracing::warn!(%error, "could not list this node's nftables ruleset"),
-    }
-
-    // nft shows these rules as well, but the ports of some only as "xt".
-    if let Ok(saved) = nft::read(IPTABLES_NFT, &["-t", "nat"]).await {
-        rules.extend(iptables(&String::from_utf8_lossy(&saved)));
-    }
-    // The old kernel tables, which nft doesn't show. Only when they are in
-    // use, because asking for one creates it.
-    let legacy = tokio::fs::read_to_string(proc_net.join("ip_tables_names"))
-        .await
-        .unwrap_or_default();
-    if legacy.lines().any(|table| table.trim() == "nat")
-        && let Ok(saved) = nft::read(IPTABLES_LEGACY, &["-t", "nat"]).await
-    {
-        rules.extend(iptables(&String::from_utf8_lossy(&saved)));
-    }
-
-    rules
+    // nft shows iptables' rules as well, but the ports of some only as "xt".
+    nftables(&nat.nftables)
+        .into_iter()
+        .chain(nat.iptables.iter().flat_map(|saved| iptables(saved)))
+        .collect()
 }
 
 /// The rules in the output of `nft -j list ruleset`.
@@ -238,7 +216,7 @@ fn iptables(saved: &str) -> Vec<Rule> {
 }
 
 fn iptables_rule(line: &str) -> Option<Rule> {
-    let words = words(line);
+    let words = nft::words(line);
     let mut words = words.iter().map(String::as_str);
     if words.next() != Some("-A") || matches!(words.next()?, "OUTPUT" | "INPUT" | "POSTROUTING") {
         return None;
@@ -279,27 +257,6 @@ fn iptables_rule(line: &str) -> Option<Rule> {
     }
 
     redirects.then_some(rule)
-}
-
-/// `line` split at spaces, with a quoted comment kept as one word.
-fn words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quoted = false;
-    let mut characters = line.chars();
-    while let Some(character) = characters.next() {
-        match character {
-            '"' => quoted = !quoted,
-            '\\' if quoted => word.extend(characters.next()),
-            ' ' if !quoted => {
-                words.extend(Some(std::mem::take(&mut word)).filter(|w| !w.is_empty()))
-            }
-            character => word.push(character),
-        }
-    }
-    words.extend(Some(word).filter(|word| !word.is_empty()));
-
-    words
 }
 
 #[cfg(test)]

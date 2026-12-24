@@ -1,7 +1,9 @@
-//! Running `nft`, for the tables Anchor owns.
+//! Running `nft`, for the tables Anchor owns, and reading everybody else's
+//! NAT rules.
 
-use std::{process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 
+use serde_json::Value;
 use tokio::{io::AsyncWriteExt, process::Command};
 
 use crate::error::{Error, Result};
@@ -101,4 +103,71 @@ pub async fn read(program: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
         )));
     }
     Ok(output.stdout)
+}
+
+const IPTABLES_NFT: &str = "/usr/sbin/iptables-nft-save";
+const IPTABLES_LEGACY: &str = "/usr/sbin/iptables-legacy-save";
+
+/// The NAT rules on this node, whoever made them.
+#[derive(Default)]
+pub struct NatRules {
+    /// The output of `nft -j list ruleset`.
+    pub nftables: Value,
+    /// The output of each `iptables-save -t nat` there is.
+    pub iptables: Vec<String>,
+}
+
+/// Read them. A tool that is missing or fails has none to show.
+pub async fn nat_rules(nft_path: &str, proc_net: &Path) -> NatRules {
+    let mut rules = NatRules::default();
+
+    match read(nft_path, &["-j", "list", "ruleset"]).await {
+        Ok(ruleset) => match serde_json::from_slice(&ruleset) {
+            Ok(ruleset) => rules.nftables = ruleset,
+            Err(error) => tracing::warn!(%error, "could not read this node's nftables ruleset"),
+        },
+        Err(error) => tracing::warn!(%error, "could not list this node's nftables ruleset"),
+    }
+
+    let mut save = |saved: Vec<u8>| {
+        rules
+            .iptables
+            .push(String::from_utf8_lossy(&saved).into_owned());
+    };
+    if let Ok(saved) = read(IPTABLES_NFT, &["-t", "nat"]).await {
+        save(saved);
+    }
+    // The old kernel tables, which nft doesn't show. Only when they are in
+    // use, because asking for one creates it.
+    let legacy = tokio::fs::read_to_string(proc_net.join("ip_tables_names"))
+        .await
+        .unwrap_or_default();
+    if legacy.lines().any(|table| table.trim() == "nat")
+        && let Ok(saved) = read(IPTABLES_LEGACY, &["-t", "nat"]).await
+    {
+        save(saved);
+    }
+
+    rules
+}
+
+/// `line` split at spaces, with a quoted comment kept as one word.
+pub fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut characters = line.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => quoted = !quoted,
+            '\\' if quoted => word.extend(characters.next()),
+            ' ' if !quoted => {
+                words.extend(Some(std::mem::take(&mut word)).filter(|w| !w.is_empty()))
+            }
+            character => word.push(character),
+        }
+    }
+    words.extend(Some(word).filter(|word| !word.is_empty()));
+
+    words
 }
