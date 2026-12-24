@@ -79,7 +79,8 @@ a proxy on another machine needs `bind_address` first, see below.
 - **A full disk no longer empties `anchor.toml`.** Anchor writes the new file next to the old one and swaps them only
   when it is complete.
 - **A crash during a migration leaves nothing behind.** When Anchor starts again it removes the half-restored guest
-  and its disks, if they are provably from that restore.
+  and its disks, if they are provably from that restore. A guest whose export was cut off is stopped and unlocked. It
+  stayed locked until somebody ran `qm unlock`, and couldn't be shut down, restarted or migrated.
 - **Running out of memory fails only the migration.** The kernel stopping `qmrestore` or `vzdump` took Anchor down
   with it. The failure now says that memory ran out.
 - **A failed export gives Proxmox's reason**, the last `ERROR:` line of `vzdump`, instead of only its exit code.

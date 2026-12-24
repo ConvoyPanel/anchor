@@ -7,6 +7,7 @@ use super::{
     Cancel, JobStatus, Jobs,
     artifacts::Artifacts,
     command::{Stop, run as run_command},
+    cut_off::{self, Recorded},
 };
 use crate::{Error, Result, protocol::ExportSpec};
 
@@ -28,6 +29,8 @@ pub async fn run(jobs: &Jobs, id: &str, spec: &ExportSpec, cancel: &Cancel) -> R
     // work, and its message is about a missing config file rather than about
     // the node the panel picked.
     ensure_guest_is_here(jobs, spec).await?;
+    // The panel asks again for an export that Anchor didn't live to finish.
+    cut_off::put_back(&jobs.config().agent, spec.vmid).await?;
     ensure_stopped(jobs, spec).await?;
 
     let artifact_id = Artifacts::allocate_id();
@@ -70,7 +73,18 @@ async fn export(
     owned_dir: Option<PathBuf>,
 ) -> Result<()> {
     jobs.advance(id, JobStatus::Dumping);
-    let archive = vzdump(jobs, id, spec, cancel, owned_dir.as_deref()).await?;
+    let agent = &jobs.config().agent;
+    let recorded = match &owned_dir {
+        Some(dir) => Recorded::new(agent, id, spec.vmid, dir).await,
+        // In a storage of the admin's an archive says nothing about who made
+        // it, so there is no telling later whose lock a guest has.
+        None => None,
+    };
+    let archive = vzdump(jobs, id, spec, cancel, owned_dir.as_deref()).await;
+    if let Some(recorded) = recorded {
+        recorded.finish(agent, archive.is_ok()).await;
+    }
+    let archive = archive?;
 
     // The destination verifies this digest before it restores anything, so it
     // is computed here rather than trusted from either side's bookkeeping.
@@ -553,6 +567,25 @@ mod tests {
                 .await
                 .unwrap();
 
+            // One guest, whose QEMU waits when there is a file `waiting`.
+            let qm = dir.path().join("qm");
+            tokio::fs::write(
+                &qm,
+                format!(
+                    "#!/bin/sh\ncd '{}'\ncase \"$1\" in\n\
+                     status) [ -e waiting ] && echo 'status: prelaunch' || echo 'status: stopped' ;;\n\
+                     stop) rm waiting ;;\n\
+                     unlock) sed -i /^lock:/d qemu-server/$2.conf ;;\n\
+                     esac\n",
+                    dir.path().display()
+                ),
+            )
+            .await
+            .unwrap();
+            tokio::fs::set_permissions(&qm, std::fs::Permissions::from_mode(0o755))
+                .await
+                .unwrap();
+
             let config = Config {
                 mode: Mode::Agent,
                 listen_addr: "127.0.0.1:2115".parse().unwrap(),
@@ -570,6 +603,10 @@ mod tests {
                     vzdump_path: vzdump.display().to_string(),
                     qemu_config_dir: guest_dir.display().to_string(),
                     export_dir: export_dir.display().to_string(),
+                    template_temp_dir: dir.path().join("tmp").display().to_string(),
+                    vzdump_log_dir: dir.path().join("log").display().to_string(),
+                    vzdump_lock_path: dir.path().join("vzdump.lock").display().to_string(),
+                    qm_path: qm.display().to_string(),
                     ..AgentConfig::default()
                 },
             };
@@ -688,6 +725,30 @@ mod tests {
         assert!(job.export.is_none());
         let error = job.error.unwrap();
         assert!(error.contains("no such volume group"), "{error}");
+    }
+
+    /// The kernel can kill it alone when memory runs out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_vzdump_that_is_killed_leaves_no_locked_guest() {
+        let node = Node::new(
+            "root=\"${dumpdir%/exports/*}\"\n\
+             echo 'lock: backup' >> \"$root/qemu-server/100.conf\"\n\
+             touch \"$root/waiting\"\n\
+             kill -9 $$",
+            &[100],
+        )
+        .await;
+
+        let job = node.jobs.start_export(spec()).unwrap();
+        let job = node.settle(&job.id).await;
+
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(!node._dir.path().join("waiting").exists());
+        let guest = node._dir.path().join("qemu-server/100.conf");
+        assert_eq!(std::fs::read_to_string(guest).unwrap(), "name: guest\n");
+        let records = std::fs::read_dir(node._dir.path().join("tmp")).unwrap();
+        assert_eq!(records.count(), 0);
     }
 
     /// As a full disk ends an export: the reason is on stdout, and stderr only

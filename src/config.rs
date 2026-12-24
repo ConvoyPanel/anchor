@@ -249,6 +249,11 @@ pub struct AgentConfig {
     pub sys_net_dir: String,
     #[serde(skip, default = "default_ip_path")]
     pub ip_path: String,
+    /// Where `vzdump` keeps its lock and a log of each guest's last backup.
+    #[serde(skip, default = "default_vzdump_lock_path")]
+    pub vzdump_lock_path: String,
+    #[serde(skip, default = "default_vzdump_log_dir")]
+    pub vzdump_log_dir: String,
     #[serde(skip, default = "default_iptables_nft_save_path")]
     pub iptables_nft_save_path: String,
     #[serde(skip, default = "default_iptables_legacy_save_path")]
@@ -316,6 +321,8 @@ impl Default for AgentConfig {
             proc_net_dir: default_proc_net_dir(),
             sys_net_dir: default_sys_net_dir(),
             ip_path: default_ip_path(),
+            vzdump_lock_path: default_vzdump_lock_path(),
+            vzdump_log_dir: default_vzdump_log_dir(),
             iptables_nft_save_path: default_iptables_nft_save_path(),
             iptables_legacy_save_path: default_iptables_legacy_save_path(),
         }
@@ -655,6 +662,14 @@ fn default_sys_net_dir() -> String {
 
 fn default_ip_path() -> String {
     "/usr/sbin/ip".into()
+}
+
+fn default_vzdump_lock_path() -> String {
+    "/run/vzdump.lock".into()
+}
+
+fn default_vzdump_log_dir() -> String {
+    "/var/log/vzdump".into()
 }
 
 fn default_iptables_nft_save_path() -> String {

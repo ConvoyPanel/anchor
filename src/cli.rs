@@ -329,6 +329,11 @@ async fn serve(path: PathBuf) -> Result<()> {
         Arc::clone(&config),
         templates::unfinished::records(&config).await,
     ));
+    // And an export left its guest locked.
+    let cut_off = tokio::spawn(templates::cut_off::clean_up(
+        Arc::clone(&config),
+        templates::cut_off::records(&config).await,
+    ));
     // Nothing else deletes an artifact whose migration failed before the panel
     // got as far as `Discard`.
     let sweeper = tokio::spawn(jobs.artifacts().clone().run_sweeper());
@@ -427,6 +432,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     sweeper.abort();
     forwards.abort();
     unfinished.abort();
+    cut_off.abort();
     if let Some(blocks) = blocks {
         blocks.abort();
     }

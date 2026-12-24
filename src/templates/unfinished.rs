@@ -43,7 +43,7 @@ const PVESM_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a cleanup that failed is tried again, and how many times before
 /// it is left to the next start. A cluster without quorum refuses every
 /// change, and a node that just booted can be in one for a while.
-const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const ATTEMPTS: u32 = 30;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -104,11 +104,11 @@ impl Unfinished {
     }
 }
 
-async fn forget(path: &Path) {
+pub(super) async fn forget(path: &Path) {
     if let Err(error) = tokio::fs::remove_file(path).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(path = %path.display(), %error, "could not remove the record of a restore");
+        tracing::warn!(path = %path.display(), %error, "could not remove the record of a job");
     }
 }
 
@@ -137,18 +137,24 @@ pub async fn clean_up(config: Arc<Config>, records: Vec<PathBuf>) {
 
 /// The records a previous run left.
 pub async fn records(config: &Config) -> Vec<PathBuf> {
-    let mut records = Vec::new();
     if config.mode != Mode::Agent {
-        return records;
+        return Vec::new();
     }
-    let Ok(mut entries) = tokio::fs::read_dir(&config.agent.template_temp_dir).await else {
+
+    named(&config.agent, SUFFIX).await
+}
+
+/// The records whose names end with `suffix`.
+pub(super) async fn named(agent: &AgentConfig, suffix: &str) -> Vec<PathBuf> {
+    let mut records = Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(&agent.template_temp_dir).await else {
         return records;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.ends_with(SUFFIX))
+            .is_some_and(|name| name.ends_with(suffix))
         {
             records.push(entry.path());
         }
@@ -174,7 +180,7 @@ async fn clean_up_one(agent: &AgentConfig, path: &Path) -> Result<()> {
     if vmid::taken(&agent.pve_dir).await?.contains(&vmid) {
         let guest = Path::new(&agent.qemu_config_dir).join(format!("{vmid}.conf"));
         let unfinished = match tokio::fs::read_to_string(&guest).await {
-            Ok(guest) => is_being_created(&guest),
+            Ok(guest) => live_setting(&guest, "lock") == Some("create"),
             // On another node, so not from here.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
@@ -192,6 +198,7 @@ async fn clean_up_one(agent: &AgentConfig, path: &Path) -> Result<()> {
         tool(
             &agent.qm_path,
             &["destroy", &vmid.to_string(), "--skiplock", "1"],
+            PVESM_TIMEOUT,
         )
         .await?;
         tracing::warn!(
@@ -220,21 +227,22 @@ async fn clean_up_one(agent: &AgentConfig, path: &Path) -> Result<()> {
         return Ok(());
     }
     for volume in left {
-        tool(&agent.pvesm_path, &["free", &volume]).await?;
+        tool(&agent.pvesm_path, &["free", &volume], PVESM_TIMEOUT).await?;
         tracing::warn!(volume, "removed a disk of a restore that was interrupted");
     }
 
     Ok(())
 }
 
-/// Whether a guest's live config still has `lock: create`.
-fn is_being_created(config: &str) -> bool {
+/// A setting in a guest's live config, which comes before its snapshots.
+pub(super) fn live_setting<'a>(config: &'a str, name: &str) -> Option<&'a str> {
     config
         .lines()
         .map(str::trim)
         .take_while(|line| !line.starts_with('['))
         .filter_map(|line| line.split_once(':'))
-        .any(|(key, value)| key.trim() == "lock" && value.trim() == "create")
+        .find(|(key, _)| key.trim() == name)
+        .map(|(_, value)| value.trim())
 }
 
 /// The disk images `storage` holds for `vmid`.
@@ -243,6 +251,7 @@ async fn volumes(agent: &AgentConfig, storage: &str, vmid: u32) -> Result<Vec<St
     let lines = tool(
         &agent.pvesm_path,
         &["list", storage, "--content", "images", "--vmid", &vmid],
+        PVESM_TIMEOUT,
     )
     .await?;
 
@@ -255,14 +264,14 @@ async fn volumes(agent: &AgentConfig, storage: &str, vmid: u32) -> Result<Vec<St
         .collect())
 }
 
-async fn tool(program: &str, args: &[&str]) -> Result<Vec<String>> {
+pub(super) async fn tool(program: &str, args: &[&str], limit: Duration) -> Result<Vec<String>> {
     let mut command = Command::new(program);
     command.args(args);
     let mut lines = Vec::new();
 
     // Dropping the run kills the tool.
     tokio::time::timeout(
-        PVESM_TIMEOUT,
+        limit,
         run_command(program, command, &Cancel::never(), Stop::Kill, |line| {
             lines.push(line.to_owned())
         }),
@@ -272,7 +281,7 @@ async fn tool(program: &str, args: &[&str]) -> Result<Vec<String>> {
         Error::Template(format!(
             "{program} {} did not finish within {} seconds",
             args.join(" "),
-            PVESM_TIMEOUT.as_secs()
+            limit.as_secs()
         ))
     })??;
 
