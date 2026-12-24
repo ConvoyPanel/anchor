@@ -516,20 +516,19 @@ impl Host {
                 continue;
             };
 
-            let found: Vec<_> = panel
-                .iter()
-                .filter(|address| self.is_on(bridge, **address))
-                .collect();
-            allowed.extend(found.iter().map(|address| Allowed {
+            // Wherever the panel is: it can come in on this bridge from behind
+            // a router there, and an address nothing arrives from costs
+            // nothing.
+            allowed.extend(panel.iter().map(|address| Allowed {
                 bridge: bridge.to_owned(),
-                address: **address,
+                address: *address,
             }));
             let ports = format!("tcp dport {{ {}, {PROXMOX_PORT} }}", self.anchor_port);
             let _ = writeln!(
                 input,
                 "        iifname \"{bridge}\" ct state established,related accept"
             );
-            for (family, addresses) in by_family(network.allow.iter().chain(found)) {
+            for (family, addresses) in by_family(network.allow.iter().chain(panel)) {
                 let _ = writeln!(
                     input,
                     "        iifname \"{bridge}\" {family} saddr {{ {addresses} }} {ports} accept"
@@ -591,20 +590,6 @@ impl Host {
             script,
             refused,
             allowed,
-        }
-    }
-
-    /// Whether `address` is on a network of `bridge`. There is no telling for
-    /// an IPv6 address, and letting the panel's in costs nothing.
-    fn is_on(&self, bridge: &str, address: IpAddr) -> bool {
-        match address {
-            IpAddr::V4(address) => self.routes.iter().any(|route| {
-                route.interface == bridge
-                    && route.gateway.is_none()
-                    && route.length > 0
-                    && route.contains(address)
-            }),
-            IpAddr::V6(address) => !address.is_loopback(),
         }
     }
 }
@@ -828,7 +813,7 @@ mod tests {
     chain input {{
         type filter hook input priority filter - 10; policy accept;
         iifname \"vmbr1\" ct state established,related accept
-        iifname \"vmbr1\" ip saddr {{ 10.30.10.5 }} tcp dport {{ 2115, 8006 }} accept
+        iifname \"vmbr1\" ip saddr {{ 10.30.10.5, 198.51.100.4 }} tcp dport {{ 2115, 8006 }} accept
         iifname \"vmbr1\" udp dport {{ 67, 547 }} accept
         iifname \"vmbr1\" meta l4proto {{ tcp, udp }} drop
     }}
@@ -843,7 +828,12 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(guests.status().await).unwrap(),
-            json!({ "revision": "g1", "refused": [], "allowed": [], "error": null })
+            json!({
+                "revision": "g1",
+                "refused": [],
+                "allowed": [{ "bridge": "vmbr1", "address": "198.51.100.4" }],
+                "error": null,
+            })
         );
 
         // Off again: nothing but the removal.
@@ -995,6 +985,25 @@ mod tests {
         guests.settle(&mut *guests.state.lock().await).await;
         assert_eq!(nft.scripts().last().unwrap(), REMOVAL);
         assert_eq!(guests.status().await.unwrap().refused.len(), 3);
+    }
+
+    /// `ROUTES` has 10.51.0.0/16 behind a router on vmbr1.
+    #[tokio::test]
+    async fn keeps_the_way_in_of_a_panel_behind_a_router() {
+        let nft = FakeNft::recording();
+        let guests = open(&node(&nft)).await;
+        guests.heard_from("10.51.0.5".parse().unwrap());
+
+        guests
+            .offer(json!({ "revision": "g1", "networks": [block("vmbr1")] }))
+            .await;
+
+        assert!(
+            nft.scripts()[0].contains(
+                "iifname \"vmbr1\" ip saddr { 10.51.0.5 } tcp dport { 2115, 8006 } accept"
+            )
+        );
+        assert_eq!(guests.status().await.unwrap().allowed.len(), 1);
     }
 
     /// The panel can be a VM on the network it is about to block.
