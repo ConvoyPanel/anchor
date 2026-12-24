@@ -90,7 +90,7 @@ pub struct Network {
 }
 
 /// What the heartbeat reports.
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Status {
     /// The last revision received.
     pub revision: Option<String>,
@@ -102,13 +102,13 @@ pub struct Status {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Refused {
     pub bridge: String,
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Allowed {
     pub bridge: String,
     pub address: IpAddr,

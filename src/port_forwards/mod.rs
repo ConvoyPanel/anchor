@@ -278,6 +278,39 @@ async fn apply_saved(config: &Config, forwards: PortForwards) -> Result<usize> {
     Ok(applied)
 }
 
+/// How many forwards this node has, and what is wrong with them. `None` where
+/// there are none to have.
+pub async fn status(config: &Config) -> Option<(usize, Option<String>)> {
+    if config.mode != Mode::Agent || !config.agent.port_forwards_enabled {
+        return None;
+    }
+
+    let count = match saved(&config.agent).await {
+        Ok(forwards) => forwards.map_or(0, |forwards| forwards.count()),
+        Err(error) => {
+            return Some((
+                0,
+                Some(format!(
+                    "could not read {}: {error}",
+                    config.agent.port_forwards_state_path
+                )),
+            ));
+        }
+    };
+    if count == 0 {
+        return Some((0, None));
+    }
+    let error = match table_present(&config.agent.nft_path, "ip", TABLE).await {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "{count} saved, but not in effect. `journalctl -u anchor` says why"
+        )),
+        Err(error) => Some(error.to_string()),
+    };
+
+    Some((count, error))
+}
+
 /// How often Anchor checks that its table is still in the kernel.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 

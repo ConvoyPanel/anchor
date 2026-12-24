@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
@@ -427,6 +427,45 @@ pub struct CheckIn {
     pub panel_url: Option<String>,
 }
 
+/// Claims on a token that reads how this Anchor is doing. `anchor status` mints
+/// it itself: it runs on the same host and reads the same secret.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StatusClaims {
+    pub iss: String,
+    pub sub: String,
+    pub aud: Audience,
+    pub exp: f64,
+    pub iat: f64,
+    pub jti: String,
+    pub protocol: u16,
+    pub status: StatusRequest,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct StatusRequest {}
+
+/// A [`StatusClaims`] token for the Anchor that runs with `config`.
+pub fn status_token(config: &Config) -> String {
+    let now = now() as f64;
+    let claims = StatusClaims {
+        iss: config.installation_id.clone(),
+        sub: "anchor status".into(),
+        aud: Audience::One(config.installation_id.clone()),
+        exp: now + 60.0,
+        iat: now,
+        jti: uuid::Uuid::new_v4().simple().to_string(),
+        protocol: PROTOCOL_MAX,
+        status: StatusRequest::default(),
+    };
+
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(config.secret.as_bytes()),
+    )
+    .expect("HS256 signing does not fail")
+}
+
 /// Claim sets that carry the protocol version Anchor negotiates on, and the id
 /// and expiry [`ReplayGuard`] keeps them by.
 pub trait Protocolled {
@@ -547,6 +586,20 @@ impl Protocolled for CheckInClaims {
     }
 }
 
+impl Protocolled for StatusClaims {
+    fn protocol(&self) -> u16 {
+        self.protocol
+    }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
+    }
+}
+
 pub fn decode_session(token: &str, config: &Config) -> Result<SessionClaims> {
     decode_claims(token, config)
 }
@@ -572,6 +625,10 @@ pub fn decode_port_forwards(token: &str, config: &Config) -> Result<PortForwardC
 }
 
 pub fn decode_check_in(token: &str, config: &Config) -> Result<CheckInClaims> {
+    decode_claims(token, config)
+}
+
+pub fn decode_status(token: &str, config: &Config) -> Result<StatusClaims> {
     decode_claims(token, config)
 }
 

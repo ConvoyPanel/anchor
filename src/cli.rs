@@ -1,6 +1,7 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::Arc,
     time::Duration,
 };
@@ -15,13 +16,15 @@ use crate::{
     guest_networks::GuestNetworks,
     panel::{
         check_in::CheckIns,
-        enrollment, heartbeat, identity,
+        contact::Contact,
+        enrollment, heartbeat, identity, report,
+        service::Systemd,
         settings::{self, Settings},
     },
     port_forwards,
     protocol::ReplayGuard,
     server::{self, Gate, PlainListener},
-    templates,
+    status, templates,
     tls::{self, Certificates, TlsListener},
 };
 
@@ -35,7 +38,7 @@ use crate::{
     about = "Connects this machine to a Convoy panel",
     long_about,
     after_help = "To connect a machine, run the `anchor enroll` command Convoy shows when you add a node or a relay.\n\
-                  The service is anchor.service: `systemctl status anchor`, `journalctl -u anchor`."
+                  `anchor status` shows whether it works. The service is anchor.service, and its log is `journalctl -u anchor`."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -128,6 +131,16 @@ enum Command {
         #[arg(short, long, default_value = CONFIG)]
         config: PathBuf,
     },
+    /// Show how the Anchor on this machine is doing.
+    ///
+    /// The panel it is enrolled at and when that last answered, the address it
+    /// listens on, whether Proxmox answers it, the port forwards, and the
+    /// version. Exits non-zero when something is wrong.
+    Status {
+        /// Anchor's configuration file.
+        #[arg(short, long, default_value = CONFIG)]
+        config: PathBuf,
+    },
     /// Check that Anchor is running and answers.
     ///
     /// Asks it at the address in the configuration file, over HTTPS if it
@@ -182,13 +195,17 @@ fn require_root() -> Result<()> {
     ))
 }
 
-pub async fn run() -> Result<()> {
+fn done((): ()) -> ExitCode {
+    ExitCode::SUCCESS
+}
+
+pub async fn run() -> Result<ExitCode> {
     tls::install_default_provider();
 
     match Cli::parse().command.unwrap_or(Command::Serve {
         config: PathBuf::from(CONFIG),
     }) {
-        Command::Serve { config } => serve(config).await,
+        Command::Serve { config } => serve(config).await.map(done),
         Command::Enroll {
             panel_url,
             token,
@@ -214,76 +231,47 @@ pub async fn run() -> Result<()> {
                 tls_verify: !insecure_skip_tls_verify,
                 panel_tls_sha256,
             };
-            enrollment::enroll(panel_url, token, mode, config, trust, bind_address).await
+            enrollment::enroll(panel_url, token, mode, config, trust, bind_address)
+                .await
+                .map(done)
         }
-        Command::PinPanelKey { key, config } => identity::pin_panel_key(&config, &key).await,
+        Command::PinPanelKey { key, config } => {
+            identity::pin_panel_key(&config, &key).await.map(done)
+        }
         Command::Validate { config } => {
             Config::load(&config).await?;
-            info!(path = %config.display(), "configuration is valid");
-            Ok(())
+            println!("{} is valid", config.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Status { config } => {
+            let config = Config::load(&config).await?;
+            let name = match config.mode {
+                Mode::Agent => report::node_name(Path::new(&config.agent.pve_local_dir)).await,
+                Mode::Relay => None,
+            };
+            let summary = status::summary(&config, name.as_deref(), &Systemd).await;
+            for line in &summary.lines {
+                println!("{line}");
+            }
+            Ok(if summary.healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Command::Health { config, url } => {
-            let url = match url {
-                Some(url) => {
-                    ask_health(reqwest::Client::builder(), &url).await?;
-                    url
+            let (url, client) = match url {
+                Some(url) => (url, reqwest::Client::builder().no_proxy()),
+                None => {
+                    let (base, client) = status::local(&Config::load(&config).await?)?;
+                    (base.join("health").expect("a relative path joins"), client)
                 }
-                None => health(&Config::load(&config).await?).await?,
             };
+            status::health(client, &url).await?;
             println!("Anchor answers at {url}");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
     }
-}
-
-/// Ask the Anchor `config` is for whether it is up, and return where.
-async fn health(config: &Config) -> Result<url::Url> {
-    let mut listener = config.listener();
-    if listener.ip().is_unspecified() {
-        listener.set_ip(match listener.ip() {
-            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-        });
-    }
-
-    let (scheme, client) = match config.tls {
-        Tls::Off => ("http", reqwest::Client::builder()),
-        // It serves this node's certificate, which is in no name the listener
-        // has and from no CA this node trusts, so it is compared with the file.
-        Tls::Proxmox => (
-            "https",
-            reqwest::Client::builder().use_preconfigured_tls(tls::local_proxmox_client_config(
-                Path::new(&config.agent.pve_local_dir),
-            )?),
-        ),
-    };
-    let url = url::Url::parse(&format!("{scheme}://{listener}/health"))
-        .expect("a socket address makes a URL");
-    ask_health(client, &url).await?;
-
-    Ok(url)
-}
-
-async fn ask_health(client: reqwest::ClientBuilder, url: &url::Url) -> Result<()> {
-    let response = client
-        .timeout(HEALTH_TIMEOUT)
-        // A proxy in the environment has nothing to do with this host.
-        .no_proxy()
-        .build()?
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|error| {
-            Error::Unhealthy(format!(
-                "Anchor doesn't answer at {url}: {}",
-                crate::error::chain(&error)
-            ))
-        })?;
-    if !response.status().is_success() {
-        return Err(Error::Health(response.status()));
-    }
-
-    Ok(())
 }
 
 async fn serve(path: PathBuf) -> Result<()> {
@@ -322,11 +310,13 @@ async fn serve(path: PathBuf) -> Result<()> {
     let config = Arc::new(config);
     let (check_ins, requested) = CheckIns::channel();
     let guest_networks = GuestNetworks::open(Arc::clone(&config)).await;
+    let contact = Arc::new(Contact::default());
     let (router, jobs) = api::build(
         Arc::clone(&config),
         ReplayGuard::from_environment(),
         check_ins,
         guest_networks.clone(),
+        Arc::clone(&contact),
     );
     // Template jobs do not survive a restart, so a job directory still in the
     // scratch directory is an orphaned partial download on the dump volume.
@@ -362,6 +352,11 @@ async fn serve(path: PathBuf) -> Result<()> {
     );
 
     let node = heartbeat::Node {
+        name: match config.mode {
+            Mode::Agent => report::node_name(Path::new(&config.agent.pve_local_dir)).await,
+            Mode::Relay => None,
+        },
+        contact,
         certificates,
         guest_networks,
     };
@@ -455,8 +450,6 @@ async fn serve(path: PathBuf) -> Result<()> {
 /// `TERMINATE_GRACE`, so a tool that ignores SIGTERM is killed before this
 /// runs out, and inside the unit's `TimeoutStopSec`.
 const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(150);
-
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a stop waits for requests in flight.
 const REQUEST_GRACE: Duration = Duration::from_secs(30);
@@ -578,11 +571,17 @@ mod tests {
         secure.tls = Tls::Proxmox;
         secure.agent.pve_local_dir = pve.path().display().to_string();
         secure.listen_addr = SocketAddr::new(
-            Ipv4Addr::UNSPECIFIED.into(),
+            std::net::Ipv4Addr::UNSPECIFIED.into(),
             tls::testing::serve_https(&leaf, router()).await.port(),
         );
 
-        let url = health(&secure).await.unwrap();
+        let ask = async |config: &Config| {
+            let (base, client) = status::local(config).unwrap();
+            let url = base.join("health").unwrap();
+            status::health(client, &url).await.map(|()| url)
+        };
+
+        let url = ask(&secure).await.unwrap();
         assert_eq!(url.scheme(), "https");
         assert_eq!(url.host_str(), Some("127.0.0.1"));
 
@@ -590,10 +589,10 @@ mod tests {
         let mut plain = config(Mode::Agent);
         plain.listen_addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router()).await.unwrap() });
-        assert_eq!(health(&plain).await.unwrap().scheme(), "http");
+        assert_eq!(ask(&plain).await.unwrap().scheme(), "http");
 
         plain.listen_addr = "127.0.0.1:9".parse().unwrap();
-        let error = health(&plain).await.unwrap_err();
+        let error = ask(&plain).await.unwrap_err();
         assert!(error.to_string().contains("http://127.0.0.1:9"), "{error}");
     }
 

@@ -177,7 +177,7 @@ pub enum Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> axum::response::Response {
-        let status = match self {
+        let status = match &self {
             Self::InvalidSession | Self::InvalidAudience | Self::TokenReused => {
                 StatusCode::UNAUTHORIZED
             }
@@ -218,6 +218,12 @@ impl IntoResponse for Error {
             self.to_string()
         };
 
-        (status, Json(json!({ "error": message }))).into_response()
+        let mut response = (status, Json(json!({ "error": message }))).into_response();
+        response.extensions_mut().insert(Detail(chain(&self)));
+        response
     }
 }
+
+/// The whole error behind a response, for the journal.
+#[derive(Clone, Debug)]
+pub struct Detail(pub String);

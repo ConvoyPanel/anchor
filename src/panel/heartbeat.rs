@@ -17,6 +17,7 @@ use url::Url;
 
 use super::{
     check_in,
+    contact::{Contact, News},
     identity::{self, Answer, Expected, Identity, PanelKey},
     report,
     settings::{Outcome, Reply, Settings, Status},
@@ -155,14 +156,33 @@ struct Beat {
     certificates: Option<Arc<Certificates>>,
     /// Applies the guest network settings, unless they are switched off.
     guest_networks: Option<Arc<GuestNetworks>>,
+    /// This node's name, for the journal.
+    name: Option<String>,
+    /// How the heartbeats go, for `anchor status`.
+    contact: Arc<Contact>,
 }
 
 impl Beat {
     fn new(node: Node) -> Self {
         Self {
+            name: node.name,
+            contact: node.contact,
             certificates: node.certificates,
             guest_networks: node.guest_networks,
             ..Self::default()
+        }
+    }
+
+    /// The panel took a heartbeat at `endpoint`.
+    fn answered(&self, endpoint: &Url) {
+        let panel = identity::site(endpoint);
+        match (self.contact.answered(), &self.name) {
+            (News::First, Some(name)) => {
+                tracing::info!("the panel at {panel} answered. This node is {name}");
+            }
+            (News::First, None) => tracing::info!("the panel at {panel} answered"),
+            (News::Again, _) => tracing::info!("the panel at {panel} answers again"),
+            (News::None, _) => {}
         }
     }
 
@@ -184,6 +204,9 @@ impl Beat {
 /// The parts of the running agent that heartbeats report on.
 #[derive(Default)]
 pub struct Node {
+    /// What Proxmox calls it. `None` on a relay.
+    pub name: Option<String>,
+    pub contact: Arc<Contact>,
     pub certificates: Option<Arc<Certificates>>,
     pub guest_networks: Option<Arc<GuestNetworks>>,
 }
@@ -316,7 +339,9 @@ async fn beat(
         Ok(reply) => act_on(reply, settings, busy, state, &endpoint).await,
         Err(error) if settings.trialing() => settings.trial_failed(&error.to_string()).await,
         Err(error) => {
-            tracing::warn!(%error, "could not report heartbeat to the panel");
+            if state.contact.failed(error.to_string()) {
+                tracing::warn!(%error, "could not report heartbeat to the panel");
+            }
             Outcome::Unchanged
         }
     }
@@ -366,6 +391,9 @@ async fn answer_check_in(
         }
         Err(error) => {
             tracing::warn!(panel_url = %endpoint, %error, "the panel asked for a heartbeat and did not take it");
+            if endpoint == settings.config().panel_url {
+                state.contact.failed(error.to_string());
+            }
             let message = format!("Anchor could not reach the panel at {endpoint}: {error}");
             (Outcome::Unchanged, Err(Error::CheckIn(message)))
         }
@@ -422,6 +450,7 @@ async fn report_to(
 
     let reply = send(panel, settings, endpoint, ca.as_deref(), state).await?;
     state.send_ca = reply.send_proxmox_ca;
+    state.answered(endpoint);
 
     Ok(reply)
 }
@@ -437,18 +466,24 @@ async fn act_on(
     // The panel answered at the address it is moving to, signed with the
     // pinned key if there is one. What it sent with this reply is read on the
     // next beat, once that address is in effect.
-    if settings.trialing() && settings.endpoint() == endpoint {
-        return settings.trial_succeeded(busy).await;
-    }
+    let outcome = if settings.trialing() && settings.endpoint() == endpoint {
+        settings.trial_succeeded(busy).await
+    } else {
+        if let (Some(offer), Some(guests)) = (reply.guest_networks, &state.guest_networks) {
+            guests.offer(offer).await;
+        }
 
-    if let (Some(offer), Some(guests)) = (reply.guest_networks, &state.guest_networks) {
-        guests.offer(offer).await;
-    }
+        match reply.config {
+            Some(offer) => settings.offer(offer, busy, endpoint).await,
+            None => Outcome::Unchanged,
+        }
+    };
+    state.contact.settings(
+        settings.status().error.map(|error| error.message.clone()),
+        settings.config().pinned_key().is_some(),
+    );
 
-    match reply.config {
-        Some(offer) => settings.offer(offer, busy, endpoint).await,
-        None => Outcome::Unchanged,
-    }
+    outcome
 }
 
 async fn send(
@@ -494,6 +529,9 @@ async fn send(
     }
 
     if !answer.status.is_success() {
+        if answer.status == StatusCode::UNAUTHORIZED {
+            return Err(Failure::Refused(cut_off(settings.config().mode)));
+        }
         return Err(Failure::Refused(match answer.message() {
             Some(message) => format!("the panel answered HTTP {}: {message}", answer.status),
             None => format!("the panel answered HTTP {}", answer.status),
@@ -735,6 +773,51 @@ async fn auto_pin(
             %mode,
             "pinned the panel's key from a signed heartbeat reply"
         );
+    }
+}
+
+/// For a panel that knows this installation by another secret, or not at all.
+fn cut_off(mode: Mode) -> String {
+    let place = match mode {
+        Mode::Agent => "the node's Settings page",
+        Mode::Relay => "the Relays page",
+    };
+
+    format!(
+        "the panel doesn't accept this host's credentials (HTTP 401). If the clock here is right, enroll it again with a new command from {place} in Convoy"
+    )
+}
+
+/// Whether the panel still takes heartbeats from an installation that ran with
+/// `config`, or `Err` when it can't be asked.
+///
+/// Enrolling again gives the installation a new secret. A panel may keep the
+/// old one until the first heartbeat with the new one, and an older panel ends
+/// it at once. This tells which, by sending one with the old.
+pub async fn still_accepted(config: &Config, path: &Path) -> Result<bool, String> {
+    let panel = Panel::new(config);
+    let settings = Settings::open(path.to_path_buf(), config.clone()).await;
+    let url = config
+        .panel_url
+        .join("api/anchor/heartbeat")
+        .map_err(|error| error.to_string())?;
+    let body = serde_json::to_vec(&heartbeat(&settings, None, false, None))
+        .expect("a heartbeat serializes");
+    let key = config.pinned_key();
+    let answer = identity::exchange(
+        post(&panel.client, &url, config, &body, true),
+        key.map(|key| key.id()).as_deref(),
+    )
+    .await
+    .map_err(|error| chain(&error))?;
+    if let Some(key) = key {
+        answer.verify(&key).map_err(|refusal| refusal.to_string())?;
+    }
+
+    match answer.status {
+        status if status.is_success() => Ok(true),
+        StatusCode::UNAUTHORIZED => Ok(false),
+        status => Err(format!("the panel answered HTTP {}", status.as_u16())),
     }
 }
 

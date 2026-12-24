@@ -1,5 +1,6 @@
 pub mod answer;
 pub mod check_in;
+pub mod contact;
 pub mod enrollment;
 pub mod heartbeat;
 pub mod identity;

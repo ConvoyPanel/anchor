@@ -12,6 +12,7 @@ mod protocol;
 mod pve;
 mod server;
 mod snippets;
+mod status;
 mod templates;
 mod tls;
 

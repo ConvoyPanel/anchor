@@ -4,6 +4,7 @@ mod consoles;
 mod port_forwards;
 mod pve;
 mod snippets;
+mod status;
 
 use std::sync::Arc;
 
@@ -22,15 +23,15 @@ use tower_http::{request_id::MakeRequestUuid, trace::TraceLayer};
 use crate::{
     config::{Config, Mode, Tls},
     console::{self, OpenSession, Sessions},
-    error::{Error, Result},
+    error::{Detail, Error, Result},
     guest_networks::GuestNetworks,
-    panel::check_in::CheckIns,
+    panel::{check_in::CheckIns, contact::Contact},
     protocol::{
         PROTOCOL_MAX, PROTOCOL_MIN, ReplayGuard, SESSION_PROTOCOL_PREFIX, SchemaRequest,
         TemplateAction, WEBSOCKET_PROTOCOL, decode_schema, decode_session, decode_template,
     },
     pve::{
-        proxy::PveProxy,
+        proxy::{PveProxy, REASON_HEADER},
         schema::{self, QemuCreateSchema},
     },
     server::Peer,
@@ -54,6 +55,8 @@ pub(crate) struct AppState {
     check_ins: CheckIns,
     /// Has to know where the panel is.
     guest_networks: Option<Arc<GuestNetworks>>,
+    /// How the heartbeats go, for `anchor status`.
+    contact: Arc<Contact>,
 }
 
 impl AppState {
@@ -250,6 +253,7 @@ pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
         ReplayGuard::default(),
         CheckIns::channel().0,
         None,
+        Arc::default(),
     )
 }
 
@@ -263,6 +267,7 @@ pub fn build(
     replay: ReplayGuard,
     check_ins: CheckIns,
     guest_networks: Option<Arc<GuestNetworks>>,
+    contact: Arc<Contact>,
 ) -> (Router, Jobs) {
     let jobs = Jobs::new(Arc::clone(&config));
     let pve = match config.mode {
@@ -307,6 +312,7 @@ pub fn build(
         .route(&format!("{}/{{*path}}", pve::PREFIX), any(pve::forward))
         .route("/api/v1/port-forwards", put(port_forwards::replace))
         .route("/api/v1/panel/check-in", post(check_in::check_in))
+        .route("/api/v1/status", get(status::status))
         .with_state(AppState {
             config,
             jobs: jobs.clone(),
@@ -315,14 +321,50 @@ pub fn build(
             sessions: Sessions::default(),
             check_ins,
             guest_networks,
+            contact,
         })
+        .layer(axum::middleware::from_fn(log_failure))
         .layer(tower_http::request_id::SetRequestIdLayer::new(
             axum::http::HeaderName::from_static("x-request-id"),
             MakeRequestUuid,
         ))
-        .layer(TraceLayer::new_for_http().make_span_with(request_span));
+        // `log_failure` says what this would, and which request it was.
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(request_span)
+                .on_failure(()),
+        );
 
     (router, jobs)
+}
+
+/// Say in the journal which request failed and why.
+async fn log_failure(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let response = next.run(request).await;
+    let status = response.status();
+    if !status.is_server_error() {
+        return response;
+    }
+
+    let status = status.as_u16();
+    if let Some(Detail(error)) = response.extensions().get() {
+        tracing::warn!(%method, path, status, error, "could not answer a request");
+    } else if let Some(reason) = response.headers().get(REASON_HEADER) {
+        // Proxmox's own answer, which the panel gets and deals with.
+        let reason = String::from_utf8_lossy(reason.as_bytes());
+        if reason.contains("guest agent is not running") {
+            // Any guest without the agent, at every look.
+            tracing::debug!(%method, path, status, %reason, "Proxmox refused a call");
+        } else {
+            tracing::info!(%method, path, status, %reason, "Proxmox refused a call");
+        }
+    } else {
+        tracing::warn!(%method, path, status, "could not answer a request");
+    }
+
+    response
 }
 
 /// The span a request is traced in: its method and path, never its query
@@ -2947,6 +2989,84 @@ esac
         assert!(!node.nft.state_path().exists());
     }
 
+    #[tokio::test]
+    async fn the_journal_names_the_request_that_failed() {
+        let node = ForwardNode::with(FakeNft::failing(), |_| {});
+
+        let logs = logs_of(node.send(signed_forwards(FORWARDS))).await;
+
+        let line = logs
+            .lines()
+            .find(|line| line.contains("could not answer a request"))
+            .unwrap();
+        for part in [
+            "method=PUT",
+            "path=\"/api/v1/port-forwards\"",
+            "status=500",
+            "Could not process rule",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+    }
+
+    /// What `anchor status` asks for, with the token it mints.
+    #[tokio::test]
+    async fn says_how_it_is_doing_to_whoever_has_the_secret() {
+        let nft = FakeNft::recording();
+        let config = nft.config();
+        let status = |token: String| {
+            Request::get("/api/v1/status")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let contact = Arc::new(Contact::default());
+        contact.failed("connection refused".into());
+        contact.settings(Some("the port is in use".into()), true);
+        let (router, _) = build(
+            Arc::new(config.clone()),
+            ReplayGuard::default(),
+            CheckIns::channel().0,
+            None,
+            contact,
+        );
+
+        let mut stranger = config.clone();
+        stranger.secret = "another secret of the same length".into();
+        let refused = router
+            .clone()
+            .oneshot(status(crate::protocol::status_token(&stranger)))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+        let answer = router
+            .oneshot(status(crate::protocol::status_token(&config)))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let answer = json_of(answer).await;
+        assert_eq!(
+            answer["panel"],
+            json!({
+                "answered_seconds_ago": null,
+                "error": "connection refused",
+                "key_pinned": true,
+                "settings_error": "the port is in use",
+            })
+        );
+        assert!(
+            answer["proxmox"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("no API token")
+        );
+        assert_eq!(
+            answer["port_forwards"],
+            json!({ "count": 0, "error": null })
+        );
+    }
+
     /// A token is for one request. Sent again, the same change is refused.
     #[tokio::test]
     async fn refuses_a_token_that_was_already_used() {
@@ -2977,6 +3097,7 @@ esac
             ReplayGuard::default(),
             CheckIns::channel().0,
             Some(Arc::clone(&guests)),
+            Arc::default(),
         );
         let from = |address: &str, mut request: Request<Body>| {
             request
@@ -3045,6 +3166,7 @@ esac
                 ReplayGuard::default(),
                 check_ins,
                 None,
+                Arc::default(),
             );
             let seen = tokio::spawn(async move {
                 let first = requested.recv().await.unwrap();
