@@ -7,6 +7,81 @@ follows [Semantic Versioning](https://semver.org) guidelines.
 
 ## Unreleased
 
+Goes with the Convoy release after v6.0.0-alpha.8, and works with v6.0.0-alpha.8. Update an enrolled node with
+`apt update && apt install --only-upgrade anchor`; it doesn't need a new enrollment. An agent with `tls = "off"` behind
+a proxy on another machine needs `bind_address` first, see below.
+
+### Security
+
+- **A used token stays used after a restart.** Anchor remembered the tokens it had taken in memory only, so one from
+  the last minutes before a restart worked a second time. It now keeps them in `/run/anchor` until they expire.
+- **Port forwards only lead to guests.** Anchor refuses a forward to an address that isn't on a network attached to
+  the node, such as another machine behind a router or on the tailnet, and to a network's own or broadcast address.
+  Forwards that are already in place stay.
+- **Downloads can't reach the node itself or fill its disk.** A migration's or template's download never connects to
+  the node's own, loopback or link-local addresses, follows no redirect, has to be exactly the size the panel gave,
+  and doesn't start without room for it.
+- **A public certificate counts only for the node's name.** Relays and migrations took any certificate the cluster CA
+  or a public CA signed. A public one now has to name the host in the address. The agent shows its uploaded or ACME
+  certificate only to clients that ask for a name in it, and Proxmox's own to the rest, so an expired one doesn't cut
+  the node off.
+- **Without HTTPS, the agent listens on 127.0.0.1.** With `tls = "off"` it did what `listen_addr` said, and could
+  serve plain HTTP on every address. Before updating a node whose proxy runs on another machine, set `bind_address`
+  under `[agent]` to the address the proxy connects to. Relays don't change.
+- **`anchor enroll` keeps the token off the internet in clear.** With an `http://` address it switches to HTTPS if the
+  panel redirects there, and otherwise sends the token only to a private address.
+
+### Added
+
+- **`anchor status`.** Shows the panel Anchor is enrolled at and when it last answered, the address Anchor listens on,
+  whether Proxmox answers, the port forwards and the version. It exits non-zero and says what is wrong when something
+  is.
+- **A man page and tab completion.** `man anchor` describes each command, and bash, zsh and fish complete them.
+- **Guests can be kept off the node and its tailnet.** The panel can send which bridges to block, separately for the
+  node's own ports and for Tailscale. The Tailscale block also holds when a NAT rule on the node gives guests the
+  node's own address there. Guests that use Tailscale's resolver are sent to another one, and source NAT
+  works for guests with the Proxmox firewall on. Nothing changes until a panel sends it, and
+  `guest_networks_enabled = false` under `[agent]` turns it off on a node. The capability is
+  `networking.guest_networks`.
+- **NAT rules that let guests into the tailnet.** `iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE` without
+  `-o vmbr0` lets that bridge's guests reach the node's tailnet with the node's address. Anchor logs such a rule and
+  reports it to the panel.
+- **A heartbeat on request.** The panel can ask a node or relay to report at once, also at the panel's new address,
+  and gets the reason when that address can't be reached. The capability is `config.check_in`.
+- **Free space for migrations.** Anchor tells the panel how much room the export and download folders have. The
+  capability is `migration.space`.
+- **More for the panel to show.** Enrollment sends the node's full name (`hostname -f`), and heartbeats the
+  fingerprints of the certificates the agent serves.
+
+### Changed
+
+- **A failed `anchor enroll` leaves a working node as it was.** If the new Anchor doesn't start or the panel doesn't
+  answer it, Anchor goes back to its previous enrollment, as long as the panel still accepts that. Convoy
+  6.0.0-alpha.8 and earlier don't: they end it as soon as they accept the token. Ctrl-C removes the API token
+  enrollment created, and a full or read-only disk is found before the enrollment token is used.
+- **The log says which request failed and why.** It had only `response failed`. It also says when the panel first
+  answers, with the node's name, and repeats an unchanged heartbeat failure once an hour instead of every minute.
+- **Settings that failed for the moment are tried again.** A new panel address that didn't answer, or a certificate
+  that didn't load, is tried every 15 minutes instead of only after a restart.
+- **`anchor --help` says what Anchor and each option are for**, with an enrollment example. The package has the
+  deployment guide instead of the developer notes.
+- **`anchor health` reads `anchor.toml`.** It uses the agent's address and HTTPS. It asked `http://127.0.0.1:2115` and
+  failed on every agent with HTTPS on. `--url` still works.
+
+### Fixed
+
+- **A full disk no longer empties `anchor.toml`.** Anchor writes the new file next to the old one and swaps them only
+  when it is complete.
+- **A crash during a migration leaves nothing behind.** When Anchor starts again it removes the half-restored guest
+  and its disks, if they are provably from that restore.
+- **Running out of memory fails only the migration.** The kernel stopping `qmrestore` or `vzdump` took Anchor down
+  with it. The failure now says that memory ran out.
+- **A failed export gives Proxmox's reason**, the last `ERROR:` line of `vzdump`, instead of only its exit code.
+- **Port forwards leave ports other NAT rules use alone**, such as one Docker publishes. The panel gets the reason.
+- **`anchor enroll` says what went wrong and what to do.** It names a missing `sudo`, an address without `https://`, an
+  empty or used token, a site that isn't a Convoy panel, and a `--bind-address` the node doesn't have, all before
+  it uses the token or changes anything. It accepts the address of any page of the panel.
+
 ## v0.1.0-alpha.6
 
 Goes with Convoy v6.0.0-alpha.8. Update an enrolled node with `apt update && apt install --only-upgrade anchor`; it

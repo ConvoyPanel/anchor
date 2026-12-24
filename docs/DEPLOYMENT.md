@@ -51,7 +51,33 @@ Convoy reaches this node at 203.0.113.7 (pm didn't resolve).
 Anchor is running.
 ```
 
-If no address answered, it lists each address with the reason it failed, and the panel's advice on what to do next. A node the panel reaches only over Tailscale or a private network usually fails this check, because the panel tries the node's hostname and the address the enrollment came from. Open the node's Settings page in Convoy and set its FQDN to the node's Tailscale or private IP address. Don't use the agent URL override on the Connectivity card for this: it is for a proxy with a public certificate, and the panel then stops accepting the node's Proxmox certificate. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, `anchor enroll` says so and exits non-zero. `anchor health` asks the running service whether it is up, at the address and with the TLS setting in `anchor.toml`.
+If no address answered, it lists each address with the reason it failed, and the panel's advice on what to do next. A node the panel reaches only over Tailscale or a private network usually fails this check, because the panel tries the node's hostname and the address the enrollment came from. Open the node's Settings page in Convoy and set its FQDN to the node's Tailscale or private IP address. Don't use the agent URL override on the Connectivity card for this: it is for a proxy with a public certificate, and the panel then stops accepting the node's Proxmox certificate. The node is enrolled either way, and the panel keeps trying the address it has. If the service doesn't start, or the panel doesn't answer it within 35 seconds, `anchor enroll` says so and exits non-zero.
+
+### Enrolling again
+
+Run the command from the node's Settings page to replace the node's credentials, or to connect it to another panel. A failed attempt leaves the node with the enrollment it had:
+
+- Before it uses the token, `anchor enroll` checks the panel's address and key and that it can write `anchor.toml`.
+- Ctrl-C, or an SSH session that ends, stops it. It removes the API token it created before it exits.
+- If the new Anchor doesn't start, or the panel doesn't answer it, `anchor enroll` asks the panel whether the old credentials still work. If they do, it puts the old `anchor.toml` back and restarts Anchor with it.
+
+A current panel keeps the old credentials until the new Anchor has reported to it. Convoy 6.0.0-alpha.8 and earlier end them as soon as they accept the token. With those, Anchor keeps the new `anchor.toml` and goes on trying to reach the panel, and if the panel's reply got lost, the node is offline until you run a new command.
+
+### Checking on Anchor
+
+```console
+# anchor status
+us-west-1, enrolled at https://panel.example.com
+Panel: answered 24 seconds ago, checked with its key
+Listening: 100.64.10.99:2115, HTTPS
+Proxmox API: working
+Port forwards: 3 applied
+Anchor 0.1.0-alpha.7
+```
+
+`anchor status` asks the running service, so run it as root. It exits non-zero when something is wrong and names it: the service isn't running, the panel didn't answer the last heartbeat, a change from the panel couldn't be applied, or Proxmox refuses the API token. `anchor health` only checks that the service answers. `journalctl -u anchor` has the service's log, with the reason for every request that failed. For a relay in Docker, run `docker compose exec anchor anchor status`.
+
+`man anchor` describes the commands, and bash, zsh and fish complete them. On Debian, bash needs the `bash-completion` package for that.
 
 The panel turns away a version of Anchor that can't answer the check, with a message to update Anchor.
 
@@ -63,7 +89,7 @@ Enrollment creates `/etc/anchor/anchor.toml` with mode `0600`. Package upgrades 
 
 Convoy manages the node through the agent. The panel sends each Proxmox VE API call to the agent on port 2115, and the agent forwards it to the node's own API at `https://127.0.0.1:8006`. Port 8006 does not have to be reachable from the panel.
 
-Agent enrollment creates the API token the agent makes those calls with. Anchor runs `pveum` to add `root@pam!convoy-anchor-<node>-<8 hex digits>` without privilege separation and writes it to `anchor.toml` under `[agent.proxmox_token]`. The token is not sent to the panel. If enrollment fails at any point before `anchor.toml` is written, the token is removed again. Once it is written, Anchor removes the token the previous `anchor.toml` held, if it was a `convoy-anchor-` token, and this node's other tokens in the `convoy-anchor-<node>-<8 hex digits>` format. Tokens live in `/etc/pve/user.cfg`, which the whole cluster shares, so the other nodes' tokens are left alone, as is every other token. Enrolling again keeps the `[agent]` section of the existing `anchor.toml`. If `pveum` cannot create the token, enrollment stops with the error. Relay enrollment never creates a token.
+Agent enrollment creates the API token the agent makes those calls with. Anchor runs `pveum` to add `root@pam!convoy-anchor-<node>-<8 hex digits>` without privilege separation and writes it to `anchor.toml` under `[agent.proxmox_token]`. The token is not sent to the panel. If enrollment fails, the token is removed again. Once the new Anchor is in place, enrollment removes the token the previous `anchor.toml` held, if it was a `convoy-anchor-` token, and this node's other tokens in the `convoy-anchor-<node>-<8 hex digits>` format. Tokens live in `/etc/pve/user.cfg`, which the whole cluster shares, so the other nodes' tokens are left alone, as is every other token. Enrolling again keeps the `[agent]` section of the existing `anchor.toml`. If `pveum` cannot create the token, enrollment stops with the error. Relay enrollment never creates a token.
 
 The agent checks that it is talking to pveproxy by comparing the certificate on port 8006 with `/etc/pve/local/pveproxy-ssl.pem` and `/etc/pve/local/pve-ssl.pem`. It forwards only paths under `/api2/json/`. Each call needs a token from the panel that names its method, path and query, and the SHA-256 of its body, and expires after two minutes. An agent enrolled before it carried API calls has no token in `anchor.toml`. Run the enrollment command from the panel again to give it one.
 
