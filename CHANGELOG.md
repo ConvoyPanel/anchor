@@ -88,6 +88,11 @@ a proxy on another machine needs `bind_address` first, see below.
 - **A failed export gives Proxmox's reason**, the last `ERROR:` line of `vzdump`, instead of only its exit code.
 - **Port forwards leave ports other NAT rules use alone**, such as one Docker publishes. The panel gets the reason.
   The unit has `CAP_NET_RAW` now, without which Anchor couldn't read the rules of Proxmox's own `iptables`.
+- **A port forward stays on its address.** If the address wasn't up yet when Anchor started, such as a VPN's after a
+  reboot, the port was open on every address of the node from then on. The forward now waits for an address the node
+  had before, and Anchor checks every minute.
+- **`port_forwards_enabled = false` closes the forwards.** Their rules stayed until the next reboot. Anchor removes them
+  when it restarts.
 - **`anchor enroll` says what went wrong and what to do.** It names a missing `sudo`, an address without `https://`, an
   empty or used token, a site that isn't a Convoy panel, and a `--bind-address` the node doesn't have, all before
   it uses the token or changes anything. It accepts the address of any page of the panel.

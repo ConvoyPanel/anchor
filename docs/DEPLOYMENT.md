@@ -198,7 +198,7 @@ Services, other NAT rules and the attached networks are checked for new forwards
 
 Anchor logs each one with the reason, and names them in its reply to the panel. A port left out because something else has it is tried again the next time the panel sends the list.
 
-A forward answers on every address of the node, unless the panel names the address it is for. If that address isn't on the node, as behind a 1:1 NAT, the forward answers on every address.
+A forward answers on every address of the node, unless the panel names the address it is for. If that address isn't on the node, as behind a 1:1 NAT, the forward answers on every address. If the node had the address before, it is only down, for example because a VPN isn't connected yet, and the forward waits for it. Anchor looks every minute, and keeps the addresses it has seen in `/etc/anchor/port-forwards.addresses.json`. After moving a node behind a 1:1 NAT, delete that file.
 
 The rules live in the kernel and are lost on reboot. Anchor saves the last list to `/etc/anchor/port-forwards.json` and applies it again when it starts. If that fails, Anchor logs the error and starts anyway.
 

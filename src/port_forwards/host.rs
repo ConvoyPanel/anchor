@@ -8,7 +8,7 @@
 //! first and knows nothing of the rest, so the node checks them all itself.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
 };
@@ -246,13 +246,6 @@ impl Host {
             let Some(reason) = self.refusal(forward, known) else {
                 return true;
             };
-            tracing::warn!(
-                protocol = forward.protocol.nft(),
-                port = forward.port,
-                destination = %forward.destination,
-                reason,
-                "refused a port forward"
-            );
             refused.push(Refused {
                 protocol: forward.protocol,
                 port: forward.port,
@@ -264,16 +257,32 @@ impl Host {
         (PortForwards(accepted), refused)
     }
 
-    /// Widen each forward whose `address` isn't on this node to all of the
-    /// node's addresses. Behind a 1:1 NAT the public address never appears in
-    /// a packet that arrives here, and a rule for it would match nothing.
-    pub fn resolve(&self, forwards: PortForwards) -> PortForwards {
+    /// The addresses `forwards` are for that this node has, or is known from
+    /// `before` to have had. One of those isn't up at the moment.
+    pub fn own_addresses(
+        &self,
+        forwards: &PortForwards,
+        before: &BTreeSet<Ipv4Addr>,
+    ) -> BTreeSet<Ipv4Addr> {
+        forwards
+            .0
+            .iter()
+            .filter_map(|forward| forward.address)
+            .filter(|address| self.is_local(*address) || before.contains(address))
+            .collect()
+    }
+
+    /// Widen each forward whose `address` isn't one of this node's `own` to
+    /// all of the node's addresses. Behind a 1:1 NAT the public address never
+    /// appears in a packet that arrives here, and a rule for it would match
+    /// nothing.
+    pub fn resolve(&self, forwards: PortForwards, own: &BTreeSet<Ipv4Addr>) -> PortForwards {
         PortForwards(
             forwards
                 .0
                 .into_iter()
                 .map(|forward| Forward {
-                    address: forward.address.filter(|address| self.is_local(*address)),
+                    address: forward.address.filter(|address| own.contains(address)),
                     ..forward
                 })
                 .collect(),
@@ -586,9 +595,11 @@ Local:
         let mut elsewhere = here.clone();
         elsewhere.address = Some("198.51.100.4".parse().unwrap());
 
-        let resolved = host()
-            .await
-            .resolve(PortForwards(vec![here.clone(), elsewhere]));
+        let host = host().await;
+        let forwards = PortForwards(vec![here.clone(), elsewhere]);
+
+        let own = host.own_addresses(&forwards, &BTreeSet::new());
+        let resolved = host.resolve(forwards, &own);
 
         assert_eq!(resolved.0[0].address, here.address);
         assert_eq!(resolved.0[1].address, None);

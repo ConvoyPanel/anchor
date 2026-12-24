@@ -13,7 +13,13 @@ mod host;
 mod nat;
 
 use std::{
-    collections::HashMap, fmt::Write as _, io, net::Ipv4Addr, path::Path, sync::Arc, time::Duration,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
+    io,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -39,10 +45,13 @@ pub const MAX_FORWARDS: usize = 8192;
 /// entries is under 1 MiB of compact JSON, so a valid list never reaches this.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// The script last applied, by the state file its set is saved in.
+type Scripts = BTreeMap<String, String>;
+
 /// Held while a set is applied and saved, so two requests, or a request and
 /// the startup restore, cannot leave the kernel holding one set and the state
 /// file another.
-static APPLYING: Mutex<()> = Mutex::const_new(());
+static APPLYING: Mutex<Scripts> = Mutex::const_new(Scripts::new());
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -219,7 +228,7 @@ pub struct Applied {
 /// Apply the `forwards` this node allows, then save them so the same set comes
 /// back after a restart. Nothing is saved when `nft` refuses the set.
 pub async fn replace(config: &Config, forwards: PortForwards, body: &[u8]) -> Result<Applied> {
-    let _applying = APPLYING.lock().await;
+    let mut scripts = APPLYING.lock().await;
     let agent = &config.agent;
 
     let existing = match saved(agent).await {
@@ -232,6 +241,7 @@ pub async fn replace(config: &Config, forwards: PortForwards, body: &[u8]) -> Re
         host.read_nat_rules(agent).await;
     }
     let (forwards, refused) = host.check(forwards, &existing);
+    log(&refused);
     let body = if refused.is_empty() {
         body.to_vec()
     } else {
@@ -239,7 +249,8 @@ pub async fn replace(config: &Config, forwards: PortForwards, body: &[u8]) -> Re
     };
 
     let applied = forwards.count();
-    apply(agent, &host.resolve(forwards))
+    let script = render_here(agent, &host, forwards).await;
+    apply(agent, script, &mut scripts)
         .await
         .inspect_err(|error| {
             tracing::warn!(%error, "could not apply port forwards");
@@ -266,16 +277,66 @@ async fn saved(agent: &AgentConfig) -> Result<Option<PortForwards>> {
     }
 }
 
-/// Apply a saved set, leaving out what this node refuses: a build before it
-/// checked saved whatever it was sent. Returns how many were applied.
-async fn apply_saved(config: &Config, forwards: PortForwards) -> Result<usize> {
+/// Apply a saved set unless it is in effect already, leaving out what this
+/// node refuses: a build before it checked saved whatever it was sent. Returns
+/// how many were applied.
+async fn apply_saved(
+    config: &Config,
+    forwards: PortForwards,
+    scripts: &mut Scripts,
+) -> Result<Option<usize>> {
+    let agent = &config.agent;
     let host = Host::read(config).await;
     let existing = forwards.destinations();
-    let (forwards, _) = host.check(forwards, &existing);
+    let (forwards, refused) = host.check(forwards, &existing);
     let applied = forwards.count();
-    apply(&config.agent, &host.resolve(forwards)).await?;
+    let script = render_here(agent, &host, forwards).await;
+    if scripts.get(&agent.port_forwards_state_path) == Some(&script)
+        && (applied == 0 || table_present(&agent.nft_path, "ip", TABLE).await?)
+    {
+        return Ok(None);
+    }
 
-    Ok(applied)
+    log(&refused);
+    apply(agent, script, scripts).await?;
+
+    Ok(Some(applied))
+}
+
+/// The script for `forwards` with the addresses this node has, or had: which
+/// those are is kept for the next start.
+async fn render_here(agent: &AgentConfig, host: &Host, forwards: PortForwards) -> String {
+    let path = own_addresses_path(agent);
+    let before: BTreeSet<Ipv4Addr> = match tokio::fs::read(&path).await {
+        Ok(contents) => serde_json::from_slice(&contents).unwrap_or_default(),
+        Err(_) => BTreeSet::new(),
+    };
+    let own = host.own_addresses(&forwards, &before);
+    if own != before {
+        let contents = serde_json::to_vec(&own).expect("addresses serialize");
+        if let Err(error) = write_private(&path, &contents).await {
+            tracing::warn!(path = %path.display(), %error, "could not save which addresses are this node's");
+        }
+    }
+
+    host.resolve(forwards, &own).render()
+}
+
+/// Beside the saved set and not in it, because an Anchor from before this file
+/// takes nothing else there.
+fn own_addresses_path(agent: &AgentConfig) -> PathBuf {
+    Path::new(&agent.port_forwards_state_path).with_extension("addresses.json")
+}
+
+fn log(refused: &[Refused]) {
+    for refused in refused {
+        tracing::warn!(
+            protocol = refused.protocol.nft(),
+            port = refused.port,
+            reason = refused.reason,
+            "refused a port forward"
+        );
+    }
 }
 
 /// How many forwards this node has, and what is wrong with them. `None` where
@@ -311,7 +372,8 @@ pub async fn status(config: &Config) -> Option<(usize, Option<String>)> {
     Some((count, error))
 }
 
-/// How often Anchor checks that its table is still in the kernel.
+/// How often Anchor checks that its rules are still in the kernel, and still
+/// the right ones.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Apply the saved set when Anchor starts, then keep it applied.
@@ -319,8 +381,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// The table lives only in the kernel, and more than a reboot takes it away:
 /// `nftables.service` starts by flushing the whole ruleset, and so does
 /// anyone running `nft flush ruleset` by hand. The forwards would then stay
-/// gone until the panel next changed them. So every [`CHECK_INTERVAL`] the
-/// table is looked for, and the saved set applied again when it is missing.
+/// gone until the panel next changed them. An address a forward is for can
+/// come up after Anchor started, too. So every [`CHECK_INTERVAL`] the rules are
+/// worked out again, and applied when they differ or the table is missing.
 ///
 /// Where the admin switched port forwards off, the table is removed instead.
 pub async fn keep_applied(config: Arc<Config>) {
@@ -346,9 +409,9 @@ pub async fn keep_applied(config: Arc<Config>) {
         ticker.tick().await;
         match reconcile(&config).await {
             Ok(Some(applied)) => {
-                tracing::warn!(
+                tracing::info!(
                     applied,
-                    "the port forward table was gone; applied the saved forwards again"
+                    "applied the saved port forwards again: their table was gone, or this node's addresses changed"
                 );
                 failing = false;
             }
@@ -366,30 +429,30 @@ pub async fn keep_applied(config: Arc<Config>) {
 /// Remove the table. The saved set stays for when port forwards are switched
 /// on again: the panel sends its own only when something in it changes.
 async fn switch_off(agent: &AgentConfig) -> Result<bool> {
-    let _applying = APPLYING.lock().await;
+    let mut scripts = APPLYING.lock().await;
 
     if !table_present(&agent.nft_path, "ip", TABLE).await? {
         return Ok(false);
     }
-    apply(agent, &PortForwards(Vec::new())).await?;
+    apply(agent, PortForwards(Vec::new()).render(), &mut scripts).await?;
 
     Ok(true)
 }
 
-/// Apply the saved set if the table is missing. `Some` with the number of
+/// Apply the saved set if it isn't in effect. `Some` with the number of
 /// forwards when it was applied, `None` when there was nothing to do.
 async fn reconcile(config: &Config) -> Result<Option<usize>> {
-    let _applying = APPLYING.lock().await;
+    let mut scripts = APPLYING.lock().await;
 
     let Some(forwards) = saved(&config.agent).await? else {
         return Ok(None);
     };
     // An empty set is no table at all.
-    if forwards.count() == 0 || table_present(&config.agent.nft_path, "ip", TABLE).await? {
+    if forwards.count() == 0 {
         return Ok(None);
     }
 
-    apply_saved(config, forwards).await.map(Some)
+    apply_saved(config, forwards, &mut scripts).await
 }
 
 /// Apply the saved set again, once, when Anchor starts. Failure is logged and
@@ -413,16 +476,19 @@ pub async fn restore(config: Arc<Config>) {
 
 /// `None` when nothing has been saved yet.
 async fn try_restore(config: &Config) -> Result<Option<usize>> {
-    let _applying = APPLYING.lock().await;
+    let mut scripts = APPLYING.lock().await;
 
     match saved(&config.agent).await? {
-        Some(forwards) => apply_saved(config, forwards).await.map(Some),
+        Some(forwards) => apply_saved(config, forwards, &mut scripts).await,
         None => Ok(None),
     }
 }
 
-async fn apply(agent: &AgentConfig, forwards: &PortForwards) -> Result<()> {
-    nft::apply(&agent.nft_path, forwards.render()).await
+async fn apply(agent: &AgentConfig, script: String, scripts: &mut Scripts) -> Result<()> {
+    nft::apply(&agent.nft_path, script.clone()).await?;
+    scripts.insert(agent.port_forwards_state_path.clone(), script);
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -934,7 +1000,9 @@ mod tests {
         let mut agent = nft.config().agent;
         agent.nft_path = nft.dir.path().join("absent").display().to_string();
 
-        let error = apply(&agent, &PortForwards(Vec::new())).await.unwrap_err();
+        let error = apply(&agent, String::new(), &mut Scripts::new())
+            .await
+            .unwrap_err();
 
         assert!(matches!(error, Error::Nft(_)), "{error}");
     }
@@ -1026,6 +1094,56 @@ mod tests {
         std::fs::write(nft.dir.path().join("table"), b"").unwrap();
         assert_eq!(reconcile(&nft.config()).await.unwrap(), None);
         assert_eq!(nft.scripts().len(), 1);
+    }
+
+    /// A VPN's address comes up after Anchor does, and must not let the port
+    /// open on the public one meanwhile.
+    #[tokio::test]
+    async fn a_forward_waits_for_an_address_the_node_had_before() {
+        let nft = FakeNft::recording();
+        let config = nft.config();
+        let fib_trie = nft.dir.path().join("fib_trie");
+        std::fs::write(&fib_trie, "|-- 10.99.0.1\n /32 host LOCAL\n").unwrap();
+        let body = br#"{"forwards":[{"protocol":"tcp","port":20022,"address":"10.99.0.1","destination":"10.98.0.5","destination_port":22}]}"#;
+        replace(&config, PortForwards::parse(body).unwrap(), body)
+            .await
+            .unwrap();
+        std::fs::remove_file(&fib_trie).unwrap();
+        APPLYING
+            .lock()
+            .await
+            .remove(&config.agent.port_forwards_state_path);
+
+        assert_eq!(try_restore(&config).await.unwrap(), Some(1));
+
+        let scripts = nft.scripts();
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts[1].contains("ip daddr 10.99.0.1 tcp dport 20022"));
+        assert_eq!(std::fs::read(nft.state_path()).unwrap(), body);
+    }
+
+    /// Behind a 1:1 NAT the address never comes up. Until it does, there is no
+    /// telling the two apart.
+    #[tokio::test]
+    async fn a_forward_keeps_to_its_address_once_that_is_up() {
+        let nft = FakeNft::recording();
+        let config = nft.config();
+        std::fs::write(nft.dir.path().join("table"), b"").unwrap();
+        save(
+            &nft,
+            br#"{"forwards":[{"protocol":"tcp","port":20022,"address":"203.0.113.7","destination":"10.98.0.5","destination_port":22}]}"#,
+        );
+        assert_eq!(try_restore(&config).await.unwrap(), Some(1));
+        assert_eq!(reconcile(&config).await.unwrap(), None);
+        assert!(nft.scripts()[0].contains("fib daddr type local tcp dport 20022"));
+
+        let fib_trie = nft.dir.path().join("fib_trie");
+        std::fs::write(&fib_trie, "|-- 203.0.113.7\n /32 host LOCAL\n").unwrap();
+        assert_eq!(reconcile(&config).await.unwrap(), Some(1));
+        assert!(nft.scripts()[1].contains("ip daddr 203.0.113.7 tcp dport 20022"));
+
+        std::fs::remove_file(&fib_trie).unwrap();
+        assert_eq!(reconcile(&config).await.unwrap(), None);
     }
 
     /// The admin's way out, on the node itself.
