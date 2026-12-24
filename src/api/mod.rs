@@ -2938,6 +2938,14 @@ esac
                       type nat hook prerouting priority dstnat; policy accept;\n        \
                       fib daddr type local tcp dport 20022 dnat to 10.98.0.5:22\n        \
                       fib daddr type local udp dport 20053 dnat to 10.98.0.6:53\n    \
+                  }\n    \
+                  chain postrouting {\n        \
+                      type filter hook postrouting priority srcnat + 10; policy accept;\n        \
+                      meta mark & 0xff0000 == 0x40000 ct status dnat jump tailnet\n    \
+                  }\n    \
+                  chain tailnet {\n        \
+                      ip daddr 10.98.0.5 tcp dport 22 ct original proto-dst 20022 meta mark set meta mark & 0xff00ffff\n        \
+                      ip daddr 10.98.0.6 udp dport 53 ct original proto-dst 20053 meta mark set meta mark & 0xff00ffff\n    \
                   }\n\
               }\n"]
         );

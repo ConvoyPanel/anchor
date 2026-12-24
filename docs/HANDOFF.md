@@ -103,14 +103,23 @@ table ip convoy_port_forwards {
         type nat hook prerouting priority dstnat; policy accept;
         fib daddr type local tcp dport 20022 dnat to 10.98.0.5:22
     }
+    chain postrouting {
+        type filter hook postrouting priority srcnat + 10; policy accept;
+        meta mark & 0xff0000 == 0x40000 ct status dnat jump tailnet
+    }
+    chain tailnet {
+        ip daddr 10.98.0.5 tcp dport 22 ct original proto-dst 20022 meta mark set meta mark & 0xff00ffff
+    }
 }
 ```
+
+The last two chains take Tailscale's mark off the forward's own packets once Tailscale has masqueraded them. With `bridge-nf-call-iptables` on, the packet passes the NAT rules again on the guest's `fwbr*` bridge, and with the mark it was masqueraded and lost there. The four matches are one per rule because the nftables of Proxmox VE 8 can't have `ct original proto-dst` in a set with the others.
 
 An entry with an `address` that is on the node matches `ip daddr <address>` instead of `fib daddr type local`.
 
 A valid list can still have entries this node refuses: on a reserved port, on a port a service listens on, or to an address that is the node's own or no guest's. `docs/DEPLOYMENT.md` lists them. They are left out one by one, not by refusing the list, so one customer's forward can't hold up another's. Listening sockets come from `/proc/net/{tcp,udp}{,6}` and the node's addresses from `/proc/net/fib_trie`, read each time a list is applied.
 
-Rules are sorted by protocol, then port. An empty list produces only the first two lines. After `nft` succeeds, the body, or the accepted entries when some were refused, is written to `agent.port_forwards_state_path` (default `/etc/anchor/port-forwards.json`, mode `0600`, through a temporary file and a rename). `anchor serve` applies that file again at startup in the background; a failure is logged and the agent starts anyway. Every minute the script is worked out again and applied if it differs or the table is gone. A forward's `address` that isn't on the node is widened to all of its addresses (1:1 NAT), unless the node had it before: those are in `port-forwards.addresses.json` beside the state file. Anchor adds no filter or source NAT rules.
+Rules are sorted by protocol, then port. An empty list produces only the first two lines. After `nft` succeeds, the body, or the accepted entries when some were refused, is written to `agent.port_forwards_state_path` (default `/etc/anchor/port-forwards.json`, mode `0600`, through a temporary file and a rename). `anchor serve` applies that file again at startup in the background; a failure is logged and the agent starts anyway. Every minute the script is worked out again and applied if it differs or the table is gone. A forward's `address` that isn't on the node is widened to all of its addresses (1:1 NAT), unless the node had it before: those are in `port-forwards.addresses.json` beside the state file. Anchor drops nothing here and adds no source NAT.
 
 Status codes: `401` for the token, `400` for a body that does not match its digest or is not a valid list, `409` when `agent.port_forwards_enabled` is off, `413` over 4 MiB, `500` when `nft` cannot be run, times out after 30 seconds or refuses the script (its stderr is in Anchor's log). The capability is `networking.port_forwards`, reported in `/api/v1/info` and the heartbeat.
 
@@ -120,7 +129,7 @@ A forward is refused, by name in the reply, when its destination is not on a net
 
 The heartbeat reply may carry `guest_networks` (capability `networking.guest_networks`): `{"revision", "resolver"?, "zone_firewall_bridges"?, "networks": [{"bridge", "block_node"?, "block_tailscale"?, "block_tunnels"?, "isolate_guests"?, "allow"?: [ip]}]}`. `isolate_guests` needs the capability `networking.guest_networks.isolate` and `block_tunnels` needs `networking.guest_networks.tunnels`. It is the whole setting every time; absent leaves things as they are, and no networks with no flags removes the table. The next heartbeat reports `{"guest_networks": {"revision", "refused": [{"bridge", "reason"}], "allowed": [{"bridge", "address"}], "error"}}`. Every heartbeat also has `tailnet_exposed: [{"bridge", "rule"}]`, the bridges a NAT rule without an outgoing interface lets into the tailnet as the node; empty when there are none or the node has no `tailscale*` interface, absent before the first look and when none was found but not every NAT rule could be read. Proxmox's `iptables` is iptables-legacy, and `iptables-legacy-save` needs `CAP_NET_RAW`. `tunnels_exposed: [{"bridge", "interface", "rule"}]` is the same for WireGuard and tun/tap interfaces, without those guests may be meant to use, and is what `block_tunnels` blocks. With `bridge-nf-call-iptables` on, as the Proxmox firewall sets it, frames that only cross a bridge pass the forward hook with that bridge as both interfaces, so `isolate_guests` also compares the destination with the node's hardware address on the bridge. It is refused on a bridge with a default route, where a connection from the internet to a guest the node routes looks the same. `src/guest_networks.rs` renders the table `inet convoy_guest_networks` and works it out again every minute. It is in the reply rather than a request so that a panel that locked itself out can undo it. The address of every request with a panel-signed token (Proxmox proxy, port forwards, check-in) is remembered in `guest-networks.json` and kept open on every blocked bridge. `src/guest_networks/cluster.rs` finds the other nodes, and refuses `block_node` on a bridge where the cluster uses a network without a known address for each of them. Not yet exercised against a live node.
 
-The rules need the `nft_chain_nat`, `nft_nat` and `nft_fib_ipv4` modules. The unit loads them in an `ExecStartPre` that runs outside the sandbox, because `ProtectKernelModules=yes` stops Anchor from loading them. Not yet exercised against a live node.
+The rules need the `nft_chain_nat`, `nft_nat`, `nft_fib_ipv4` and `nft_ct` modules. The unit loads them in an `ExecStartPre` that runs outside the sandbox, because `ProtectKernelModules=yes` stops Anchor from loading them. Not yet exercised against a live node.
 
 ## Current Implementation
 

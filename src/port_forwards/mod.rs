@@ -38,6 +38,11 @@ pub use host::Refused;
 /// The nftables table Anchor owns. Nothing outside it is touched.
 pub const TABLE: &str = "convoy_port_forwards";
 
+/// Tailscale's mark on what comes out of the tailnet, in bits of its own. It
+/// gives those packets the node's address on their way out.
+const TAILSCALE_MARK: &str = "0x40000";
+const TAILSCALE_MASK: &str = "0xff0000";
+
 /// The most forwards one request may carry.
 pub const MAX_FORWARDS: usize = 8192;
 
@@ -170,6 +175,11 @@ impl PortForwards {
 
     /// The `nft -f` script that replaces Anchor's table with this set.
     ///
+    /// With the Proxmox firewall on, a packet passes the node's NAT rules a
+    /// second time on the way to the guest, on a `fwbr*` bridge without an
+    /// address, and Tailscale's rule for its mark drops it there. So the
+    /// forwards' own packets lose the mark once it has done its work.
+    ///
     /// `add table` first so that `delete table` has something to delete on a
     /// node where the table does not exist yet. With no forwards the table is
     /// left deleted.
@@ -195,6 +205,24 @@ impl PortForwards {
                 forward.port,
                 forward.destination,
                 forward.destination_port
+            );
+        }
+        script.push_str("    }\n");
+
+        let _ = write!(
+            script,
+            "    chain postrouting {{\n        type filter hook postrouting priority srcnat + 10; \
+             policy accept;\n        meta mark & {TAILSCALE_MASK} == {TAILSCALE_MARK} ct status \
+             dnat jump tailnet\n    }}\n    chain tailnet {{\n"
+        );
+        for forward in &self.0 {
+            let _ = writeln!(
+                script,
+                "        ip daddr {} {} dport {} ct original proto-dst {} meta mark set meta mark & 0xff00ffff",
+                forward.destination,
+                forward.protocol.nft(),
+                forward.destination_port,
+                forward.port
             );
         }
         script.push_str("    }\n}\n");
@@ -670,6 +698,13 @@ mod tests {
                  chain prerouting {\n        \
                      type nat hook prerouting priority dstnat; policy accept;\n        \
                      fib daddr type local tcp dport 20022 dnat to 10.98.0.5:22\n    \
+                 }\n    \
+                 chain postrouting {\n        \
+                     type filter hook postrouting priority srcnat + 10; policy accept;\n        \
+                     meta mark & 0xff0000 == 0x40000 ct status dnat jump tailnet\n    \
+                 }\n    \
+                 chain tailnet {\n        \
+                     ip daddr 10.98.0.5 tcp dport 22 ct original proto-dst 20022 meta mark set meta mark & 0xff00ffff\n    \
                  }\n\
              }\n"
         );
@@ -691,7 +726,7 @@ mod tests {
         let rules: Vec<_> = forwards
             .render()
             .lines()
-            .filter(|line| line.contains("dnat"))
+            .filter(|line| line.contains("dnat to"))
             .map(str::trim)
             .map(str::to_owned)
             .collect();

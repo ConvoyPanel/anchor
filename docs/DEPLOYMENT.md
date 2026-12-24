@@ -200,9 +200,11 @@ Anchor logs each one with the reason, and names them in its reply to the panel. 
 
 A forward answers on every address of the node, unless the panel names the address it is for. If that address isn't on the node, as behind a 1:1 NAT, the forward answers on every address. If the node had the address before, it is only down, for example because a VPN isn't connected yet, and the forward waits for it. Anchor looks every minute, and keeps the addresses it has seen in `/etc/anchor/port-forwards.addresses.json`. After moving a node behind a 1:1 NAT, delete that file.
 
+A forward on the node's tailnet address also works for a guest with the Proxmox firewall on. Tailscale marks what comes in from the tailnet and gives it the node's address. The firewall sends the packet through the NAT rules a second time, where the mark would have it dropped, so Anchor takes the mark off its forwards' own packets after the first. It leaves everything else alone: a guest with the firewall on still can't be reached by its own address through a Tailscale subnet route.
+
 The rules live in the kernel and are lost on reboot. Anchor saves the last list to `/etc/anchor/port-forwards.json` and applies it again when it starts. If that fails, Anchor logs the error and starts anyway.
 
-The rules need the `nft_chain_nat`, `nft_nat`, `nft_fib_ipv4` and, for guest networks, `nft_ct` kernel modules. The systemd unit loads them with `modprobe` before Anchor starts. To turn port forwards off, set `port_forwards_enabled = false` under `[agent]` in `anchor.toml` and run `systemctl restart anchor`. Anchor removes its rules and keeps the list for when you turn them on again.
+The rules need the `nft_chain_nat`, `nft_nat`, `nft_fib_ipv4` and `nft_ct` kernel modules. The systemd unit loads them with `modprobe` before Anchor starts. To turn port forwards off, set `port_forwards_enabled = false` under `[agent]` in `anchor.toml` and run `systemctl restart anchor`. Anchor removes its rules and keeps the list for when you turn them on again.
 
 ## Guest networks
 

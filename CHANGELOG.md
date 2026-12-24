@@ -92,6 +92,8 @@ a proxy on another machine needs `bind_address` first, see below.
 - **A port forward stays on its address.** If the address wasn't up yet when Anchor started, such as a VPN's after a
   reboot, the port was open on every address of the node from then on. The forward now waits for an address the node
   had before, and Anchor checks every minute.
+- **Port forwards on the node's tailnet address work with the Proxmox firewall on.** Tailscale's own NAT dropped their
+  packets on the way to a guest that has the firewall on.
 - **`port_forwards_enabled = false` closes the forwards.** Their rules stayed until the next reboot. Anchor removes them
   when it restarts.
 - **`anchor enroll` says what went wrong and what to do.** It names a missing `sudo`, an address without `https://`, an
