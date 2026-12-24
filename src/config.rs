@@ -247,6 +247,8 @@ pub struct AgentConfig {
     pub proc_net_dir: String,
     #[serde(skip, default = "default_sys_net_dir")]
     pub sys_net_dir: String,
+    #[serde(skip, default = "default_ip_path")]
+    pub ip_path: String,
 }
 
 /// A Proxmox API token: the full id, `user@realm!name`, and its secret.
@@ -309,6 +311,7 @@ impl Default for AgentConfig {
             guest_networks_state_path: default_guest_networks_state_path(),
             proc_net_dir: default_proc_net_dir(),
             sys_net_dir: default_sys_net_dir(),
+            ip_path: default_ip_path(),
         }
     }
 }
@@ -642,6 +645,10 @@ fn default_proc_net_dir() -> String {
 
 fn default_sys_net_dir() -> String {
     "/sys/class/net".into()
+}
+
+fn default_ip_path() -> String {
+    "/usr/sbin/ip".into()
 }
 
 fn default_port_forwards_state_path() -> String {

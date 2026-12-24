@@ -459,6 +459,14 @@ pub(crate) mod testing {
             )
             .unwrap();
             std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // `ip`, with the routes in the files `ip-4` and `ip-6`.
+            let ip = dir.path().join("ip");
+            std::fs::write(
+                &ip,
+                format!("#!/bin/sh\ncat \"{dir_path}/ip$1\" 2>/dev/null || echo '[]'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o755)).unwrap();
             // Guests are on 10.98.0.0/24.
             std::fs::write(
                 dir.path().join("route"),
@@ -477,6 +485,7 @@ pub(crate) mod testing {
             agent.port_forwards_state_path = self.state_path().display().to_string();
             agent.proc_net_dir = self.dir.path().display().to_string();
             agent.sys_net_dir = self.dir.path().display().to_string();
+            agent.ip_path = self.dir.path().join("ip").display().to_string();
         }
 
         pub fn config(&self) -> Config {

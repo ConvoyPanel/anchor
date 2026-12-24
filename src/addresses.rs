@@ -5,6 +5,10 @@ use std::{
     path::Path,
 };
 
+use serde_json::Value;
+
+use crate::nft;
+
 /// Every address on an interface of this host, loopback ones included.
 pub async fn own() -> Vec<IpAddr> {
     own_from(Path::new("/proc/net")).await
@@ -146,6 +150,63 @@ fn parse_routes(contents: &str) -> Vec<Route> {
         .collect()
 }
 
+/// A route of any table, from `ip route`. `/proc/net` has the IPv4 ones of the
+/// main table only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableRoute {
+    pub interface: String,
+    /// The length of the network it is for, 0 for a default route.
+    pub length: u8,
+    pub gateway: Option<IpAddr>,
+    pub in_main_table: bool,
+}
+
+/// Every route on this node, but for its own addresses' ones.
+pub async fn all_routes(ip_path: &str) -> std::io::Result<Vec<TableRoute>> {
+    let mut routes = Vec::new();
+    for (family, whole) in [("-4", 32), ("-6", 128)] {
+        let printed = nft::read(ip_path, &[family, "-j", "route", "show", "table", "all"]).await?;
+        // Nothing at all without IPv6.
+        if printed.is_empty() {
+            continue;
+        }
+        let entries: Vec<Value> = serde_json::from_slice(&printed)?;
+        routes.extend(entries.iter().flat_map(|entry| table_routes(entry, whole)));
+    }
+
+    Ok(routes)
+}
+
+fn table_routes(entry: &Value, whole: u8) -> Vec<TableRoute> {
+    let table = entry["table"].as_str();
+    if table == Some("local") {
+        return Vec::new();
+    }
+    let length = match entry["dst"].as_str() {
+        None | Some("default") => 0,
+        Some(network) => network
+            .split_once('/')
+            .map_or(Some(whole), |(_, length)| length.parse().ok())
+            .unwrap_or(whole),
+    };
+
+    // More than one way to the same network, each with its own interface.
+    let ways = entry["nexthops"].as_array().map(Vec::as_slice);
+    ways.unwrap_or(std::slice::from_ref(entry))
+        .iter()
+        .filter_map(|way| {
+            Some(TableRoute {
+                interface: way["dev"].as_str()?.to_owned(),
+                length,
+                gateway: way["gateway"]
+                    .as_str()
+                    .and_then(|gateway| gateway.parse().ok()),
+                in_main_table: table.is_none_or(|table| table == "main"),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     /// A node with 10.0.0.10/24 on vmbr0, a guest with a routed public address
@@ -192,6 +253,53 @@ mod tests {
         assert_eq!(
             own_from(proc.path()).await,
             ["10.0.0.10", "::1", "2001:db8::7"].map(|address| address.parse::<IpAddr>().unwrap())
+        );
+    }
+
+    /// As iproute2 6.15 prints them.
+    #[test]
+    fn reads_the_routes_of_every_table() {
+        let printed = serde_json::json!([
+            {"dst":"default","gateway":"10.0.0.1","dev":"vmbr0","protocol":"kernel","flags":["onlink"]},
+            {"dst":"default","dev":"wg0","table":"51820","scope":"link","flags":[]},
+            {"dst":"10.50.0.0/16","dev":"wg1","scope":"link","flags":[]},
+            {"dst":"203.0.113.7","dev":"vmbr0","scope":"link","flags":[]},
+            {"type":"local","dst":"10.0.0.10","dev":"vmbr0","table":"local","flags":[]},
+            {"type":"unreachable","dst":"10.9.0.0/16","flags":[]},
+            {"dst":"10.60.0.0/16","flags":[],"nexthops":[
+                {"gateway":"10.0.0.2","dev":"vmbr0","weight":1,"flags":[]},
+                {"dev":"tun0","weight":1,"flags":[]},
+            ]},
+        ]);
+
+        let routes: Vec<_> = printed
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|entry| table_routes(entry, 32))
+            .map(|route| {
+                let gateway = route.gateway.map(|gateway| gateway.to_string());
+                (route.interface, route.length, gateway, route.in_main_table)
+            })
+            .collect();
+        let route = |interface: &str, length, gateway: Option<&str>, main| {
+            (
+                interface.to_owned(),
+                length,
+                gateway.map(str::to_owned),
+                main,
+            )
+        };
+        assert_eq!(
+            routes,
+            [
+                route("vmbr0", 0, Some("10.0.0.1"), true),
+                route("wg0", 0, None, false),
+                route("wg1", 16, None, true),
+                route("vmbr0", 32, None, true),
+                route("vmbr0", 16, Some("10.0.0.2"), true),
+                route("tun0", 16, None, true),
+            ]
         );
     }
 

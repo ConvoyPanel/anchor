@@ -204,20 +204,21 @@ The rules need the `nft_chain_nat`, `nft_nat`, `nft_fib_ipv4` and, for guest net
 
 ## Guest networks
 
-A guest on an internal bridge uses the node as its router, so it can reach the services on all of the node's addresses, and the node's Tailscale network. The panel can block both, each with its own switch, for the bridges it names. Until it does, Anchor changes nothing.
+A guest on an internal bridge uses the node as its router, so it can reach the services on all of the node's addresses, and the node's Tailscale network. The panel can block both, and one more, each with its own switch, for the bridges it names. Until it does, Anchor changes nothing.
 
 Anchor keeps the rules in the nftables table `inet convoy_guest_networks`:
 
 - **The node's ports.** Guests on the bridge can't connect to any TCP or UDP port of the node, on any of its addresses, including its Tailscale address. DHCP and ping still work. A DNS resolver that runs on the node for its guests is blocked too. The cluster's other nodes keep their access, and so does the address the panel's requests come from, for Anchor's port and 8006. So a panel in a VM on this node keeps working. The panel can name more such addresses.
 - **Tailscale.** Guests can't open connections into the tailnet through a `tailscale*` interface, and ones they opened before the block end. Connections from the tailnet to a guest still work. This holds whatever NAT rules the node has, because the packets are dropped before NAT.
-- **DNS.** Queries from these guests to 100.100.100.100, Tailscale's resolver, go to the resolver the panel names.
+- **Other guests.** Port isolation in Proxmox stops what two guests send each other across the bridge. A guest can still send it to the node, which routes it back into the same bridge. Anchor drops that, for IPv4 and IPv6, and connections from before end. Port forwards still work from the same bridge, and so does the way to the internet of guests on the node's uplink that use the node as their gateway. Traffic between two different bridges isn't covered.
+- **DNS.** Queries to 100.100.100.100, Tailscale's resolver, from guests kept off the tailnet go to the resolver the panel names.
 - **Firewall bridges.** Connections on the Proxmox firewall's `fwbr*` bridges are tracked separately (`ct zone set 1`), which source NAT needs for a guest that has its firewall on.
 
 Anchor doesn't block the node's ports on the bridge that has the node's default route, because the panel and the admin come in there. It also waits until the panel has sent it a request, to know which address to leave open. The heartbeat tells the panel what was left out and why.
 
 Without the block, a NAT rule that doesn't name the interface it is for, such as `iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j MASQUERADE`, lets the guests of that bridge into the tailnet with the node's own address. Add `-o vmbr0`, or whichever bridge has the node's internet connection. Anchor looks for such rules every 10 minutes, logs them and reports them to the panel.
 
-The panel sends these settings in its reply to a heartbeat, so it can undo them even when it can't connect to the node. Anchor saves them in `/etc/anchor/guest-networks.json`, applies them when it starts, and puts the table back within a minute if something flushes it. To remove the rules on the node itself, set `guest_networks_enabled = false` under `[agent]` in `anchor.toml` and run `systemctl restart anchor`.
+The panel sends these settings in its reply to a heartbeat, so it can undo them even when it can't connect to the node. Anchor saves them in `/etc/anchor/guest-networks.json`, applies them when it starts, and puts the table back within a minute if something flushes it. The blocks rely on the kernel's check of source addresses, which Proxmox turns on (`net.ipv4.conf.all.rp_filter = 2`). With it off, a guest that has its Proxmox firewall on can get around them by way of its `fwbr*` bridge. To remove the rules on the node itself, set `guest_networks_enabled = false` under `[agent]` in `anchor.toml` and run `systemctl restart anchor`.
 
 ## Consoles
 

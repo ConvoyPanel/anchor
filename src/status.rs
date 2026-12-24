@@ -206,7 +206,7 @@ impl Status {
             }
             for refused in &guests.refused {
                 lines.push(format!(
-                    "Guest networks: {} isn't blocked from this node: {}",
+                    "Guest networks: {}: {}",
                     refused.bridge, refused.reason
                 ));
             }
