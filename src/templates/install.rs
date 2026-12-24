@@ -19,6 +19,7 @@ use tokio::{
 use super::{
     Cancel, JobStatus, Jobs,
     command::{Stop, run as run_command},
+    unfinished::Unfinished,
     vmid,
 };
 use crate::{Error, Result, protocol::InstallSpec, tls};
@@ -99,7 +100,8 @@ async fn install(
 /// this restore made, and it is removed. A `qmrestore` that fails or is
 /// canceled leaves a stub config behind, and a canceled `qm template` a guest
 /// that is not quite a template. Either would hold the VMID against the
-/// panel's next attempt, which may only overwrite a template.
+/// panel's next attempt, which may only overwrite a template. [`Unfinished`]
+/// does the same after a crash, when this never gets that far.
 async fn restore(
     jobs: &Jobs,
     id: &str,
@@ -110,6 +112,12 @@ async fn restore(
     let guest = Path::new(&jobs.config().agent.qemu_config_dir).join(format!("{}.conf", spec.vmid));
     let free = !tokio::fs::try_exists(&guest).await.unwrap_or(true);
 
+    let unfinished = if free {
+        Unfinished::record(&jobs.config().agent, id, spec).await
+    } else {
+        None
+    };
+
     let outcome = restore_and_finalize(jobs, id, spec, cancel, archive).await;
     if let Err(error) = &outcome
         // Another guest took the VMID in the moment between the check and
@@ -119,6 +127,9 @@ async fn restore(
         && tokio::fs::try_exists(&guest).await.unwrap_or(false)
     {
         remove_failed_guest(jobs, spec.vmid).await;
+    }
+    if let Some(unfinished) = unfinished {
+        unfinished.finish().await;
     }
 
     outcome
@@ -919,6 +930,8 @@ mod tests {
             config.agent.qmrestore_path = qmrestore;
             config.agent.qm_path = qm;
             config.agent.qemu_config_dir = guests_dir.to_string();
+            config.agent.template_temp_dir = dir.path().join("tmp").display().to_string();
+            config.agent.pvesm_path = tool("pvesm", String::new());
 
             Self {
                 jobs: Jobs::new(std::sync::Arc::new(config)),
@@ -944,6 +957,12 @@ mod tests {
             self.dir.path().join("qemu-server/9000.conf").exists()
         }
 
+        fn records(&self) -> usize {
+            std::fs::read_dir(self.dir.path().join("tmp"))
+                .map(|dir| dir.count())
+                .unwrap_or_default()
+        }
+
         fn qm_calls(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("qm.calls")).unwrap_or_default()
         }
@@ -963,6 +982,7 @@ mod tests {
 
         assert!(!node.guest_exists());
         assert_eq!(node.qm_calls(), "destroy 9000 --skiplock 1\n");
+        assert_eq!(node.records(), 0);
     }
 
     #[cfg(unix)]
@@ -994,6 +1014,19 @@ mod tests {
 
         assert!(node.guest_exists());
         assert_eq!(node.qm_calls(), "");
+    }
+
+    /// What a crash during `qmrestore` has to leave for the next start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restore_is_on_record_while_it_runs() {
+        let node = RestoreNode::new("ls $GUESTS/../tmp > $GUESTS/../seen", "");
+
+        node.restore(false).await.unwrap();
+
+        let seen = std::fs::read_to_string(node.dir.path().join("seen")).unwrap();
+        assert_eq!(seen, "job.restore.json\n");
+        assert_eq!(node.records(), 0);
     }
 
     #[cfg(unix)]

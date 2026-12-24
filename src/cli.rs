@@ -14,6 +14,7 @@ use crate::{
     port_forwards,
     protocol::ReplayGuard,
     server::{self, Gate, PlainListener},
+    templates,
     tls::{self, Certificates, TlsListener},
 };
 
@@ -178,6 +179,11 @@ async fn serve(path: PathBuf) -> Result<()> {
     // Same reasoning for exports, which are larger still: the registry that
     // made them reachable is gone, so whatever is left is unreachable.
     jobs.artifacts().clear_root().await;
+    // A restore that was under way when Anchor was killed left its guest.
+    let unfinished = tokio::spawn(templates::unfinished::clean_up(
+        Arc::clone(&config),
+        templates::unfinished::records(&config).await,
+    ));
     // Nothing else deletes an artifact whose migration failed before the panel
     // got as far as `Discard`.
     let sweeper = tokio::spawn(jobs.artifacts().clone().run_sweeper());
@@ -251,6 +257,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     heartbeat.abort();
     sweeper.abort();
     forwards.abort();
+    unfinished.abort();
 
     // Jobs outlive the listener. Their canceling is what lets vzdump and
     // qmrestore unlock and clean up before the process goes.

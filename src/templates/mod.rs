@@ -2,6 +2,7 @@ mod artifacts;
 pub(crate) mod command;
 mod export;
 mod install;
+pub(crate) mod unfinished;
 mod vmid;
 
 use std::{
