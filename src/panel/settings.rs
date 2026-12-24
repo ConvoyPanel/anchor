@@ -6,7 +6,10 @@
 //! checks what it can before applying one, and keeps the previous file to fall
 //! back to for what it can only find out by starting.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -70,6 +73,11 @@ pub struct Offer {
 pub struct Rejection {
     pub revision: String,
     pub message: String,
+    /// Anchor tries this revision again by itself. It was not wrong: the
+    /// panel's new address didn't answer, or this node couldn't write or read
+    /// a file. Not kept on disk, so a restart tries it again too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retrying: bool,
 }
 
 /// What the heartbeat tells the panel about its settings.
@@ -101,6 +109,10 @@ pub enum Outcome {
 /// revision is refused and the agent stays with the address it had.
 pub const TRIAL_ATTEMPTS: u32 = 3;
 
+/// How long after a revision failed for a reason that may pass it is tried
+/// again. Each try of an address costs the heartbeat at the old one.
+const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
 /// A revision that moves the panel, waiting for the new address to answer.
 ///
 /// A `panel_url` that is wrong would otherwise be the last setting the panel
@@ -112,6 +124,9 @@ struct Trial {
     offer: Offer,
     url: Url,
     failures: u32,
+    /// How many failures in a row end it. One, for an address that was
+    /// already tried and didn't answer.
+    attempts: u32,
 }
 
 /// The settings the heartbeat runs with, and the file they came from.
@@ -121,6 +136,8 @@ pub struct Settings {
     /// change without a restart.
     config: Config,
     rejected: Option<Rejection>,
+    /// When a refusal that is `retrying` is tried again.
+    retry_at: Option<Instant>,
     /// The revision last deferred, so the log says so once rather than every
     /// minute until the work it waits for is done.
     deferred: Option<String>,
@@ -135,6 +152,7 @@ impl Settings {
             path,
             config,
             rejected,
+            retry_at: None,
             deferred: None,
             trial: None,
         }
@@ -167,14 +185,15 @@ impl Settings {
         self.offer(trial.offer, busy, &trial.url).await
     }
 
-    /// The new address did not answer. After [`TRIAL_ATTEMPTS`] in a row the
-    /// revision is refused, and heartbeats go back to the address in effect.
+    /// The new address did not answer. After [`TRIAL_ATTEMPTS`] in a row
+    /// heartbeats go back to the address in effect, and the new one is tried
+    /// again every [`RETRY_INTERVAL`]: the panel may not be up there yet.
     pub async fn trial_failed(&mut self, error: &str) -> Outcome {
         let Some(trial) = self.trial.as_mut() else {
             return Outcome::Unchanged;
         };
         trial.failures += 1;
-        if trial.failures < TRIAL_ATTEMPTS {
+        if trial.failures < trial.attempts {
             tracing::warn!(
                 panel_url = %trial.url,
                 attempt = trial.failures,
@@ -189,7 +208,13 @@ impl Settings {
             "could not reach the panel at {}: {error}. Anchor kept {}",
             trial.url, self.config.panel_url
         );
-        self.reject(trial.offer.revision, message).await
+        self.reject_for_now(trial.offer.revision, message).await
+    }
+
+    /// Try a revision that failed again with the next reply that offers it,
+    /// without waiting for [`RETRY_INTERVAL`].
+    pub fn retry_now(&mut self) {
+        self.retry_at = None;
     }
 
     /// Pin `key` and the certificate list the panel signed: written to the
@@ -270,16 +295,19 @@ impl Settings {
         if self.config.revision.as_deref() == Some(offer.revision.as_str()) {
             return Outcome::Unchanged;
         }
-        // Refused once, refused for good. Trying again would mean restarting
-        // into the same failure every minute; the panel sends a new revision
-        // when an admin changes something.
-        if self
+        // A bad value is refused for good: the panel sends a new revision when
+        // an admin changes something. What may pass is tried again, but not
+        // every minute.
+        let refused = self
             .rejected
             .as_ref()
-            .is_some_and(|rejected| rejected.revision == offer.revision)
+            .filter(|rejected| rejected.revision == offer.revision);
+        if let Some(refused) = refused
+            && (!refused.retrying || self.retry_at.is_some_and(|at| Instant::now() < at))
         {
             return Outcome::Unchanged;
         }
+        let attempts = if refused.is_some() { 1 } else { TRIAL_ATTEMPTS };
 
         let candidate = match self.candidate(&offer).await {
             Ok(candidate) => candidate,
@@ -296,6 +324,7 @@ impl Settings {
                 url: candidate.panel_url,
                 offer,
                 failures: 0,
+                attempts,
             });
             return Outcome::Trying;
         }
@@ -304,7 +333,7 @@ impl Settings {
         if candidate.listen_addr == self.config.listen_addr && candidate.tls == self.config.tls {
             if let Err(error) = candidate.save(&self.path).await {
                 let message = format!("could not write {}: {error}", self.path.display());
-                return self.reject(offer.revision, message).await;
+                return self.reject_for_now(offer.revision, message).await;
             }
 
             tracing::info!(
@@ -325,7 +354,9 @@ impl Settings {
             && let Err(error) =
                 tls::load_proxmox_certificate(Path::new(&candidate.agent.pve_local_dir)).await
         {
-            return self.reject(offer.revision, error.to_string()).await;
+            return self
+                .reject_for_now(offer.revision, error.to_string())
+                .await;
         }
 
         // Jobs and exports live in memory only, so a restart now would fail a
@@ -343,7 +374,7 @@ impl Settings {
         }
 
         if let Err(message) = self.stage(&candidate).await {
-            return self.reject(offer.revision, message).await;
+            return self.reject_for_now(offer.revision, message).await;
         }
 
         tracing::warn!(
@@ -419,9 +450,34 @@ impl Settings {
         Ok(())
     }
 
+    /// Refuse a revision until [`RETRY_INTERVAL`] has passed, for a reason
+    /// that has nothing to do with what it says.
+    async fn reject_for_now(&mut self, revision: String, message: String) -> Outcome {
+        tracing::warn!(
+            revision,
+            message,
+            "could not apply settings from the panel; trying again in {} minutes",
+            RETRY_INTERVAL.as_secs() / 60
+        );
+        self.clear_rejection().await;
+        self.rejected = Some(Rejection {
+            revision,
+            message,
+            retrying: true,
+        });
+        self.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+        self.deferred = None;
+
+        Outcome::Rejected
+    }
+
     async fn reject(&mut self, revision: String, message: String) -> Outcome {
         tracing::warn!(revision, message, "refused settings from the panel");
-        let rejection = Rejection { revision, message };
+        let rejection = Rejection {
+            revision,
+            message,
+            retrying: false,
+        };
         write_rejection(&self.path, &rejection).await;
         self.rejected = Some(rejection);
         self.deferred = None;
@@ -502,6 +558,7 @@ pub async fn roll_back(path: &Path, config: &Config, error: Error) -> Error {
             config.listener(),
             config.tls
         ),
+        retrying: false,
     };
 
     if let Err(restore) = tokio::fs::rename(&previous, path).await {
@@ -865,7 +922,9 @@ mod tests {
         assert_eq!(written(&path).await.tls, Tls::Off);
         assert!(!previous_path(&path).exists());
 
-        // Fixing the node does not bring the same revision back.
+        assert!(error.retrying);
+
+        // Tried again, but not with every heartbeat.
         Ca::new("PVE Cluster Manager CA")
             .issue(&["pve1"])
             .install(pve.path(), "pve-ssl");
@@ -873,21 +932,38 @@ mod tests {
             settings.offer_here(secured.clone(), None).await,
             Outcome::Unchanged
         );
+        settings.retry_at = Some(Instant::now());
+        assert_eq!(settings.offer_here(secured, None).await, Outcome::Restart);
+        assert_eq!(written(&path).await.tls, Tls::Proxmox);
+    }
 
-        // Nor does a restart, which reads the refusal back from disk.
-        let mut restarted = Settings::open(path.clone(), written(&path).await).await;
-        assert_eq!(restarted.status().error, Some(&error));
+    /// What a revision says doesn't get better with time.
+    #[tokio::test]
+    async fn a_bad_value_is_refused_for_good() {
+        let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
+        let mut bad = offer("r2");
+        bad.listen_addr = Some("0.0.0.0:0".into());
         assert_eq!(
-            restarted.offer_here(secured, None).await,
+            settings.offer_here(bad.clone(), None).await,
+            Outcome::Rejected
+        );
+        let error = settings.status().error.unwrap().clone();
+        assert!(!error.retrying);
+
+        settings.retry_now();
+        assert_eq!(
+            settings.offer_here(bad.clone(), None).await,
             Outcome::Unchanged
         );
+        // A restart reads the refusal back from disk.
+        let mut restarted = Settings::open(path.clone(), written(&path).await).await;
+        assert_eq!(restarted.status().error, Some(&error));
+        assert_eq!(restarted.offer_here(bad, None).await, Outcome::Unchanged);
 
         // A new revision is a new attempt.
         let mut again = offer("r3");
-        again.listen_addr = Some("0.0.0.0:2115".into());
-        again.tls = Some("proxmox".into());
+        again.listen_addr = Some("127.0.0.1:2116".into());
         assert_eq!(restarted.offer_here(again, None).await, Outcome::Restart);
-        assert_eq!(written(&path).await.tls, Tls::Proxmox);
     }
 
     #[tokio::test]
@@ -1065,14 +1141,18 @@ mod tests {
     }
 
     /// A wrong address must not be the last thing the panel can tell the
-    /// agent: after three failed heartbeats it is refused, and heartbeats go
-    /// back to the address in effect, which hears why.
+    /// agent: after three failed heartbeats they go back to the address in
+    /// effect, which hears why. The panel may only be late in moving, so the
+    /// new address is tried again later.
     #[tokio::test]
-    async fn a_panel_url_that_never_answers_is_refused() {
+    async fn a_panel_url_that_does_not_answer_is_tried_again_later() {
         let (_dir, path, mut settings) = on_disk(config(Mode::Agent)).await;
         let mut moved = offer("r2");
         moved.panel_url = Some("https://typo.example.com/".into());
-        assert_eq!(settings.offer_here(moved, None).await, Outcome::Trying);
+        assert_eq!(
+            settings.offer_here(moved.clone(), None).await,
+            Outcome::Trying
+        );
 
         for _ in 1..TRIAL_ATTEMPTS {
             assert_eq!(
@@ -1098,5 +1178,21 @@ mod tests {
             "{}",
             error.message
         );
+        assert!(error.retrying);
+        assert!(!rejected_path(&path).exists());
+
+        // One try each time, or the old address would hear nothing for three
+        // minutes in every fifteen.
+        assert_eq!(
+            settings.offer_here(moved.clone(), None).await,
+            Outcome::Unchanged
+        );
+        settings.retry_at = Some(Instant::now());
+        assert_eq!(settings.offer_here(moved, None).await, Outcome::Trying);
+        assert_eq!(
+            settings.trial_failed("connection refused").await,
+            Outcome::Rejected
+        );
+        assert!(settings.retry_at.is_some_and(|at| at > Instant::now()));
     }
 }

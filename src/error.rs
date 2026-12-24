@@ -112,6 +112,13 @@ pub enum Error {
     /// than the request's, so it is a 500 and its stderr goes to the log.
     #[error("{0}")]
     Nft(String),
+    /// A check-in refused for the address it names, which Anchor never tried.
+    #[error("{0}")]
+    InvalidCheckIn(String),
+    /// The panel asked for a heartbeat and didn't take it. The reason is what
+    /// an admin needs to fix the address, so it is passed on.
+    #[error("{0}")]
+    CheckIn(String),
     /// `pveum` could not create, list or remove an API token during
     /// enrollment. Only ever printed as a warning: enrollment carries on.
     #[error("{0}")]
@@ -174,7 +181,8 @@ impl IntoResponse for Error {
             | Self::Download(_)
             | Self::InvalidSnippet(_)
             | Self::InvalidProxmoxRequest(_)
-            | Self::InvalidPortForwards(_) => StatusCode::BAD_REQUEST,
+            | Self::InvalidPortForwards(_)
+            | Self::InvalidCheckIn(_) => StatusCode::BAD_REQUEST,
             // The panel can act on this one: it names a file this node does not
             // have, which is a packaging problem an admin can fix.
             Self::Schema(_) => StatusCode::NOT_IMPLEMENTED,
@@ -188,7 +196,7 @@ impl IntoResponse for Error {
             Self::SnippetTooLarge(_)
             | Self::ProxmoxBodyTooLarge(_)
             | Self::PortForwardsTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::ProxmoxUnreachable(_) => StatusCode::BAD_GATEWAY,
+            Self::ProxmoxUnreachable(_) | Self::CheckIn(_) => StatusCode::BAD_GATEWAY,
             Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };

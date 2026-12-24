@@ -1,4 +1,5 @@
 mod artifacts;
+mod check_in;
 mod consoles;
 mod port_forwards;
 mod pve;
@@ -22,6 +23,7 @@ use crate::{
     config::{Config, Mode, Tls},
     console::{self, OpenSession, Sessions},
     error::{Error, Result},
+    panel::check_in::CheckIns,
     protocol::{
         PROTOCOL_MAX, PROTOCOL_MIN, ReplayGuard, SESSION_PROTOCOL_PREFIX, SchemaRequest,
         TemplateAction, WEBSOCKET_PROTOCOL, decode_schema, decode_session, decode_template,
@@ -46,6 +48,8 @@ pub(crate) struct AppState {
     replay: Arc<ReplayGuard>,
     /// The consoles open on this agent.
     sessions: Sessions,
+    /// Asks the heartbeat task for one now.
+    check_ins: CheckIns,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +113,10 @@ pub const RELAY_CAPABILITIES: &[&str] = &["console.relay"];
 /// the enrollment report too: the panel decides there whether to give a new
 /// agent the HTTPS listener or the old loopback one.
 pub const CONFIG_REMOTE_CAPABILITY: &str = "config.remote";
+/// This build sends a heartbeat when the panel asks for one, at an address the
+/// panel names, and tries again by itself when a new address didn't answer.
+/// Reported by agents and relays.
+pub const CHECK_IN_CAPABILITY: &str = "config.check_in";
 /// `anchor enroll` answers the panel's reachability check on port 2115 while
 /// it waits for the panel's reply, so the panel can tell it which address
 /// reaches the node. Reported in the enrollment report only, by agents: the
@@ -156,6 +164,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
             capabilities.push(RELAY_CA_CAPABILITY);
             capabilities.push(RELAY_PUBLIC_CERTIFICATE_CAPABILITY);
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
+            capabilities.push(CHECK_IN_CAPABILITY);
             capabilities.push(PANEL_IDENTITY_CAPABILITY);
             capabilities
         }
@@ -194,6 +203,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
                 capabilities.push(PORT_FORWARD_ADDRESS_CAPABILITY);
             }
             capabilities.push(CONFIG_REMOTE_CAPABILITY);
+            capabilities.push(CHECK_IN_CAPABILITY);
             capabilities.push(PANEL_IDENTITY_CAPABILITY);
             if config.tls == Tls::Proxmox {
                 capabilities.push(API_TLS_CAPABILITY);
@@ -214,7 +224,11 @@ pub fn router(config: Config) -> Router {
 /// disk and then ask for it over HTTP.
 #[cfg(test)]
 pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
-    build(Arc::new(config), ReplayGuard::default())
+    build(
+        Arc::new(config),
+        ReplayGuard::default(),
+        CheckIns::channel().0,
+    )
 }
 
 /// Build the router alongside the job registry it shares.
@@ -222,7 +236,7 @@ pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
 /// `serve` needs the registry itself — to clear scratch space left by a
 /// previous run before anything can queue new work — so the two are handed back
 /// together rather than the registry being buried in router state.
-pub fn build(config: Arc<Config>, replay: ReplayGuard) -> (Router, Jobs) {
+pub fn build(config: Arc<Config>, replay: ReplayGuard, check_ins: CheckIns) -> (Router, Jobs) {
     let jobs = Jobs::new(Arc::clone(&config));
     let pve = match config.mode {
         Mode::Agent => PveProxy::new(&config.agent).unwrap_or_else(|error| {
@@ -265,12 +279,14 @@ pub fn build(config: Arc<Config>, replay: ReplayGuard) -> (Router, Jobs) {
         )
         .route(&format!("{}/{{*path}}", pve::PREFIX), any(pve::forward))
         .route("/api/v1/port-forwards", put(port_forwards::replace))
+        .route("/api/v1/panel/check-in", post(check_in::check_in))
         .with_state(AppState {
             config,
             jobs: jobs.clone(),
             pve,
             replay: Arc::new(replay),
             sessions: Sessions::default(),
+            check_ins,
         })
         .layer(tower_http::request_id::SetRequestIdLayer::new(
             axum::http::HeaderName::from_static("x-request-id"),
@@ -2880,5 +2896,109 @@ esac
         let again = node.send(put_forwards(Some(token), FORWARDS)).await;
         assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(node.nft.scripts().len(), 1);
+    }
+
+    fn check_in_request(claim: serde_json::Value, audience: &str) -> Request<Body> {
+        let claims = json!({
+            "iss": "https://panel.example.com",
+            "sub": "panel",
+            "aud": audience,
+            "exp": now() + 60,
+            "iat": now(),
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "protocol": PROTOCOL_MAX,
+            "check_in": claim,
+        });
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap();
+
+        Request::post("/api/v1/panel/check-in")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Agents and relays both get their settings by heartbeat, so both can be
+    /// asked for one.
+    #[tokio::test]
+    async fn passes_a_check_in_to_the_heartbeat_and_its_outcome_back() {
+        for mode in [Mode::Agent, Mode::Relay] {
+            let (check_ins, mut requested) = CheckIns::channel();
+            let (router, _) = build(Arc::new(config(mode)), ReplayGuard::default(), check_ins);
+            let seen = tokio::spawn(async move {
+                let first = requested.recv().await.unwrap();
+                let named = first.panel_url;
+                let _ = first.answer.send(Ok(crate::panel::check_in::Settled {
+                    revision: Some("r2".into()),
+                    error: None,
+                    restarting: false,
+                }));
+                let second = requested.recv().await.unwrap();
+                let _ = second.answer.send(Err(Error::CheckIn(
+                    "Anchor could not reach the panel at https://new.example.com/: refused".into(),
+                )));
+                (named, second.panel_url)
+            });
+
+            let response = router
+                .clone()
+                .oneshot(check_in_request(
+                    json!({ "panel_url": "https://new.example.com" }),
+                    "anchor_1",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_of(response).await,
+                json!({
+                    "config": { "revision": "r2", "error": null },
+                    "restarting": false,
+                })
+            );
+
+            let response = router
+                .oneshot(check_in_request(json!({}), "anchor_1"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(
+                json_of(response).await["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("new.example.com")
+            );
+            assert_eq!(
+                seen.await.unwrap(),
+                (Some(Url::parse("https://new.example.com/").unwrap()), None)
+            );
+            assert!(
+                capabilities_of(config(mode))
+                    .await
+                    .contains(&json!(CHECK_IN_CAPABILITY))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_in_needs_a_token_for_this_anchor_and_a_url() {
+        let router = router(config(Mode::Agent));
+
+        assert_eq!(
+            status_of(router.clone(), check_in_request(json!({}), "anchor_2")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_of(
+                router,
+                check_in_request(json!({ "panel_url": "not a url" }), "anchor_1")
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
     }
 }

@@ -9,15 +9,17 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Client, RequestBuilder, StatusCode, header::CONTENT_TYPE};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::time::MissedTickBehavior;
+use tokio::{sync::mpsc, time::MissedTickBehavior};
 use url::Url;
 
 use super::{
+    check_in,
     identity::{self, Answer, Expected, Identity, PanelKey},
     report,
     settings::{Outcome, Reply, Settings, Status},
 };
 use crate::{
+    Error,
     api::capabilities,
     config::{Config, Mode},
     error::chain,
@@ -32,6 +34,10 @@ use crate::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most a heartbeat the panel asked for may take. The panel is waiting for
+/// the answer, and gives up on a node after 30 seconds.
+const CHECK_IN_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The most reading the cluster CA may take. /etc/pve is a FUSE mount, and a
 /// read from it hangs for as long as pmxcfs does.
@@ -236,13 +242,14 @@ impl From<reqwest::Error> for Failure {
     }
 }
 
-/// Report to the panel every minute and apply whatever settings it answers
-/// with. Returns only when those settings need a restart, which the caller
-/// carries out by exiting.
+/// Report to the panel every minute, and whenever it asks, and apply whatever
+/// settings it answers with. Returns only when those settings need a restart,
+/// which the caller carries out by exiting.
 pub async fn run(
     mut settings: Settings,
     jobs: Jobs,
     certificates: Option<Arc<Certificates>>,
+    mut check_ins: mpsc::Receiver<check_in::Request>,
 ) {
     let panel = Panel::new(settings.config());
     let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -250,10 +257,24 @@ pub async fn run(
     let mut state = Beat::new(certificates);
 
     loop {
-        interval.tick().await;
+        let request = tokio::select! {
+            _ = interval.tick() => None,
+            Some(request) = check_ins.recv() => Some(request),
+        };
         let busy = jobs.restart_blocker();
-        if beat(&panel, &mut settings, busy, &mut state).await == Outcome::Restart {
-            return;
+        let trialing = settings.trialing();
+        let outcome = match request {
+            Some(request) => answer_check_in(&panel, &mut settings, busy, &mut state, request).await,
+            None => beat(&panel, &mut settings, busy, &mut state).await,
+        };
+
+        match outcome {
+            Outcome::Restart => return,
+            // Try a new address at once, and tell the old one at once when it
+            // didn't work: an admin is waiting for either.
+            Outcome::Trying if !trialing => interval.reset_immediately(),
+            Outcome::Rejected if trialing => interval.reset_immediately(),
+            _ => {}
         }
     }
 }
@@ -266,6 +287,100 @@ async fn beat(
     busy: Option<String>,
     state: &mut Beat,
 ) -> Outcome {
+    let endpoint = settings.endpoint().clone();
+    match report_to(panel, settings, &endpoint, state).await {
+        Ok(reply) => act_on(reply, settings, busy, &endpoint).await,
+        Err(error) if settings.trialing() => settings.trial_failed(&error.to_string()).await,
+        Err(error) => {
+            tracing::warn!(%error, "could not report heartbeat to the panel");
+            Outcome::Unchanged
+        }
+    }
+}
+
+/// A heartbeat the panel asked for, at the address it named or the one in
+/// effect. Unlike the others, what comes of it is told to the panel.
+async fn answer_check_in(
+    panel: &Panel,
+    settings: &mut Settings,
+    busy: Option<String>,
+    state: &mut Beat,
+    request: check_in::Request,
+) -> Outcome {
+    let endpoint = request
+        .panel_url
+        .unwrap_or_else(|| settings.endpoint().clone());
+    if endpoint != settings.config().panel_url
+        && let Err(message) = may_check_in_at(&endpoint, settings.config())
+    {
+        let _ = request.answer.send(Err(Error::InvalidCheckIn(message)));
+        return Outcome::Unchanged;
+    }
+
+    let reply = tokio::time::timeout(
+        CHECK_IN_TIMEOUT,
+        report_to(panel, settings, &endpoint, state),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(Failure::Refused(format!(
+            "no answer within {} seconds",
+            CHECK_IN_TIMEOUT.as_secs()
+        )))
+    });
+    let (outcome, answer) = match reply {
+        Ok(reply) => {
+            settings.retry_now();
+            let outcome = act_on(reply, settings, busy, &endpoint).await;
+            let status = settings.status();
+            let settled = check_in::Settled {
+                revision: status.revision.map(str::to_owned),
+                error: status.error.cloned(),
+                restarting: outcome == Outcome::Restart,
+            };
+            (outcome, Ok(settled))
+        }
+        Err(error) => {
+            tracing::warn!(panel_url = %endpoint, %error, "the panel asked for a heartbeat and did not take it");
+            let message = format!("Anchor could not reach the panel at {endpoint}: {error}");
+            (Outcome::Unchanged, Err(Error::CheckIn(message)))
+        }
+    };
+    let _ = request.answer.send(answer);
+
+    outcome
+}
+
+/// Whether a heartbeat may go to `url`, which is not the panel's address here.
+///
+/// The request for it was signed with the installation secret. What the
+/// address answers is then taken as the panel's, so it has to be signed with
+/// the panel's key, and an https address is never traded for a plain one.
+fn may_check_in_at(url: &Url, config: &Config) -> Result<(), String> {
+    if config.pinned_key().is_none() {
+        return Err(format!(
+            "Anchor has no panel key pinned, so it can't tell whether the panel is what answers at {url}. Run `anchor pin-panel-key` on this host"
+        ));
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("{url} is not an http or https address"));
+    }
+    if config.panel_url.scheme() == "https" && url.scheme() == "http" {
+        return Err(format!(
+            "{url} is plain HTTP. Only an admin can set that, in anchor.toml on this host"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Send one heartbeat to `endpoint`.
+async fn report_to(
+    panel: &Panel,
+    settings: &mut Settings,
+    endpoint: &Url,
+    state: &mut Beat,
+) -> Result<Reply, Failure> {
     if settings.reload_identity().await {
         panel.trust.vouch_for(settings.config());
     }
@@ -281,28 +396,28 @@ async fn beat(
         Mode::Relay => None,
     };
 
-    let endpoint = settings.endpoint().clone();
-    let reply = match send(panel, settings, &endpoint, ca.as_deref(), state).await {
-        Ok(reply) => reply,
-        Err(error) => {
-            if settings.trialing() {
-                return settings.trial_failed(&error.to_string()).await;
-            }
-            tracing::warn!(%error, "could not report heartbeat to the panel");
-            return Outcome::Unchanged;
-        }
-    };
+    let reply = send(panel, settings, endpoint, ca.as_deref(), state).await?;
     state.send_ca = reply.send_proxmox_ca;
 
+    Ok(reply)
+}
+
+/// Apply the settings in a reply from `endpoint`.
+async fn act_on(
+    reply: Reply,
+    settings: &mut Settings,
+    busy: Option<String>,
+    endpoint: &Url,
+) -> Outcome {
     // The panel answered at the address it is moving to, signed with the
     // pinned key if there is one. What it sent with this reply is read on the
     // next beat, once that address is in effect.
-    if settings.trialing() {
+    if settings.trialing() && settings.endpoint() == endpoint {
         return settings.trial_succeeded(busy).await;
     }
 
     match reply.config {
-        Some(offer) => settings.offer(offer, busy, &endpoint).await,
+        Some(offer) => settings.offer(offer, busy, endpoint).await,
         None => Outcome::Unchanged,
     }
 }
@@ -1804,6 +1919,140 @@ mod tests {
             heartbeats[2].body["panel_tls"],
             json!({ "mode": "ca", "certificate_sha256": leaf.sha256() })
         );
+    }
+
+    /// The panel asks for a heartbeat at `panel_url`, and hears what came of
+    /// it.
+    async fn check_in_at(
+        settings: &mut Settings,
+        panel_url: Option<&Url>,
+    ) -> (Outcome, crate::Result<check_in::Settled>) {
+        let (answer, mut answered) = tokio::sync::oneshot::channel();
+        let request = check_in::Request {
+            panel_url: panel_url.cloned(),
+            answer,
+        };
+        let panel = Panel::new(settings.config());
+        let outcome =
+            answer_check_in(&panel, settings, None, &mut Beat::default(), request).await;
+
+        (outcome, answered.try_recv().unwrap())
+    }
+
+    /// The old address is gone, so the panel comes to the node instead.
+    #[tokio::test]
+    async fn follows_the_panel_to_an_address_a_check_in_names() {
+        let fake = signed_panel(json!({}));
+        let new_url = fake.serve_http().await;
+        fake.set(|panel| {
+            panel.heartbeat = Some(json!({
+                "config": { "revision": "r2", "panel_url": new_url.as_str() },
+            }));
+        });
+        let gone = Url::parse("http://127.0.0.1:9/").unwrap();
+        let (_dir, path, mut settings) = pinned(&gone, |_| {}).await;
+
+        let (outcome, answer) = check_in_at(&mut settings, Some(&new_url)).await;
+
+        assert_eq!(outcome, Outcome::Applied);
+        let settled = answer.unwrap();
+        assert_eq!(settled.revision.as_deref(), Some("r2"));
+        assert_eq!(settled.error, None);
+        assert!(!settled.restarting);
+        assert_eq!(written(&path).await.panel_url, new_url);
+    }
+
+    /// The panel can ask before it moves. Nothing changes here.
+    #[tokio::test]
+    async fn a_check_in_at_an_address_not_in_the_settings_changes_nothing() {
+        let fake = signed_panel(json!({ "config": { "revision": "r1" } }));
+        let url = fake.serve_http().await;
+        let other = fake.serve_http().await;
+        let (_dir, path, mut settings) = pinned(&url, |_| {}).await;
+
+        let (outcome, answer) = check_in_at(&mut settings, Some(&other)).await;
+
+        assert_eq!(outcome, Outcome::Unchanged);
+        assert_eq!(answer.unwrap().revision.as_deref(), Some("r1"));
+        assert_eq!(written(&path).await.panel_url, url);
+        assert_eq!(settings.endpoint(), &url);
+    }
+
+    #[tokio::test]
+    async fn a_check_in_says_why_the_panel_was_not_reached() {
+        let fake = signed_panel(json!({}));
+        let url = fake.serve_http().await;
+        let impostor = FakePanel::signed_by(None);
+        impostor.set(|panel| panel.heartbeat = Some(moving()));
+        let nowhere = Url::parse("http://127.0.0.1:9/").unwrap();
+        for (at, why) in [
+            (&nowhere, "http://127.0.0.1:9/"),
+            (&impostor.serve_http().await, "Convoy-Signature"),
+        ] {
+            let (_dir, path, mut settings) = pinned(&url, |_| {}).await;
+
+            let (outcome, answer) = check_in_at(&mut settings, Some(at)).await;
+
+            assert_eq!(outcome, Outcome::Unchanged);
+            let error = answer.unwrap_err();
+            assert!(matches!(error, Error::CheckIn(_)));
+            assert!(error.to_string().contains(why), "{error}");
+            assert_eq!(written(&path).await.panel_url, url);
+            assert!(!settings.trialing());
+        }
+    }
+
+    /// Without the key there is no telling who answers, and the secret must
+    /// not go out in clear.
+    #[tokio::test]
+    async fn refuses_to_check_in_where_it_could_be_fooled() {
+        let fake = signed_panel(json!({}));
+        let other = fake.serve_http().await;
+        let secure = Url::parse("https://panel.example.com/").unwrap();
+
+        let (_dir, _path, mut unpinned) = agent_at(&secure).await;
+        let (_dir2, _path2, mut downgraded) = pinned(&secure, |_| {}).await;
+        for settings in [&mut unpinned, &mut downgraded] {
+            let (_, answer) = check_in_at(settings, Some(&other)).await;
+            assert!(matches!(answer, Err(Error::InvalidCheckIn(_))));
+        }
+
+        assert!(fake.requests().is_empty());
+    }
+
+    /// The admin fixed what kept the panel's new address from answering and
+    /// asks for another try, without waiting for the next one.
+    #[tokio::test]
+    async fn a_check_in_tries_a_failed_revision_again() {
+        let moved = signed_panel(json!({}));
+        let moved_url = moved.serve_http().await;
+        let fake = signed_panel(json!({
+            "config": { "revision": "r2", "panel_url": moved_url.as_str() },
+        }));
+        let url = fake.serve_http().await;
+        let (_dir, path, mut settings) = pinned(&url, |_| {}).await;
+        let client = plain();
+        let mut state = Beat::default();
+        beat(&client, &mut settings, None, &mut state).await;
+        for _ in 0..crate::panel::settings::TRIAL_ATTEMPTS {
+            settings.trial_failed("connection refused").await;
+        }
+        assert_eq!(
+            beat(&client, &mut settings, None, &mut state).await,
+            Outcome::Unchanged
+        );
+        assert_eq!(
+            fake.requests_to(HEARTBEAT)[1].body["config"]["error"]["retrying"],
+            json!(true)
+        );
+
+        let (outcome, _) = check_in_at(&mut settings, None).await;
+        assert_eq!(outcome, Outcome::Trying);
+        assert_eq!(
+            beat(&client, &mut settings, None, &mut state).await,
+            Outcome::Applied
+        );
+        assert_eq!(written(&path).await.panel_url, moved_url);
     }
 
     /// `anchor pin-panel-key` writes the file while Anchor runs.

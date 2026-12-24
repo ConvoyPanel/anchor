@@ -8,6 +8,7 @@ use crate::{
     Error, Result, api,
     config::{Config, Mode, Tls},
     panel::{
+        check_in::CheckIns,
         enrollment, heartbeat, identity,
         settings::{self, Settings},
     },
@@ -172,7 +173,12 @@ async fn serve(path: PathBuf) -> Result<()> {
     );
 
     let config = Arc::new(config);
-    let (router, jobs) = api::build(Arc::clone(&config), ReplayGuard::from_environment());
+    let (check_ins, requested) = CheckIns::channel();
+    let (router, jobs) = api::build(
+        Arc::clone(&config),
+        ReplayGuard::from_environment(),
+        check_ins,
+    );
     // Template jobs do not survive a restart, so a job directory still in the
     // scratch directory is an orphaned partial download on the dump volume.
     jobs.sweep_temp_dir().await;
@@ -209,7 +215,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     let heartbeat = tokio::spawn({
         let jobs = jobs.clone();
         async move {
-            heartbeat::run(settings, jobs, certificates).await;
+            heartbeat::run(settings, jobs, certificates, requested).await;
             let _ = restart.send(true);
         }
     });

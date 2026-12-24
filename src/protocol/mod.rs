@@ -403,6 +403,30 @@ pub struct PortForwardGrant {
     pub sha256: String,
 }
 
+/// Claims on a token that has Anchor report to the panel now.
+///
+/// Heartbeats are how settings arrive, so a panel that moved to a new address
+/// can't tell an installation about it at the old one once that is gone. It
+/// can still reach the installation, and this is how it says where it is.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CheckInClaims {
+    pub iss: String,
+    pub sub: String,
+    pub aud: Audience,
+    pub exp: f64,
+    pub iat: f64,
+    pub jti: String,
+    pub protocol: u16,
+    pub check_in: CheckIn,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CheckIn {
+    /// Where to send the heartbeat, when that isn't the address in effect.
+    #[serde(default)]
+    pub panel_url: Option<String>,
+}
+
 /// Claim sets that carry the protocol version Anchor negotiates on, and the id
 /// and expiry [`ReplayGuard`] keeps them by.
 pub trait Protocolled {
@@ -509,6 +533,20 @@ impl Protocolled for PortForwardClaims {
     }
 }
 
+impl Protocolled for CheckInClaims {
+    fn protocol(&self) -> u16 {
+        self.protocol
+    }
+
+    fn jti(&self) -> &str {
+        &self.jti
+    }
+
+    fn exp(&self) -> f64 {
+        self.exp
+    }
+}
+
 pub fn decode_session(token: &str, config: &Config) -> Result<SessionClaims> {
     decode_claims(token, config)
 }
@@ -530,6 +568,10 @@ pub fn decode_pve(token: &str, config: &Config) -> Result<PveClaims> {
 }
 
 pub fn decode_port_forwards(token: &str, config: &Config) -> Result<PortForwardClaims> {
+    decode_claims(token, config)
+}
+
+pub fn decode_check_in(token: &str, config: &Config) -> Result<CheckInClaims> {
     decode_claims(token, config)
 }
 
