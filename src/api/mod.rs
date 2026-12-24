@@ -30,7 +30,10 @@ use crate::{
         proxy::PveProxy,
         schema::{self, QemuCreateSchema},
     },
-    templates::{Job, Jobs},
+    templates::{
+        Job, Jobs,
+        space::{self, Spaces},
+    },
 };
 
 #[derive(Clone)]
@@ -126,6 +129,10 @@ pub const RELAY_CA_CAPABILITY: &str = "console.relay.ca";
 /// that serves its Proxmox certificate.
 pub const MIGRATION_INSTALL_CA_CAPABILITY: &str = "migration.install.ca";
 
+/// This agent says how much room its export and download folders have, so the
+/// panel can check before it stops a guest to move it.
+pub const MIGRATION_SPACE_CAPABILITY: &str = "migration.space";
+
 /// What this installation can actually do.
 ///
 /// Templates are advertised only when the agent is configured to install them,
@@ -154,6 +161,7 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
                 // `finalize_as_template` may receive a migration.
                 capabilities.push(MIGRATION_INSTALL_CAPABILITY);
                 capabilities.push(MIGRATION_INSTALL_CA_CAPABILITY);
+                capabilities.push(MIGRATION_SPACE_CAPABILITY);
                 if config.agent.exports_enabled {
                     capabilities.push(EXPORT_CAPABILITY);
                 }
@@ -228,6 +236,7 @@ pub fn build(config: Arc<Config>, replay: ReplayGuard) -> (Router, Jobs) {
             get(job_status).delete(cancel_job),
         )
         .route("/api/v1/templates/exports", post(start_export))
+        .route("/api/v1/templates/space", get(free_space))
         // `Status` and `Cancel` are one pair of commands over both kinds of
         // job, so they get one pair of routes. The install path above stays
         // exactly where it was, because the panel is already polling it.
@@ -343,6 +352,18 @@ async fn start_export(
     let job = state.jobs.start_export(*spec)?;
 
     Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// How much room this node has for an archive, on either side of a migration.
+async fn free_space(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Spaces>> {
+    let claims = decode_template(bearer(&headers)?, &state.config)?;
+    ensure_agent(&state)?;
+
+    let TemplateAction::Space = claims.template else {
+        return Err(Error::InvalidSession);
+    };
+
+    Ok(Json(space::spaces(&state.config.agent).await?))
 }
 
 async fn job_status(
@@ -610,6 +631,57 @@ mod tests {
                 .unwrap()
                 .contains(&json!(TEMPLATE_CAPABILITY))
         );
+    }
+
+    fn get_space(action: serde_json::Value) -> Request<Body> {
+        Request::get("/api/v1/templates/space")
+            .header(
+                "authorization",
+                format!("Bearer {}", token(action, "anchor_1")),
+            )
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn says_how_much_room_a_migration_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(Mode::Agent);
+        config.agent.export_dir = dir.path().join("exports").display().to_string();
+        config.agent.template_temp_dir = dir.path().join("downloads").display().to_string();
+        assert!(
+            capabilities_of(config.clone())
+                .await
+                .contains(&json!(MIGRATION_SPACE_CAPABILITY))
+        );
+
+        let response = router(config.clone())
+            .oneshot(get_space(json!({ "action": "space" })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        for (field, path) in [
+            ("exports", &config.agent.export_dir),
+            ("downloads", &config.agent.template_temp_dir),
+        ] {
+            assert_eq!(body[field]["path"], json!(path));
+            assert!(body[field]["free"].is_u64(), "{body}");
+            assert!(body[field]["total"].as_u64() > Some(0), "{body}");
+        }
+
+        // A token for anything else doesn't read it, and a node that doesn't
+        // export has no room for one.
+        assert_eq!(
+            status_of(router(config.clone()), get_space(install_claim())).await,
+            StatusCode::UNAUTHORIZED
+        );
+        config.agent.exports_enabled = false;
+        let response = router(config)
+            .oneshot(get_space(json!({ "action": "space" })))
+            .await
+            .unwrap();
+        assert_eq!(json_of(response).await["exports"], json!(null));
     }
 
     #[tokio::test]

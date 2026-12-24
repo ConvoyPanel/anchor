@@ -161,6 +161,8 @@ pub enum TemplateAction {
     Discard {
         artifact: String,
     },
+    /// Read how much room the export and download folders have.
+    Space,
     Status {
         job: String,
     },
