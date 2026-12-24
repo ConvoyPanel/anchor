@@ -190,14 +190,14 @@ pub(crate) fn capabilities(config: &Config) -> Vec<&'static str> {
 /// that only drive HTTP; `serve` uses [`build`].
 #[cfg(test)]
 pub fn router(config: Config) -> Router {
-    build(Arc::new(config)).0
+    router_and_jobs(config).0
 }
 
 /// As [`router`], but keeping the registry, so a test can put an artifact on
 /// disk and then ask for it over HTTP.
 #[cfg(test)]
 pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
-    build(Arc::new(config))
+    build(Arc::new(config), ReplayGuard::default())
 }
 
 /// Build the router alongside the job registry it shares.
@@ -205,7 +205,7 @@ pub fn router_and_jobs(config: Config) -> (Router, Jobs) {
 /// `serve` needs the registry itself — to clear scratch space left by a
 /// previous run before anything can queue new work — so the two are handed back
 /// together rather than the registry being buried in router state.
-pub fn build(config: Arc<Config>) -> (Router, Jobs) {
+pub fn build(config: Arc<Config>, replay: ReplayGuard) -> (Router, Jobs) {
     let jobs = Jobs::new(Arc::clone(&config));
     let pve = match config.mode {
         Mode::Agent => PveProxy::new(&config.agent).unwrap_or_else(|error| {
@@ -251,7 +251,7 @@ pub fn build(config: Arc<Config>) -> (Router, Jobs) {
             config,
             jobs: jobs.clone(),
             pve,
-            replay: Arc::default(),
+            replay: Arc::new(replay),
             sessions: Sessions::default(),
         })
         .layer(tower_http::request_id::SetRequestIdLayer::new(

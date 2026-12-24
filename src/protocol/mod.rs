@@ -1,14 +1,18 @@
 use std::{
     collections::HashMap,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 use crate::{
-    config::Config,
+    config::{Config, with_suffix},
     error::{Error, Result},
 };
 
@@ -579,9 +583,13 @@ const PRUNE_INTERVAL: u64 = 30;
 /// that change something take each token id once, and remember it until the
 /// token would have expired anyway.
 ///
-/// In memory: after a restart a token from before it is accepted again, for
-/// what is left of its two minutes. Reads, and artifact downloads, which a
-/// destination repeats with one token to resume, are not guarded.
+/// Reads, and artifact downloads, which a destination repeats with one token
+/// to resume, are not guarded.
+///
+/// The ids are also kept in a file, so a token used just before a restart is
+/// refused after it. The file is in systemd's runtime directory, which a
+/// reboot clears. Without that directory, as in a container, the ids are kept
+/// in memory only.
 #[derive(Debug, Default)]
 pub struct ReplayGuard {
     seen: Mutex<Seen>,
@@ -589,12 +597,52 @@ pub struct ReplayGuard {
 
 #[derive(Debug, Default)]
 struct Seen {
-    /// Token id to the time it can be forgotten.
+    /// SHA-256 of a token's id, in hex, to the time it can be forgotten.
     ids: HashMap<String, u64>,
     pruned_at: u64,
+    /// Where the ids are kept across a restart. `None` once a write failed.
+    file: Option<PathBuf>,
 }
 
+/// The name of the file in the runtime directory.
+const USED_TOKENS: &str = "used-tokens";
+
 impl ReplayGuard {
+    /// The guard for a running Anchor, with the ids used before it started.
+    pub fn from_environment() -> Self {
+        // systemd sets this for the unit's `RuntimeDirectory=anchor`.
+        std::env::var_os("RUNTIME_DIRECTORY")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(Self::default, |dir| {
+                Self::open(Path::new(&dir).join(USED_TOKENS))
+            })
+    }
+
+    fn open(path: PathBuf) -> Self {
+        let now = now();
+        let ids = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .filter_map(|(forget_at, id)| Some((id.to_owned(), forget_at.parse().ok()?)))
+                .filter(|(_, forget_at)| *forget_at > now)
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "could not read which tokens were used before the restart");
+                HashMap::new()
+            }
+        };
+
+        Self {
+            seen: Mutex::new(Seen {
+                ids,
+                pruned_at: 0,
+                file: Some(path),
+            }),
+        }
+    }
+
     pub fn admit(&self, claims: &impl Protocolled) -> Result<()> {
         let jti = claims.jti();
         if jti.is_empty() {
@@ -603,20 +651,75 @@ impl ReplayGuard {
 
         let now = now();
         let forget_at = (claims.exp().max(0.0).ceil() as u64).saturating_add(EXPIRY_LEEWAY);
+        let id = hex::encode(Sha256::digest(jti));
         let mut seen = self.seen.lock().expect("replay guard lock");
-        if now.saturating_sub(seen.pruned_at) >= PRUNE_INTERVAL {
-            seen.ids.retain(|_, forget| *forget > now);
-            seen.pruned_at = now;
-        }
 
-        if seen.ids.get(jti).is_some_and(|forget| *forget > now) {
+        if seen.ids.get(&id).is_some_and(|forget| *forget > now) {
             tracing::warn!(jti, "refused a token that was already used");
             return Err(Error::TokenReused);
         }
-        seen.ids.insert(jti.to_owned(), forget_at);
+        seen.ids.insert(id.clone(), forget_at);
+
+        if now.saturating_sub(seen.pruned_at) >= PRUNE_INTERVAL {
+            seen.ids.retain(|_, forget| *forget > now);
+            seen.pruned_at = now;
+            seen.rewrite();
+        } else {
+            seen.append(&id, forget_at);
+        }
 
         Ok(())
     }
+}
+
+impl Seen {
+    fn append(&mut self, id: &str, forget_at: u64) {
+        self.write(|path| {
+            private_file()
+                .append(true)
+                .open(path)?
+                .write_all(format!("{forget_at} {id}\n").as_bytes())
+        });
+    }
+
+    /// Write the file again without the ids that were forgotten.
+    fn rewrite(&mut self) {
+        let mut contents = String::new();
+        for (id, forget_at) in &self.ids {
+            contents.push_str(&format!("{forget_at} {id}\n"));
+        }
+        self.write(|path| {
+            let temporary = with_suffix(path, ".tmp");
+            private_file()
+                .write(true)
+                .truncate(true)
+                .open(&temporary)?
+                .write_all(contents.as_bytes())?;
+            std::fs::rename(&temporary, path)
+        });
+    }
+
+    /// A request is served whether or not its id could be written: the guard
+    /// still holds for as long as this process runs.
+    fn write(&mut self, write: impl FnOnce(&Path) -> std::io::Result<()>) {
+        let Some(path) = &self.file else {
+            return;
+        };
+        if let Err(error) = write(path) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not record which tokens were used; after a restart they are accepted until they expire"
+            );
+            self.file = None;
+        }
+    }
+}
+
+fn private_file() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).mode(0o600);
+    options
 }
 
 #[cfg(test)]
@@ -972,6 +1075,71 @@ mod tests {
         assert!(matches!(
             decode_port_forwards(&token, &config()),
             Err(Error::InvalidSession)
+        ));
+    }
+
+    fn used_once(jti: &str, expires_in: i64) -> ConsoleCloseClaims {
+        serde_json::from_value(serde_json::json!({
+            "iss": "https://panel.example.com",
+            "sub": "panel",
+            "aud": "agent_1",
+            "exp": now() as i64 + expires_in,
+            "iat": now() as i64,
+            "jti": jti,
+            "protocol": PROTOCOL_MAX,
+            "console_close": { "vm_id": 100 },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_token_used_before_a_restart_is_refused_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USED_TOKENS);
+        let guard = ReplayGuard::open(path.clone());
+        // The first writes the whole file, the second adds to it.
+        guard.admit(&used_once("first", 60)).unwrap();
+        guard.admit(&used_once("second", 60)).unwrap();
+        drop(guard);
+
+        let guard = ReplayGuard::open(path);
+
+        for jti in ["first", "second"] {
+            assert!(
+                matches!(guard.admit(&used_once(jti, 60)), Err(Error::TokenReused)),
+                "{jti}"
+            );
+        }
+        assert!(guard.admit(&used_once("third", 60)).is_ok());
+    }
+
+    #[test]
+    fn the_file_of_used_tokens_only_keeps_the_ones_that_could_still_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USED_TOKENS);
+        std::fs::write(&path, "12 expired\nnot a line this build wrote\n").unwrap();
+
+        ReplayGuard::open(path.clone())
+            .admit(&used_once("live", 60))
+            .unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.lines().count(), 1, "{contents}");
+        assert!(contents.contains(&hex::encode(Sha256::digest("live"))));
+    }
+
+    /// Requests are served, and still only once each, when the ids can't be
+    /// written.
+    #[test]
+    fn a_token_is_taken_once_without_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ReplayGuard::open(dir.path().join("missing").join(USED_TOKENS));
+
+        guard.admit(&used_once("only", 60)).unwrap();
+
+        assert!(matches!(
+            guard.admit(&used_once("only", 60)),
+            Err(Error::TokenReused)
         ));
     }
 

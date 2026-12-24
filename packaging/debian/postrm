@@ -28,7 +28,7 @@ if [ "$1" = "purge" ]; then
         nft delete table ip convoy_port_forwards >/dev/null 2>&1 || true
     fi
 
-    rm -rf "$config"
+    rm -rf "$config" "${DPKG_ROOT:-}/run/anchor"
 
     # Written by `anchor enroll`, for directory storages.
     dropins="${DPKG_ROOT:-}/etc/systemd/system/anchor.service.d"

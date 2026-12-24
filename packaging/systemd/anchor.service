@@ -37,6 +37,12 @@ TimeoutStopSec=180
 # files and tools its jobs use. systemd's default soft limit is 1024.
 LimitNOFILE=65536
 
+# /run/anchor. The tokens used in the last minutes are kept there, so that one
+# used just before Anchor stopped is still refused once it runs again.
+RuntimeDirectory=anchor
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
 # ---------------------------------------------------------------------------
 # Hardening
 #

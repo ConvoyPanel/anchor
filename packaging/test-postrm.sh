@@ -30,6 +30,7 @@ secret = "token-secret"
 TOML
     echo '{"forwards":[]}' >"$work/root/etc/anchor/port-forwards.json"
     touch "$work/root/etc/systemd/system/anchor.service.d/50-storage-paths.conf"
+    mkdir -p "$work/root/run/anchor"
     : >"$work/calls"
 }
 
@@ -55,6 +56,7 @@ grep -qE '^(pveum|nft) ' "$work/calls" && fail "remove touched the token or the 
 
 postrm purge
 [ ! -e "$work/root/etc/anchor" ] || fail "purge left /etc/anchor"
+[ ! -e "$work/root/run/anchor" ] || fail "purge left /run/anchor"
 [ ! -e "$work/root/etc/systemd/system/anchor.service.d" ] || fail "purge left the drop-in"
 [ "$(grep -c '^pveum ' "$work/calls")" = 1 ] || fail "purge should remove one token"
 grep -qxF 'pveum user token remove root@pam convoy-anchor-pve-1.lab-0a1b2c3d' "$work/calls" ||

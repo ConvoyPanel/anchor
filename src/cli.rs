@@ -12,6 +12,7 @@ use crate::{
         settings::{self, Settings},
     },
     port_forwards,
+    protocol::ReplayGuard,
     server::{self, Gate, PlainListener},
     tls::{self, Certificates, TlsListener},
 };
@@ -170,7 +171,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     );
 
     let config = Arc::new(config);
-    let (router, jobs) = api::build(Arc::clone(&config));
+    let (router, jobs) = api::build(Arc::clone(&config), ReplayGuard::from_environment());
     // Template jobs do not survive a restart, so a job directory still in the
     // scratch directory is an orphaned partial download on the dump volume.
     jobs.sweep_temp_dir().await;
